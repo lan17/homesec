@@ -311,7 +311,9 @@ For a source checkout on Linux or macOS, install these developer tools first:
   recording, motion, and preview.
 - `pkg-config` so the Rust build can find the privately built libraries.
 - CMake to compile the private OpenCV libraries.
-- Meson and Ninja on Linux to compile the private libdrm/libva adapters.
+- Meson and Ninja on Linux to compile the private libdrm/libva adapters. The
+  Linux `make dev-setup` target supplies them from the locked `native-build`
+  group in an isolated environment.
 - Optional NASM on x86 hosts for FFmpeg assembly optimizations. The build disables
   x86 assembly when NASM is unavailable.
 
@@ -320,11 +322,16 @@ the existing OpenCV dependency with:
 
 ```bash
 sudo apt-get update
-sudo apt-get install build-essential python3 cmake meson ninja-build clang libclang-dev pkg-config ffmpeg nasm \
+sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config ffmpeg nasm \
   libgl1 libglib2.0-0
 ```
 
 On Ubuntu 24.04, use `libglib2.0-0t64` in place of `libglib2.0-0`.
+
+For direct `make rust-build` or `make rust-check` on Linux, install the
+`meson` and `ninja-build` system packages or run the target through the
+isolated group, for example
+`uv run --locked --isolated --only-group native-build -- make rust-build`.
 
 On macOS with Xcode Command Line Tools installed:
 

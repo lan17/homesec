@@ -97,7 +97,11 @@ dev-setup:
 	}
 	@$(PYTHON) --version >/dev/null || { echo "Python 3 is required to build bundled native libraries."; exit 1; }
 	uv sync --locked
+ifeq ($(shell uname -s),Linux)
+	$(MAKE) rust-build NATIVE_BUILD="$(UV_RUN) --isolated --only-group native-build -- $(NATIVE_BUILD)"
+else
 	$(MAKE) rust-build
+endif
 	$(MAKE) ui-install
 	$(MAKE) ui-build
 	@echo "Developer setup complete. WebRTC helper: $(WEBRTC_RELEASE_DIR)/homesec-webrtc"
