@@ -803,6 +803,56 @@ def test_failed_preflight_reap_keeps_the_trial_until_the_owner_closes(
     assert not target.parent.exists()
 
 
+def test_preflight_retry_reaps_and_replaces_its_failed_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A successful inspection whose first attempt to reap the helper fails.
+    helper = inspection_helper(tmp_path)
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=1, rtsp_io_timeout_s=1, helper_path=str(helper)
+    )
+    original_stop = HelperClient.stop
+    stop_attempts = 0
+
+    def fail_first_stop(self: HelperClient, *, timeout_s: float | None = None) -> None:
+        nonlocal stop_attempts
+        stop_attempts += 1
+        if stop_attempts == 1:
+            raise HelperError("Synthetic supervisor failure")
+        original_stop(self, timeout_s=timeout_s)
+
+    monkeypatch.setattr(HelperClient, "stop", fail_first_stop)
+    first = preflight.run(
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
+    )
+    assert isinstance(first, PreflightError)
+    assert first.message == "Native inspection: cleanup_failed"
+
+    # When: The runtime retries startup preflight on the same instance.
+    second = preflight.run(
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
+    )
+
+    # Then: The failed owner is reaped before a fresh helper can open the camera.
+    assert not isinstance(second, PreflightError)
+    requests = inspection_requests(tmp_path)
+    assert [request["command"] for request in requests] == [
+        "inspect_metadata",
+        "inspect_recording",
+        "inspect_overlap",
+        "stop",
+        "inspect_metadata",
+        "inspect_recording",
+        "inspect_overlap",
+        "stop",
+    ]
+    assert stop_attempts == 3
+
+
 def test_native_missing_aac_capability_cannot_silently_remove_audio(tmp_path: Path) -> None:
     # Given: conversion support is missing in the linked build
     helper = inspection_helper(

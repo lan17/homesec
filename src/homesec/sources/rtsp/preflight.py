@@ -185,6 +185,7 @@ class RTSPStartupPreflight:
         self._session_overlap_s = max(0.1, session_overlap_s)
         self._command_timeout_s = max(1.0, command_timeout_s)
         self._inspection = inspection
+        self._owns_inspection = inspection is None
         self._helper_path = helper_path
         self._total_timeout_s = total_timeout_s
         self._discovery = discovery
@@ -197,6 +198,11 @@ class RTSPStartupPreflight:
             inspection = self._inspection
         if inspection is not None:
             inspection.cancel()
+
+    def _close_owned_inspection(self) -> None:
+        if self._owns_inspection and self._inspection is not None:
+            self._inspection.close()
+            self._inspection = None
 
     def run(
         self,
@@ -217,30 +223,31 @@ class RTSPStartupPreflight:
         total = self._total_timeout_s or (
             (candidate_count + 6) * self._command_timeout_s + overlap_count * overlap_cap + 3.0
         )
-        with self._owner_lock:
-            if self._cancelled.is_set():
-                return PreflightError(
-                    camera_key=build_camera_key(camera_name, primary_rtsp_url),
-                    stage="inspection",
-                    message="Native inspection: cancelled",
-                )
-            own_inspection = self._inspection is None
-            if own_inspection:
-                self._inspection = InspectionGroup(
-                    helper_path=self._helper_path,
-                    total_timeout_s=total,
-                    connect_timeout_s=self._rtsp_connect_timeout_s,
-                    io_timeout_s=self._rtsp_io_timeout_s,
-                )
         try:
-            return self._run(
-                camera_name=camera_name,
-                primary_rtsp_url=primary_rtsp_url,
-                detect_rtsp_url=detect_rtsp_url,
-                preview_rtsp_url=preview_rtsp_url,
-                preview_probe_rtsp_url=preview_probe_rtsp_url,
-                preview_audio_enabled=preview_audio_enabled,
-            )
+            with self._owner_lock:
+                # A prior cleanup failure retains ownership until this retry reaps it.
+                self._close_owned_inspection()
+                if self._cancelled.is_set():
+                    raise InspectionFailure("cancelled", terminal=True)
+                if self._owns_inspection:
+                    self._inspection = InspectionGroup(
+                        helper_path=self._helper_path,
+                        total_timeout_s=total,
+                        connect_timeout_s=self._rtsp_connect_timeout_s,
+                        io_timeout_s=self._rtsp_io_timeout_s,
+                    )
+            try:
+                return self._run(
+                    camera_name=camera_name,
+                    primary_rtsp_url=primary_rtsp_url,
+                    detect_rtsp_url=detect_rtsp_url,
+                    preview_rtsp_url=preview_rtsp_url,
+                    preview_probe_rtsp_url=preview_probe_rtsp_url,
+                    preview_audio_enabled=preview_audio_enabled,
+                )
+            finally:
+                with self._owner_lock:
+                    self._close_owned_inspection()
         except InspectionFailure as exc:
             return PreflightError(
                 camera_key=build_camera_key(camera_name, primary_rtsp_url),
@@ -248,11 +255,6 @@ class RTSPStartupPreflight:
                 message=str(exc),
                 cause=exc,
             )
-        finally:
-            if own_inspection and self._inspection is not None:
-                self._inspection.close()
-                with self._owner_lock:
-                    self._inspection = None
 
     def _run(
         self,
