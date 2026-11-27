@@ -264,7 +264,7 @@ async def test_transport_deadline_is_reported_as_timeout_with_failure_details(
     helper = inspection_helper(tmp_path, behavior="time.sleep(30)")
     inspector = InspectionGroup(helper_path=str(helper), total_timeout_s=1.2)
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=1, rtsp_io_timeout_s=1, inspection=inspector
+        rtsp_connect_timeout_s=1, rtsp_io_timeout_s=1, inspection=inspector
     )
     # When: the finite group budget expires while metadata owns camera work
     outcome = await _run_owned_inspection(

@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import TypeVar
 
 from pydantic import ValidationError
@@ -70,7 +68,7 @@ async def _run_owned_inspection(
 
         cleanup_task = asyncio.create_task(cleanup())
         # A second cancellation (for example the registry's outer timeout) must not
-        # detach a camera-owning thread or let TemporaryDirectory remove a live writer.
+        # detach a camera-owning thread or return before the helper is reaped.
         while not cleanup_task.done():
             try:
                 await asyncio.shield(cleanup_task)
@@ -182,58 +180,56 @@ async def test_rtsp_camera_connection(
         )
     detect_url = resolve_rtsp_detect_url(validated, primary_url)
 
-    with tempfile.TemporaryDirectory(prefix="homesec-rtsp-probe-") as temp_dir:
-        inspector = InspectionGroup(
-            helper_path=select_helper_path(context.preview if context is not None else None),
-            total_timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S,
-            connect_timeout_s=float(validated.stream.connect_timeout_s),
-            io_timeout_s=float(validated.stream.io_timeout_s),
-        )
-        preflight = RTSPStartupPreflight(
-            output_dir=Path(temp_dir),
-            rtsp_connect_timeout_s=float(validated.stream.connect_timeout_s),
-            rtsp_io_timeout_s=float(validated.stream.io_timeout_s),
-            command_timeout_s=min(
-                RTSP_TEST_CONNECTION_TIMEOUT_S,
-                RTSP_PREFLIGHT_COMMAND_TIMEOUT_CAP_S,
+    inspector = InspectionGroup(
+        helper_path=select_helper_path(context.preview if context is not None else None),
+        total_timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S,
+        connect_timeout_s=float(validated.stream.connect_timeout_s),
+        io_timeout_s=float(validated.stream.io_timeout_s),
+    )
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=float(validated.stream.connect_timeout_s),
+        rtsp_io_timeout_s=float(validated.stream.io_timeout_s),
+        command_timeout_s=min(
+            RTSP_TEST_CONNECTION_TIMEOUT_S,
+            RTSP_PREFLIGHT_COMMAND_TIMEOUT_CAP_S,
+        ),
+        inspection=inspector,
+    )
+    try:
+        outcome = await _run_owned_inspection(
+            inspector,
+            lambda: preflight.run(
+                camera_name=validated.camera_name or SETUP_TEST_CAMERA_NAME,
+                primary_rtsp_url=primary_url,
+                detect_rtsp_url=detect_url,
             ),
-            inspection=inspector,
+            timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S,
         )
-        try:
-            outcome = await _run_owned_inspection(
-                inspector,
-                lambda: preflight.run(
-                    camera_name=validated.camera_name or SETUP_TEST_CAMERA_NAME,
-                    primary_rtsp_url=primary_url,
-                    detect_rtsp_url=detect_url,
+    except asyncio.TimeoutError:
+        return build_test_connection_response(
+            success=False,
+            message=f"RTSP probe timed out after {RTSP_TEST_CONNECTION_TIMEOUT_S:.1f}s.",
+            start=start,
+        )
+    except InspectionFailure as exc:
+        return build_test_connection_response(
+            success=False,
+            message=str(exc),
+            start=start,
+            details={
+                "stage": "inspection",
+                "camera_key": build_camera_key(
+                    validated.camera_name or SETUP_TEST_CAMERA_NAME, primary_url
                 ),
-                timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S,
-            )
-        except asyncio.TimeoutError:
-            return build_test_connection_response(
-                success=False,
-                message=f"RTSP probe timed out after {RTSP_TEST_CONNECTION_TIMEOUT_S:.1f}s.",
-                start=start,
-            )
-        except InspectionFailure as exc:
-            return build_test_connection_response(
-                success=False,
-                message=str(exc),
-                start=start,
-                details={
-                    "stage": "inspection",
-                    "camera_key": build_camera_key(
-                        validated.camera_name or SETUP_TEST_CAMERA_NAME, primary_url
-                    ),
-                },
-            )
-        except Exception:
-            logger.warning("RTSP setup test probe failed", exc_info=True)
-            return build_test_connection_response(
-                success=False,
-                message="RTSP probe failed. Check stream URL, credentials, and network connectivity.",
-                start=start,
-            )
+            },
+        )
+    except Exception:
+        logger.warning("RTSP setup test probe failed", exc_info=True)
+        return build_test_connection_response(
+            success=False,
+            message="RTSP probe failed. Check stream URL, credentials, and network connectivity.",
+            start=start,
+        )
 
     if isinstance(outcome, PreflightError):
         return build_test_connection_response(

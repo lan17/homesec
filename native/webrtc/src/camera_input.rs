@@ -17,6 +17,8 @@ use url::Url;
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const DROP_TIMEOUT: Duration = Duration::from_millis(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+// The bundled libav RTSP status patch reserves this FFERRTAG for response 453.
+const RTSP_SESSION_LIMIT: i32 = -i32::from_le_bytes(*b"HS45");
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone)]
@@ -83,15 +85,7 @@ impl CameraInput {
         io_timeout: Duration,
         publish: impl FnMut(Event) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let parsed = Url::parse(&url).map_err(|_| "invalid_rtsp_url")?;
-        if url.len() > 16 * 1024
-            || url.chars().any(char::is_control)
-            || parsed.scheme() != "rtsp"
-            || parsed.host_str().is_none()
-            || parsed.fragment().is_some()
-        {
-            return Err("invalid_rtsp_url");
-        }
+        validate_rtsp_url(&url)?;
         Self::spawn(url, audio_enabled, connect_timeout, io_timeout, publish)
     }
 
@@ -175,10 +169,25 @@ fn ingest(
     interruption: &Arc<Interruption>,
     publish: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<()> {
-    let mut input = open_input(url, io_timeout, interruption, false)?;
+    let mut input =
+        open_input(url, io_timeout, interruption, false).map_err(|reason| match reason {
+            "authentication_failed" | "session_limit" => "rtsp_connection_failed",
+            other => other,
+        })?;
     let result = consume_input(&mut input, audio_enabled, io_timeout, interruption, publish);
     close_input(input, interruption);
     result
+}
+
+fn validate_rtsp_url(url: &str) -> Result<()> {
+    if url.len() > 16 * 1024 || url.chars().any(char::is_control) {
+        return Err("invalid_rtsp_url");
+    }
+    let parsed = Url::parse(url).map_err(|_| "invalid_rtsp_url")?;
+    if parsed.scheme() != "rtsp" || parsed.host_str().is_none() || parsed.fragment().is_some() {
+        return Err("invalid_rtsp_url");
+    }
+    Ok(())
 }
 
 fn open_input(
@@ -209,16 +218,12 @@ fn open_input(
         .map_err(|error| {
             if interruption.interrupted() {
                 "rtsp_timeout"
-            } else if interruption.external_cancel.is_some()
-                && error == ffmpeg::Error::from(-0x35345348)
-            {
+            } else if error == ffmpeg::Error::from(RTSP_SESSION_LIMIT) {
                 "session_limit"
-            } else if interruption.external_cancel.is_some()
-                && matches!(
-                    error,
-                    ffmpeg::Error::HttpUnauthorized | ffmpeg::Error::HttpForbidden
-                )
-            {
+            } else if matches!(
+                error,
+                ffmpeg::Error::HttpUnauthorized | ffmpeg::Error::HttpForbidden
+            ) {
                 "authentication_failed"
             } else {
                 "rtsp_connection_failed"
@@ -255,15 +260,7 @@ impl InspectionInput {
         cancel: Arc<AtomicBool>,
         wallclock_timestamps: bool,
     ) -> Result<Self> {
-        let parsed = Url::parse(url).map_err(|_| "invalid_rtsp_url")?;
-        if url.len() > 16 * 1024
-            || url.chars().any(char::is_control)
-            || parsed.scheme() != "rtsp"
-            || parsed.host_str().is_none()
-            || parsed.fragment().is_some()
-        {
-            return Err("invalid_rtsp_url");
-        }
+        validate_rtsp_url(url)?;
         Self::open_inner(
             url,
             connect_timeout,
@@ -324,7 +321,7 @@ impl InspectionInput {
             }
             Err(ffmpeg::Error::Eof) => Ok(None),
             Err(_) if self.interruption.interrupted() => Err("rtsp_timeout"),
-            Err(error) if error == ffmpeg::Error::from(-0x35345348) => Err("session_limit"),
+            Err(error) if error == ffmpeg::Error::from(RTSP_SESSION_LIMIT) => Err("session_limit"),
             Err(_) => Err("rtsp_source_failed"),
         }
     }

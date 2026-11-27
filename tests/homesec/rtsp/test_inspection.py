@@ -139,22 +139,53 @@ def test_cancel_before_start_cannot_create_helper(tmp_path: Path) -> None:
     assert inspection_requests(tmp_path) == []
 
 
-def test_failed_readiness_cannot_start_an_inspection_operation(tmp_path: Path) -> None:
-    # Given: A protocol peer advertises the version but explicitly fails readiness.
-    helper = inspection_helper(tmp_path)
-    helper.write_text(
-        helper.read_text().replace("event='ready', ok=True", "event='ready', ok=False")
-    )
+@pytest.mark.parametrize("ready_version, ready_ok", [(1, False), (2, True)])
+def test_failed_readiness_cannot_start_an_inspection_operation(
+    tmp_path: Path, ready_version: int, ready_ok: bool
+) -> None:
+    # Given: A protocol peer that refuses readiness or advertises an unsupported version.
+    helper = inspection_helper(tmp_path, ready_version=ready_version)
+    if not ready_ok:
+        helper.write_text(
+            helper.read_text().replace("event='ready', ok=True", "event='ready', ok=False")
+        )
 
-    # When: The owner attempts its first camera-free operation.
-    with (
-        InspectionGroup(helper_path=str(helper), total_timeout_s=2) as group,
-        pytest.raises(InspectionFailure, match="local_capability_unavailable"),
-    ):
-        group.request("inspect_capabilities", timeout_s=1)
+    # When: The owner requests two operations from the same group.
+    with InspectionGroup(helper_path=str(helper), total_timeout_s=2) as group:
+        with pytest.raises(InspectionFailure, match="local_capability_unavailable"):
+            group.request("inspect_capabilities", timeout_s=1)
+        with pytest.raises(InspectionFailure, match="local_capability_unavailable"):
+            group.request("inspect_metadata", timeout_s=1, rtsp_url="rtsp://camera/live")
 
     # Then: A failed ready message cannot establish support or open camera work.
     assert all(request["command"] == "stop" for request in inspection_requests(tmp_path))
+
+
+def test_native_timeout_keeps_the_group_available_for_another_candidate(tmp_path: Path) -> None:
+    # Given: Zero phase timeouts and a helper that returns timeout after its operation budget.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if request['rtsp_url'] == 'rtsp://camera/slow':\n"
+            "    time.sleep(request['operation_timeout_s'])\n"
+            "    error = 'timeout'"
+        ),
+    )
+    with InspectionGroup(
+        helper_path=str(helper), total_timeout_s=4, connect_timeout_s=0, io_timeout_s=0
+    ) as group:
+        # When: One candidate hits its native deadline and a later candidate responds.
+        with pytest.raises(InspectionFailure, match="timeout") as timeout:
+            group.request("inspect_metadata", timeout_s=0.7, rtsp_url="rtsp://camera/slow")
+        group.request("inspect_metadata", timeout_s=0.7, rtsp_url="rtsp://camera/fast")
+
+    # Then: Native timeout is a candidate failure, and neither zero becomes a 1 ms deadline.
+    assert not timeout.value.terminal
+    slow, fast, stop = inspection_requests(tmp_path)
+    assert slow["connect_timeout_s"] == slow["io_timeout_s"] == slow["operation_timeout_s"]
+    assert slow["operation_timeout_s"] == pytest.approx(0.45)
+    assert fast["rtsp_url"] == "rtsp://camera/fast"
+    assert stop["command"] == "stop"
 
 
 def test_invalid_request_validation_keeps_private_input_out_of_chained_logs(

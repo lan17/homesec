@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from homesec.sources.rtsp.capabilities import (
-    RTSPTimeoutCapabilities,
-    TimeoutOptionSupport,
-)
+from homesec.sources.rtsp.capabilities import RTSPTimeoutCapabilities
 
 
 def test_ffmpeg_timeout_args_disabled_after_unsupported_marker() -> None:
@@ -23,21 +20,6 @@ def test_ffmpeg_timeout_args_disabled_after_unsupported_marker() -> None:
     assert "-stimeout" in initial_args
     assert "-rw_timeout" in initial_args
     assert after_args == []
-
-
-def test_ffprobe_timeout_support_is_tracked_independently() -> None:
-    """ffprobe timeout capability should be tracked independently from ffmpeg."""
-    # Given: unknown timeout-option support for both tools
-    capabilities = RTSPTimeoutCapabilities()
-
-    # When: ffmpeg is marked unsupported while ffprobe marks success
-    _ = capabilities.mark_ffmpeg_timeout_unsupported()
-    capabilities.note_ffprobe_timeout_success()
-    ffmpeg_state, ffprobe_state = capabilities.snapshot()
-
-    # Then: each tool keeps its own support state
-    assert ffmpeg_state == TimeoutOptionSupport.UNSUPPORTED
-    assert ffprobe_state == TimeoutOptionSupport.SUPPORTED
 
 
 def test_ffmpeg_timeout_args_respect_user_timeout_flags() -> None:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 from threading import Event, Lock
 from typing import Literal, Protocol
 
@@ -171,7 +170,6 @@ class RTSPStartupPreflight:
     def __init__(
         self,
         *,
-        output_dir: Path,
         rtsp_connect_timeout_s: float,
         rtsp_io_timeout_s: float,
         discovery: StreamDiscovery | None = None,
@@ -182,7 +180,6 @@ class RTSPStartupPreflight:
         total_timeout_s: float | None = None,
         stop_event: Event | None = None,
     ) -> None:
-        self._output_dir = output_dir
         self._rtsp_connect_timeout_s = rtsp_connect_timeout_s
         self._rtsp_io_timeout_s = rtsp_io_timeout_s
         self._session_overlap_s = max(0.1, session_overlap_s)
@@ -616,8 +613,7 @@ class RTSPStartupPreflight:
                 raise
             return RecordingValidationResult(ok=False, error=str(exc))
         finally:
-            # request failures terminate the owner before this writer target is removed.
-            target.unlink(missing_ok=True)
+            inspection.release_trial()
 
     def _validate_session_limits(self, motion_url: str, recording_url: str) -> bool:
         """Validate that motion and recording pipelines can open concurrently."""

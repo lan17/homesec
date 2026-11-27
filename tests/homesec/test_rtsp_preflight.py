@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from homesec.sources.rtsp.discovery import CameraProbeResult, ProbeStreamInfo
+from homesec.sources.rtsp.helper_client import HelperClient, HelperError
+from homesec.sources.rtsp.inspection import InspectionGroup
 from homesec.sources.rtsp.preflight import (
     ConcurrentStreamOpenResult,
     PreflightError,
@@ -36,7 +38,6 @@ class _FakeDiscovery:
 
 
 def test_preflight_selects_low_motion_and_high_recording_streams(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should pick the cheapest stream for motion and best stream for recording."""
@@ -64,7 +65,6 @@ def test_preflight_selects_low_motion_and_high_recording_streams(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -91,7 +91,6 @@ def test_preflight_selects_low_motion_and_high_recording_streams(
 
 
 def test_preflight_falls_back_to_single_stream_when_dual_fails(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should fallback to single-stream mode when dual-stream open fails."""
@@ -119,7 +118,6 @@ def test_preflight_falls_back_to_single_stream_when_dual_fails(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -154,7 +152,6 @@ def test_preflight_falls_back_to_single_stream_when_dual_fails(
 
 
 def test_preflight_classifies_concurrent_preview_when_requested(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should validate the motion, recording, and preview topology on request."""
@@ -182,7 +179,6 @@ def test_preflight_classifies_concurrent_preview_when_requested(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -228,7 +224,6 @@ def test_preflight_classifies_concurrent_preview_when_requested(
 
 
 def test_preflight_validates_preview_startup_probe_when_required(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should validate the preview startup probe used by auto codecs."""
@@ -256,7 +251,6 @@ def test_preflight_validates_preview_startup_probe_when_required(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -315,7 +309,6 @@ def test_preflight_validates_preview_startup_probe_when_required(
 
 
 def test_preflight_continues_preview_classification_after_probe_failure(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Probe-only failures should not skip the actual preview stream capability check."""
@@ -343,7 +336,6 @@ def test_preflight_continues_preview_classification_after_probe_failure(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -397,7 +389,6 @@ def test_preflight_continues_preview_classification_after_probe_failure(
 
 
 def test_preflight_downgrades_concurrent_preview_when_three_stream_check_fails(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should mark concurrent preview unsupported without failing startup."""
@@ -425,7 +416,6 @@ def test_preflight_downgrades_concurrent_preview_when_three_stream_check_fails(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -464,7 +454,6 @@ def test_preflight_downgrades_concurrent_preview_when_three_stream_check_fails(
 
 
 def test_preflight_leaves_concurrent_preview_unclassified_on_generic_three_stream_failure(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should not downgrade preview concurrency on transient validation failures."""
@@ -492,7 +481,6 @@ def test_preflight_leaves_concurrent_preview_unclassified_on_generic_three_strea
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -526,7 +514,6 @@ def test_preflight_leaves_concurrent_preview_unclassified_on_generic_three_strea
 
 
 def test_preflight_skips_three_stream_check_when_preview_not_requested(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should not run preview capability checks unless explicitly requested."""
@@ -544,7 +531,6 @@ def test_preflight_skips_three_stream_check_when_preview_not_requested(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -584,7 +570,6 @@ def test_preflight_skips_three_stream_check_when_preview_not_requested(
 
 
 def test_preflight_returns_negotiation_error_for_unusable_audio(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should fail with negotiation error when all recording profiles fail."""
@@ -602,7 +587,6 @@ def test_preflight_returns_negotiation_error_for_unusable_audio(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -628,7 +612,6 @@ def test_preflight_returns_negotiation_error_for_unusable_audio(
 
 
 def test_preflight_discovers_stream2_candidate_from_stream1_url(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should probe /stream2 when configured with only /stream1."""
@@ -657,7 +640,6 @@ def test_preflight_discovers_stream2_candidate_from_stream1_url(
     ]
     fake_discovery = _FakeDiscovery(streams)
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=fake_discovery,
@@ -684,7 +666,6 @@ def test_preflight_discovers_stream2_candidate_from_stream1_url(
 
 
 def test_preflight_enables_wallclock_timestamps_when_baseline_is_unstable(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight should lock wallclock timestamps when validation shows DTS instability."""
@@ -702,7 +683,6 @@ def test_preflight_enables_wallclock_timestamps_when_baseline_is_unstable(
         ),
     ]
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=2.0,
         discovery=_FakeDiscovery(streams),
@@ -748,7 +728,7 @@ def test_native_trials_and_overlap_preserve_independent_roles(tmp_path: Path) ->
     # Given: an executable native protocol peer and equal URLs for checked roles
     helper = inspection_helper(tmp_path)
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: recording and preview negotiation succeeds
     outcome = preflight.run(
@@ -772,6 +752,57 @@ def test_native_trials_and_overlap_preserve_independent_roles(tmp_path: Path) ->
             assert not Path(request["output_path"]).exists()
 
 
+def test_failed_preflight_reap_keeps_the_trial_until_the_owner_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A helper holding the trial open and a supervisor whose first stop fails.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_recording':\n"
+            "    writer = open(request['output_path'], 'wb')\n"
+            "    writer.write(b'active-writer')\n"
+            "    writer.flush()\n"
+            "    print(json.dumps(dict(request_id=request['request_id'],ok=True,"
+            "inspection=dict(kind='metadata',video_codec='h264',width=160,height=120))),flush=True)\n"
+            "    while True: time.sleep(.01)"
+        ),
+    )
+    inspector = InspectionGroup(helper_path=str(helper), total_timeout_s=4)
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=1, rtsp_io_timeout_s=1, inspection=inspector
+    )
+    original_stop = HelperClient.stop
+    stop_attempts = 0
+
+    def fail_first_stop(self: HelperClient, *, timeout_s: float | None = None) -> None:
+        nonlocal stop_attempts
+        stop_attempts += 1
+        if stop_attempts == 1:
+            raise HelperError("Synthetic supervisor failure")
+        original_stop(self, timeout_s=timeout_s)
+
+    monkeypatch.setattr(HelperClient, "stop", fail_first_stop)
+    try:
+        # When: Preflight rejects the invalid evidence and cannot yet reap the peer.
+        outcome = preflight.run(
+            camera_name="test",
+            primary_rtsp_url="rtsp://camera/live",
+            detect_rtsp_url="rtsp://camera/live",
+        )
+        # Then: Failure aborts negotiation and the trial remains until explicit teardown.
+        assert isinstance(outcome, PreflightError)
+        assert outcome.stage == "inspection"
+        assert outcome.message == "Native inspection: cleanup_failed"
+        trials = [r for r in inspection_requests(tmp_path) if r["command"] == "inspect_recording"]
+        (request,) = trials
+        target = Path(str(request["output_path"]))
+        assert target.exists()
+    finally:
+        inspector.close()
+    assert not target.parent.exists()
+
+
 def test_native_missing_aac_capability_cannot_silently_remove_audio(tmp_path: Path) -> None:
     # Given: conversion support is missing in the linked build
     helper = inspection_helper(
@@ -779,7 +810,7 @@ def test_native_missing_aac_capability_cannot_silently_remove_audio(tmp_path: Pa
         behavior="if command == 'inspect_recording': error = 'local_capability_unavailable'",
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: preflight attempts audio negotiation
     outcome = preflight.run(
@@ -806,7 +837,7 @@ def test_native_header_only_trial_cannot_pass(tmp_path: Path) -> None:
         behavior="if command == 'inspect_recording':\n    pathlib.Path(request['output_path']).write_bytes(b'header')\n    inspection = dict(kind='recording',finalized=True,video_packets=0,audio_packets=1,output_bytes=6,signals={})",
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: negotiating recording profiles
     outcome = preflight.run(
@@ -823,7 +854,6 @@ def test_startup_budget_allows_multiple_operations_beyond_one_command_cap(tmp_pa
     # Given: several healthy operations each finish within the one-second operation cap
     helper = inspection_helper(tmp_path, behavior="time.sleep(.3)")
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path,
         rtsp_connect_timeout_s=1,
         rtsp_io_timeout_s=1,
         command_timeout_s=1,
@@ -852,7 +882,7 @@ def test_native_failed_audio_trial_retains_conversion_and_silent_order(tmp_path:
         behavior="if command == 'inspect_recording' and request['audio_mode'] != 'none': error = 'profile_validation_failed'",
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: profiles are negotiated
     outcome = preflight.run(
@@ -888,7 +918,7 @@ def test_native_timestamp_retry_retains_only_the_more_stable_success(
         ),
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: Python compares the bounded native timing evidence
     outcome = preflight.run(
@@ -926,7 +956,7 @@ def test_native_overlap_only_explicit_capacity_rejection_downgrades_preview(
         behavior=f"if command == 'inspect_overlap' and any(role['role'] == {selected_role!r} for role in request['roles']):\n    inspection = dict(kind='overlap',status={'session_limit' if denied else 'failed'!r},roles=[dict(role=role['role'],ok=False,error_code={failure!r},frames_decoded=0,video_packets=0,audio_packets=0) for role in request['roles']])",
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: startup classifies preview coexistence with recording
     outcome = preflight.run(
@@ -959,7 +989,7 @@ def test_preflight_credentials_tokens_and_private_paths_stay_outside_logs_and_ar
     monkeypatch.setattr("homesec.sources.rtsp.helper_client.subprocess.Popen", capture)
     url = "rtsp://secret-user:secret-password@camera/secret-path?token=secret-token"
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: successful native startup selects a recording profile
     with caplog.at_level("DEBUG"):
@@ -981,7 +1011,7 @@ def test_native_overlap_local_capability_failure_cannot_become_session_defaults(
         behavior="if command == 'inspect_overlap': inspection = dict(kind='overlap',status='failed',roles=[dict(role=role['role'],ok=False,error_code='local_capability_unavailable',frames_decoded=0,video_packets=0,audio_packets=0) for role in request['roles']])",
     )
     preflight = RTSPStartupPreflight(
-        output_dir=tmp_path, rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
     # When: native overlap validation cannot perform a required operation
     outcome = preflight.run(

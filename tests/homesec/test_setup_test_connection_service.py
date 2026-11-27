@@ -376,13 +376,12 @@ async def test_test_connection_camera_rtsp_success(
         def __init__(
             self,
             *,
-            output_dir: Path,
             rtsp_connect_timeout_s: float,
             rtsp_io_timeout_s: float,
             command_timeout_s: float,
             inspection: object,
         ) -> None:
-            _ = (output_dir, rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
+            _ = (rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
 
         def run(
             self,
@@ -505,13 +504,12 @@ async def test_test_connection_camera_rtsp_timeout_returns_failure(
         def __init__(
             self,
             *,
-            output_dir: Path,
             rtsp_connect_timeout_s: float,
             rtsp_io_timeout_s: float,
             command_timeout_s: float,
             inspection: object,
         ) -> None:
-            _ = (output_dir, rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
+            _ = (rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
 
         def run(
             self,
@@ -568,13 +566,12 @@ async def test_test_connection_camera_rtsp_preflight_error_details(
         def __init__(
             self,
             *,
-            output_dir: Path,
             rtsp_connect_timeout_s: float,
             rtsp_io_timeout_s: float,
             command_timeout_s: float,
             inspection: object,
         ) -> None:
-            _ = (output_dir, rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
+            _ = (rtsp_connect_timeout_s, rtsp_io_timeout_s, command_timeout_s)
 
         def run(
             self,

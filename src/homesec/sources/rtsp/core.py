@@ -478,7 +478,6 @@ class RTSPSource(ThreadedClipSource):
         self._timeout_capabilities = timeout_capabilities or get_global_rtsp_timeout_capabilities()
         self._inspection_helper_path = select_helper_path(config.runtime_preview)
         self._preflight = RTSPStartupPreflight(
-            output_dir=Path(config.output_dir),
             rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
             rtsp_io_timeout_s=self.rtsp_io_timeout_s,
             helper_path=self._inspection_helper_path,

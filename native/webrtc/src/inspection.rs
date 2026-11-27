@@ -4,6 +4,7 @@
 use crate::camera_input::InspectionInput;
 use crate::inspection_hardware;
 use crate::protocol::{self, Control};
+use crate::recording::{add_mp4_copy_stream, finish_mp4, mp4_stream_io};
 use ffmpeg::{Rational, codec, filter, format, frame, media};
 use ffmpeg_next as ffmpeg;
 use serde::{Deserialize, Serialize};
@@ -309,11 +310,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ..Reply::default()
     })?;
     let mut events = mio::Events::with_capacity(1);
-    let mut active: Option<(
-        Arc<AtomicBool>,
-        mpsc::Receiver<Reply>,
-        thread::JoinHandle<()>,
-    )> = None;
+    let mut active: Option<InspectionWorker> = None;
     loop {
         while let Ok(control) = requests.try_recv() {
             match control {
@@ -321,17 +318,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     operation: Operation::Stop,
                 }) => {
-                    if let Some((cancel, _, worker)) = active.take() {
-                        cancel.store(true, Ordering::Release);
-                        let deadline = Instant::now() + Duration::from_millis(400);
-                        while !worker.is_finished() && Instant::now() < deadline {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        if !worker.is_finished() {
-                            return Err("inspection_cleanup_failed".into());
-                        }
-                        let _ = worker.join();
-                    }
+                    stop_worker(active.take())?;
                     protocol::output(&Reply {
                         request_id,
                         ok: true,
@@ -340,17 +327,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     return Ok(());
                 }
                 Control::End => {
-                    if let Some((cancel, _, worker)) = active.take() {
-                        cancel.store(true, Ordering::Release);
-                        let deadline = Instant::now() + Duration::from_millis(400);
-                        while !worker.is_finished() && Instant::now() < deadline {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        if !worker.is_finished() {
-                            return Err("inspection_cleanup_failed".into());
-                        }
-                        let _ = worker.join();
-                    }
+                    stop_worker(active.take())?;
                     return Ok(());
                 }
                 Control::Request(request) => {
@@ -404,6 +381,28 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         poll.poll(&mut events, Some(Duration::from_millis(5)))?;
     }
 }
+
+type InspectionWorker = (
+    Arc<AtomicBool>,
+    mpsc::Receiver<Reply>,
+    thread::JoinHandle<()>,
+);
+
+fn stop_worker(active: Option<InspectionWorker>) -> Result<()> {
+    if let Some((cancel, _, worker)) = active {
+        cancel.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            return Err("inspection_cleanup_failed");
+        }
+        let _ = worker.join();
+    }
+    Ok(())
+}
+
 fn execute(operation: Operation, cancel: Arc<AtomicBool>) -> Result<Evidence> {
     match operation {
         Operation::InspectCapabilities { backend, device } => {
@@ -805,22 +804,6 @@ impl AudioConverter {
     }
 }
 
-fn copy_stream(
-    output: &mut format::context::Output,
-    parameters: codec::Parameters,
-    time_base: Rational,
-) -> Result<()> {
-    let mut stream = output
-        .add_stream(codec::encoder::find(codec::Id::None))
-        .map_err(|_| "local_capability_unavailable")?;
-    stream.set_parameters(parameters);
-    stream.set_time_base(time_base);
-    // SAFETY: the newly allocated output stream owns this parameter object.
-    unsafe {
-        (*stream.parameters().as_mut_ptr()).codec_tag = 0;
-    }
-    Ok(())
-}
 fn ticks(microseconds: i64, time_base: Rational) -> Result<i64> {
     if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
         return Err("profile_validation_failed");
@@ -894,38 +877,6 @@ fn trial_writer(
         signals,
     })
 }
-// libav does not consistently retain seek failures in AVIOContext.error. Keep
-// the actual I/O outcome so a failed MP4 trailer cannot pass as finalized.
-struct TrialWriter<T> {
-    inner: T,
-    failed: Arc<AtomicBool>,
-}
-impl<T: std::io::Write> std::io::Write for TrialWriter<T> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let result = self.inner.write(data);
-        if result.is_err() || matches!(result, Ok(0)) && !data.is_empty() {
-            self.failed.store(true, Ordering::Release);
-        }
-        result
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        let result = self.inner.flush();
-        if result.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        result
-    }
-}
-impl<T: std::io::Seek> std::io::Seek for TrialWriter<T> {
-    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-        let result = self.inner.seek(position);
-        if result.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        result
-    }
-}
-
 fn trial_mux(
     mut input: InspectionInput,
     writer: impl std::io::Write + std::io::Seek + Send + 'static,
@@ -933,13 +884,7 @@ fn trial_mux(
     duration: Duration,
     until: Option<Instant>,
 ) -> Result<(usize, usize, Signals)> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let writer = TrialWriter {
-        inner: writer,
-        failed: Arc::clone(&failed),
-    };
-    let io = format::context::StreamIo::from_write_seek_with_capacity(writer, 32 * 1024)
-        .map_err(|_| "profile_validation_failed")?;
+    let (io, write_failed) = mp4_stream_io(writer).map_err(|_| "profile_validation_failed")?;
     let video = video_stream(&input)?;
     let video_index = video.index();
     let video_time_base = video.time_base();
@@ -975,7 +920,8 @@ fn trial_mux(
     }
     let mut output = format::output_to_stream(io, None, Some("mp4"))
         .map_err(|_| "local_capability_unavailable")?;
-    copy_stream(&mut output, video.parameters().clone(), video_time_base)?;
+    add_mp4_copy_stream(&mut output, video.parameters(), video_time_base)
+        .map_err(|_| "local_capability_unavailable")?;
     let mut converter = if audio_mode == AudioMode::Aac {
         let audio = audio.as_ref().ok_or("profile_validation_failed")?;
         Some(AudioConverter::new(
@@ -986,7 +932,8 @@ fn trial_mux(
     } else {
         if audio_mode == AudioMode::Copy {
             let audio = audio.as_ref().ok_or("profile_validation_failed")?;
-            copy_stream(&mut output, audio.parameters().clone(), audio.time_base())?;
+            add_mp4_copy_stream(&mut output, audio.parameters(), audio.time_base())
+                .map_err(|_| "local_capability_unavailable")?;
         }
         None
     };
@@ -1048,7 +995,7 @@ fn trial_mux(
         // Wallclock mode is applied by libavformat before discovery buffering,
         // exactly like the existing executor's use_wallclock_as_timestamps.
         // Rebase the resulting effective clock rather than timing dequeue work.
-        let (mut pts, mut dts) = (
+        let (pts, dts) = (
             original_pts
                 .checked_sub(epoch_ticks)
                 .ok_or("profile_validation_failed")?,
@@ -1057,25 +1004,20 @@ fn trial_mux(
                 .ok_or("profile_validation_failed")?,
         );
         observe_timing(&mut signals, &mut clocks[track], dts, pts, track);
-        // The compatible CLI repairs backward DTS before muxing and reports a
-        // warning. Keep that successful-baseline behavior while returning the
-        // measured disorder, so policy can compare an explicit wallclock retry.
-        if let Some(previous) = previous_output_dts[track]
-            && dts <= previous
-        {
-            dts = previous.checked_add(1).ok_or("profile_validation_failed")?;
-            pts = pts.max(dts);
-        }
-        previous_output_dts[track] = Some(dts);
         packet.set_pts(Some(pts));
         packet.set_dts(Some(dts));
+        // The decoder uses the input clock. Copied packets use the muxer clock,
+        // where rounding can merge distinct source ticks into one output tick.
+        if track == 0 || converter.is_none() {
+            packet.rescale_ts(source_time_base, output_time_base);
+        }
+        repair_trial_dts(&mut packet, &mut previous_output_dts[track])?;
         if track == 1
             && let Some(converter) = &mut converter
         {
             converter.packet(&packet, &mut output)?;
         } else {
             packet.set_stream(track);
-            packet.rescale_ts(source_time_base, output_time_base);
             packet
                 .write_interleaved(&mut output)
                 .map_err(|_| "profile_validation_failed")?;
@@ -1096,15 +1038,24 @@ fn trial_mux(
     {
         return Err("profile_validation_failed");
     }
-    output
-        .write_trailer()
-        .map_err(|_| "profile_validation_failed")?;
-    crate::recording::flush_output(&mut output).map_err(|_| "profile_validation_failed")?;
-    if failed.load(Ordering::Acquire) {
-        return Err("profile_validation_failed");
-    }
-    drop(output);
+    finish_mp4(output, &write_failed).map_err(|_| "profile_validation_failed")?;
     Ok((video_packets, audio_packets, signals))
+}
+
+// Like the compatible CLI, repair DTS before muxing while returning the
+// original timing signals so Python can compare an explicit wallclock retry.
+fn repair_trial_dts(packet: &mut ffmpeg::Packet, previous: &mut Option<i64>) -> Result<()> {
+    let mut dts = packet.dts().ok_or("profile_validation_failed")?;
+    if let Some(last) = *previous
+        && dts <= last
+    {
+        dts = last.checked_add(1).ok_or("profile_validation_failed")?;
+        let pts = packet.pts().ok_or("profile_validation_failed")?;
+        packet.set_dts(Some(dts));
+        packet.set_pts(Some(pts.max(dts)));
+    }
+    *previous = Some(dts);
+    Ok(())
 }
 
 fn observe_timing(
@@ -1475,6 +1426,28 @@ mod tests {
         assert_eq!(metadata.audio_codec.as_deref(), Some("aac"));
         assert_eq!((metadata.width, metadata.height), (160, 120));
         assert!(metadata.fps.is_some_and(|fps| fps > 0.0));
+    }
+
+    #[test]
+    fn trial_repairs_timestamps_that_collide_on_the_muxer_clock() {
+        // Given: Distinct MPEG audio RTP timestamps round to one MP4 timestamp.
+        let mut packets = [1, 2].map(|timestamp| {
+            let mut packet = ffmpeg::Packet::empty();
+            packet.set_dts(Some(timestamp));
+            packet.set_pts(Some(timestamp));
+            packet.rescale_ts(Rational(1, 90_000), Rational(1, 48_000));
+            assert_eq!(packet.dts(), Some(1));
+            packet
+        });
+        // When: Repairing timestamps using the muxer's units.
+        let mut previous = None;
+        for packet in &mut packets {
+            repair_trial_dts(packet, &mut previous).unwrap();
+        }
+        // Then: MP4 sees monotonic DTS and presentation time at or after DTS.
+        assert_eq!(packets[0].dts(), Some(1));
+        assert_eq!(packets[1].dts(), Some(2));
+        assert_eq!(packets[1].pts(), Some(2));
     }
 
     #[test]

@@ -11,8 +11,10 @@ use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
 use h264_reader::rbsp::BitRead;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
@@ -175,6 +177,7 @@ struct Stream {
 
 pub struct Mp4Recorder {
     output: format::context::Output,
+    write_failed: Arc<AtomicBool>,
     streams: Vec<Stream>,
     file: Option<File>,
     started: bool,
@@ -205,22 +208,14 @@ impl Mp4Recorder {
         let movie_timescale = validate_tracks(&video, audio.as_ref())?;
         ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Quiet);
         ffmpeg::init().map_err(|_| "recording_muxer_unavailable")?;
-        let io = format::context::StreamIo::from_write_seek_with_capacity(writer, IO_BUFFER_BYTES)
-            .map_err(|_| "recording_open_failed")?;
+        let (io, write_failed) = mp4_stream_io(writer).map_err(|_| "recording_open_failed")?;
         let mut output = format::output_to_stream(io, None, Some("mp4"))
             .map_err(|_| "recording_muxer_unavailable")?;
         let configs = std::iter::once(video).chain(audio);
         let mut streams = Vec::with_capacity(2);
         for config in configs {
-            let mut stream = output
-                .add_stream(codec::encoder::find(codec::Id::None))
+            add_mp4_copy_stream(&mut output, config.parameters, config.time_base)
                 .map_err(|_| "recording_header_failed")?;
-            stream.set_parameters(config.parameters);
-            stream.set_time_base(config.time_base);
-            // SAFETY: this is the newly created output stream's owned mutable
-            // parameter object. Codec tags are container-specific; let MP4
-            // choose its own rather than retaining the input container's tag.
-            unsafe { (*stream.parameters().as_mut_ptr()).codec_tag = 0 };
             streams.push(Stream {
                 source_time_base: config.time_base,
                 output_time_base: config.time_base,
@@ -245,6 +240,7 @@ impl Mp4Recorder {
         }
         Ok(Self {
             output,
+            write_failed,
             streams,
             file: None,
             started: false,
@@ -316,23 +312,18 @@ impl Mp4Recorder {
             .write(&mut self.output)
             .map_err(|_| "recording_write_failed")?;
         stream.previous_dts = Some(dts);
-        self.flush()?;
+        flush_output(&mut self.output)?;
+        if self.write_failed.load(Ordering::Acquire) {
+            return Err("recording_write_failed");
+        }
         Ok(WriteOutcome::Written)
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        flush_output(&mut self.output)
     }
 
     /// Consume the writer to make finalization explicit and impossible twice.
     /// An owner must only deliver a clip after this returns success. Drop closes
     /// resources but cannot report errors or promise a finalized/playable file.
-    pub fn finish(mut self) -> Result<()> {
-        let trailer = self
-            .output
-            .write_trailer()
-            .map_err(|_| "recording_finalize_failed");
-        let flush = self.flush();
+    pub fn finish(self) -> Result<()> {
+        let finalized = finish_mp4(self.output, &self.write_failed);
         let sync = self
             .file
             .as_ref()
@@ -341,8 +332,7 @@ impl Mp4Recorder {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        trailer?;
-        flush?;
+        finalized?;
         sync?;
         if !self.started {
             return Err("recording_no_keyframe");
@@ -351,8 +341,87 @@ impl Mp4Recorder {
     }
 }
 
+pub(crate) fn add_mp4_copy_stream(
+    output: &mut format::context::Output,
+    parameters: codec::Parameters,
+    time_base: Rational,
+) -> std::result::Result<(), ffmpeg::Error> {
+    let mut stream = output.add_stream(codec::encoder::find(codec::Id::None))?;
+    stream.set_parameters(parameters);
+    stream.set_time_base(time_base);
+    // SAFETY: The new output stream owns these mutable parameters. Clear
+    // container-specific input tags so the MP4 muxer can select its own.
+    unsafe { (*stream.parameters().as_mut_ptr()).codec_tag = 0 };
+    Ok(())
+}
+
+// libav does not consistently retain failed seeks in AVIOContext.error.
+// Retain callback failures until after the output has closed its Rust writer.
+struct Mp4Writer<T> {
+    inner: T,
+    failed: Arc<AtomicBool>,
+}
+
+impl<T: Write> Write for Mp4Writer<T> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let result = self.inner.write(bytes);
+        if matches!(&result, Err(error) if error.kind() != io::ErrorKind::Interrupted) {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.inner.flush();
+        if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+impl<T: Seek> Seek for Mp4Writer<T> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let result = self.inner.seek(position);
+        if matches!(&result, Err(error) if error.kind() != io::ErrorKind::Interrupted) {
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+}
+
+pub(crate) fn mp4_stream_io(
+    writer: impl Write + Seek + Send + 'static,
+) -> std::result::Result<(format::context::StreamIo, Arc<AtomicBool>), ffmpeg::Error> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let writer = Mp4Writer {
+        inner: writer,
+        failed: Arc::clone(&failed),
+    };
+    let io = format::context::StreamIo::from_write_seek_with_capacity(writer, IO_BUFFER_BYTES)?;
+    Ok((io, failed))
+}
+
+pub(crate) fn finish_mp4(
+    mut output: format::context::Output,
+    write_failed: &AtomicBool,
+) -> Result<()> {
+    let trailer = output
+        .write_trailer()
+        .map_err(|_| "recording_finalize_failed");
+    let flushed = flush_output(&mut output);
+    // StreamIo drops here and flushes the underlying Rust writer.
+    drop(output);
+    trailer?;
+    flushed?;
+    if write_failed.load(Ordering::Acquire) {
+        return Err("recording_finalize_failed");
+    }
+    Ok(())
+}
+
 /// Explicit flushing exposes errors otherwise lost by AVIO destructor cleanup.
-pub(crate) fn flush_output(output: &mut format::context::Output) -> Result<()> {
+fn flush_output(output: &mut format::context::Output) -> Result<()> {
     // SAFETY: the output owns a live custom AVIOContext for this entire borrow.
     unsafe {
         let io = (*output.as_mut_ptr()).pb;
@@ -595,7 +664,7 @@ fn validate_aac(extra: &[u8], sample_rate: i32, channels: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{self, Cursor, SeekFrom};
+    use std::io::Cursor;
 
     struct FailedDisk(Cursor<Vec<u8>>);
 
@@ -615,6 +684,41 @@ mod tests {
     impl Seek for FailedDisk {
         fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
             self.0.seek(position)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FinalizationFault {
+        Seek,
+        Flush,
+    }
+
+    struct FailedFinalization {
+        bytes: Cursor<Vec<u8>>,
+        fault: FinalizationFault,
+    }
+
+    impl Write for FailedFinalization {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if matches!(self.fault, FinalizationFault::Flush) {
+                return Err(io::Error::other("failed to flush the writer"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Seek for FailedFinalization {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            if matches!(self.fault, FinalizationFault::Seek)
+                && matches!(position, SeekFrom::Start(offset) if offset < self.bytes.position())
+            {
+                return Err(io::Error::other("failed to seek back during finalization"));
+            }
+            self.bytes.seek(position)
         }
     }
 
@@ -652,5 +756,38 @@ mod tests {
         // Then: The stable storage failure survives finalization instead of silently losing data.
         assert_eq!(result, Err("recording_write_failed"));
         assert_eq!(recorder.finish(), Err("recording_write_failed"));
+    }
+
+    #[test]
+    fn failed_trailer_seek_or_writer_flush_cannot_report_a_completed_clip() {
+        // Given: Real H.264 and a writer which refuses a trailer seek or final flush.
+        ffmpeg::init().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/recording/h264-aac-bframes.mp4");
+        for fault in [FinalizationFault::Seek, FinalizationFault::Flush] {
+            let mut input = format::input(&path).unwrap();
+            let stream = input.stream(0).unwrap();
+            let video = StreamConfig::copy(stream.parameters(), stream.time_base()).unwrap();
+            let writer = FailedFinalization {
+                bytes: Cursor::new(Vec::new()),
+                fault,
+            };
+            let mut recorder = Mp4Recorder::from_writer(writer, video, None).unwrap();
+            let (_, first) = input.packets().next().unwrap();
+            // When: A keyframe reaches the writer and the actual MP4 muxer finalizes it.
+            assert_eq!(
+                recorder.push(EncodedPacket {
+                    track: Track::Video,
+                    data: first.data().unwrap(),
+                    pts: first.pts().unwrap(),
+                    dts: first.dts().unwrap(),
+                    duration: first.duration(),
+                    keyframe: true,
+                }),
+                Ok(WriteOutcome::Written)
+            );
+            // Then: The caller cannot publish a completed clip after either failure.
+            assert_eq!(recorder.finish(), Err("recording_finalize_failed"));
+        }
     }
 }

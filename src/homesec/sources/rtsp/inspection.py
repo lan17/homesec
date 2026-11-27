@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from shutil import rmtree
+from tempfile import mkdtemp
 from threading import Event, Lock
 from typing import Annotated, Literal
 
@@ -201,6 +202,9 @@ class InspectionGroup:
     """
 
     CLEANUP_BUDGET_S = 0.8
+    # Reserve space inside the IPC deadline for native input/role teardown and the reply.
+    _REPLY_BUDGET_S = 0.25
+    _OVERLAP_REPLY_BUDGET_S = 0.45
 
     def __init__(
         self,
@@ -212,15 +216,16 @@ class InspectionGroup:
     ) -> None:
         self._helper_path = helper_path
         self._total_timeout_s = max(0.1, total_timeout_s)
-        self._connect_timeout_s = max(0.001, min(120.0, connect_timeout_s))
-        self._io_timeout_s = max(0.001, min(120.0, io_timeout_s))
+        # Zero disables the per-phase timeout. The operation deadline still applies.
+        self._connect_timeout_s = min(120.0, connect_timeout_s) if connect_timeout_s > 0 else 120.0
+        self._io_timeout_s = min(120.0, io_timeout_s) if io_timeout_s > 0 else 120.0
         self._deadline: float | None = None
         self._cancelled = Event()
         self._closed = False
         self._terminal_code: str | None = None
         self._lock = Lock()
         self._helper: HelperClient[InspectionRequest, InspectionReply] | None = None
-        self._temporary: TemporaryDirectory[str] | None = None
+        self._trial: Path | None = None
 
     def __enter__(self) -> InspectionGroup:
         self._deadline = time.monotonic() + self._total_timeout_s
@@ -242,18 +247,32 @@ class InspectionGroup:
                     helper.stop(timeout_s=self.CLEANUP_BUDGET_S)
                 except HelperError as exc:
                     # Keep artifacts owned if an actual writer could still be alive.
-                    raise InspectionFailure("cleanup_failed") from exc
+                    self._terminal_code = "cleanup_failed"
+                    raise InspectionFailure("cleanup_failed", terminal=True) from exc
                 self._helper = None
-            if self._temporary is not None:
-                self._temporary.cleanup()
-                self._temporary = None
+            if self._trial is not None:
+                try:
+                    rmtree(self._trial.parent)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    self._terminal_code = "cleanup_failed"
+                    raise InspectionFailure("cleanup_failed", terminal=True) from exc
+                self._trial = None
 
     def trial_path(self) -> Path:
         with self._lock:
             self._check_remaining()
-            if self._temporary is None:
-                self._temporary = TemporaryDirectory(prefix="homesec-native-inspection-")
-            return Path(self._temporary.name) / "trial.mp4"
+            if self._trial is None:
+                # Only explicit close may remove this directory after a failed reap.
+                self._trial = Path(mkdtemp(prefix="homesec-native-inspection-")) / "trial.mp4"
+            return self._trial
+
+    def release_trial(self) -> None:
+        """Release a completed trial for reuse. A closing owner handles its own artifacts."""
+        with self._lock:
+            if not self._closed and self._trial is not None:
+                self._trial.unlink(missing_ok=True)
 
     def _check_remaining(self) -> float:
         if self._cancelled.is_set():
@@ -278,18 +297,28 @@ class InspectionGroup:
                         reply_model=InspectionReply,
                         context="Inspection",
                     )
-                    ready = self._helper.wait_ready(min(2.0, remaining))
-                    if not ready.ok or ready.inspection_version != 1:
-                        raise InspectionFailure("local_capability_unavailable")
+                    try:
+                        ready = self._helper.wait_ready(min(2.0, remaining))
+                        if not ready.ok or ready.inspection_version != 1:
+                            raise InspectionFailure("local_capability_unavailable", terminal=True)
+                    except (OSError, HelperError):
+                        self._closed = True
+                        raise
                 helper = self._helper
                 remaining = min(timeout_s, self._check_remaining())
             # Release the owner lock while waiting, so cancellation can kill native work.
             shared: dict[str, object] = {}
             if command != "inspect_capabilities":
+                reply_budget = (
+                    self._OVERLAP_REPLY_BUDGET_S
+                    if command == "inspect_overlap"
+                    else self._REPLY_BUDGET_S
+                )
+                operation_timeout = min(120.0, remaining - min(reply_budget, remaining / 2))
                 shared = {
-                    "operation_timeout_s": remaining,
-                    "connect_timeout_s": min(self._connect_timeout_s, remaining),
-                    "io_timeout_s": min(self._io_timeout_s, remaining),
+                    "operation_timeout_s": operation_timeout,
+                    "connect_timeout_s": min(self._connect_timeout_s, operation_timeout),
+                    "io_timeout_s": min(self._io_timeout_s, operation_timeout),
                 }
             reply = helper.request(command, timeout_s=remaining, **shared, **fields)
             if not reply.ok:
