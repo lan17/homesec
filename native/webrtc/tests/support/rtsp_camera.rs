@@ -514,7 +514,8 @@ fn stream_h264(
             timestamp = 0;
         }
         let packet_timestamp = match (mode, frame_index) {
-            ("CLOCK_SINGLE_DUPLICATE", 14) => timestamp - 9000,
+            ("CLOCK_REPEATED", 14) => timestamp - 9000,
+            ("CLOCK_REPEATED", 15) => timestamp - 18_000,
             ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
             _ => timestamp,
         };

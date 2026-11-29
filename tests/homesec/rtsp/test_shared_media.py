@@ -127,7 +127,12 @@ for line in sys.stdin:
             if path.exists() or path.is_symlink():
                 emit({'request_id': request['request_id'], 'ok': False, 'error_code': 'recording_path_exists'})
                 continue
-            path.with_name(path.name + '.partial').write_bytes(b'container pending finish')
+            data = (
+                Path(FINALIZED_FIXTURE).read_bytes()
+                if mode == 'exit_after_finalized_status'
+                else b'container pending finish'
+            )
+            path.with_name(path.name + '.partial').write_bytes(data)
             recordings[request['recording_id']] = path
             reply['recording_active'] = True
             if mode == 'pending_recording_start' or (
@@ -163,6 +168,11 @@ for line in sys.stdin:
     elif command == 'recording_status':
         if mode == 'exit_on_status':
             sys.exit(2)
+        if mode == 'exit_after_finalized_status':
+            path = recordings.pop(request['recording_id'])
+            path.with_name(path.name + '.partial').replace(path)
+            emit(dict(reply, recording_active=False, recording_finalized=True))
+            break
         reply['recording_active'] = request['recording_id'] in recordings
         reply['recording_finalized'] = request['recording_id'] in completed_recordings
     elif command == 'start':
@@ -204,9 +214,14 @@ for line in sys.stdin:
 """
 
 
-def helper_script(tmp_path: Path, mode: str = "normal") -> Path:
+def helper_script(
+    tmp_path: Path, mode: str = "normal", *, finalized_fixture: Path | None = None
+) -> Path:
     path = tmp_path / "shared-helper"
-    path.write_text(f"#!{sys.executable}\n" + _HELPER.replace("MODE", repr(mode)))
+    path.write_text(
+        f"#!{sys.executable}\n"
+        f"FINALIZED_FIXTURE = {str(finalized_fixture)!r}\n" + _HELPER.replace("MODE", repr(mode))
+    )
     path.chmod(0o700)
     return path
 
@@ -688,17 +703,26 @@ def test_source_hands_off_only_finalized_native_files(
         assert len(final_files) == int(finalized)
         assert len(partial_files) == int(not finalized)
         if mode == "complete_during_reconnect":
-            media_commands = commands(helper)
-            assert [
-                command
-                for command in media_commands
-                if command in ("recording_status", "stop_recording")
-            ] == ["recording_status", "recording_status", "stop_recording"]
-            assert (
-                media_commands.index("recording_status")
-                < media_commands.index("discard_frame")
-                < media_commands.index("stop_recording")
+            media_requests = requests(helper)
+            recording_pid = next(
+                record["pid"]
+                for record in media_requests
+                if record["request"]["command"] == "start_recording"
             )
+            media_commands = [
+                record["request"]["command"]
+                for record in media_requests
+                if record["pid"] == recording_pid
+            ]
+            status_checks = [
+                offset
+                for offset, command in enumerate(media_commands)
+                if command == "recording_status"
+            ]
+            assert len(status_checks) == 2
+            assert status_checks[0] < media_commands.index("discard_frame") < status_checks[1]
+            assert "stop_recording" not in media_commands
+            assert "stop" not in media_commands
             assert "recording_process_died" not in {
                 getattr(record, "event_type", None) for record in caplog.records
             }
@@ -761,6 +785,31 @@ def _source_with_compatible_recording(helper: Path, output_dir: Path) -> RTSPSou
         )
     )
     return source
+
+
+def test_source_keeps_native_finalization_receipt_after_helper_exit(tmp_path: Path) -> None:
+    # Given: An independent recorder will publish a complete clip before acknowledging status.
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "native/webrtc/tests/fixtures/recording/h264-aac-bframes.mp4"
+    )
+    helper = helper_script(tmp_path, "exit_after_finalized_status", finalized_fixture=fixture)
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    clips: list[Clip] = []
+    source.register_callback(clips.append)
+
+    try:
+        # When: The helper acknowledges finalization and exits before another request.
+        source.start_recording()
+        assert not source.check_recording_health()
+
+        # Then: The confirmed playable file is handed off once without another stop RPC.
+        assert commands(helper) == ["start_recording", "recording_status"]
+        assert len(clips) == 1
+        assert clips[0].local_path.read_bytes() == fixture.read_bytes()
+    finally:
+        source.cleanup()
+    assert len(clips) == 1
 
 
 @pytest.mark.asyncio

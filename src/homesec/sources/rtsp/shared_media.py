@@ -647,7 +647,7 @@ class NativeRecorder:
                     and response.recording_active is False
                     and response.recording_finalized
                 ):
-                    handle.exit_code = 0
+                    self._settle(handle, True)
                     return False
                 self.failure_reason = _recording_reason(response.error_code, "recording_inactive")
             except HelperTimeoutError:

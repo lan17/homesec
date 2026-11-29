@@ -77,12 +77,12 @@ fn native_hls_copies_and_transcodes_playable_rolling_segments() {
 }
 
 #[test]
-fn native_hls_keeps_copy_and_transcode_windows_live_after_a_duplicate_video_timestamp() {
-    // Given: A 10 fps camera repeats its timestamp at access unit 14,
-    // while sending distinct reference frames and then resuming its clock.
-    // When/Then: Both HLS modes publish rolling, decodable segments past that packet.
-    verify_window("CLOCK_SINGLE_DUPLICATE", "copy", "none", false);
-    verify_window("CLOCK_SINGLE_DUPLICATE", "libx264", "none", false);
+fn native_hls_keeps_copy_and_transcode_windows_live_after_repeated_video_timestamps() {
+    // Given: A 10 fps camera assigns one timestamp to three distinct
+    // consecutive access units, then resumes its clock.
+    // When/Then: Both HLS modes publish rolling, decodable segments past those packets.
+    verify_window("CLOCK_REPEATED", "copy", "none", false);
+    verify_window("CLOCK_REPEATED", "libx264", "none", false);
 }
 
 #[cfg(target_os = "macos")]

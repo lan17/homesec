@@ -327,7 +327,8 @@ fn write_audio(
 struct HlsMuxer {
     context: format::context::Output,
     clocks: [Option<Rational>; 2],
-    previous_video_dts: Option<i64>,
+    // The source DTS and the last DTS accepted by the muxer use different clocks.
+    previous_video_dts: Option<(i64, i64)>,
 }
 
 impl HlsMuxer {
@@ -408,28 +409,32 @@ impl HlsMuxer {
         let clock = self.clocks[track].ok_or("hls_output_failed")?;
         packet.set_stream(track);
         packet.set_position(-1);
+        let source_dts = packet.dts();
         packet.rescale_ts(source_clock, clock);
         if track == 0
-            && let Some(dts) = packet.dts()
+            && let (Some(source_dts), Some(mux_dts)) = (source_dts, packet.dts())
         {
-            if self
-                .previous_video_dts
-                .is_some_and(|previous| dts < previous)
-            {
-                return Err("hls_write_failed");
+            let mut written_dts = mux_dts;
+            if let Some((previous_source_dts, previous_written_dts)) = self.previous_video_dts {
+                if source_dts < previous_source_dts {
+                    return Err("hls_write_failed");
+                }
+                // A copied access unit may be a reference. Keep it and shift
+                // PTS by the same amount as DTS when the mux clock collides.
+                if mux_dts <= previous_written_dts {
+                    written_dts = previous_written_dts
+                        .checked_add(1)
+                        .ok_or("hls_write_failed")?;
+                    let shift = written_dts.checked_sub(mux_dts).ok_or("hls_write_failed")?;
+                    let written_pts = packet
+                        .pts()
+                        .and_then(|pts| pts.checked_add(shift))
+                        .ok_or("hls_write_failed")?;
+                    packet.set_dts(Some(written_dts));
+                    packet.set_pts(Some(written_pts));
+                }
             }
-            // A copied access unit may be a reference. Preserve it and its
-            // composition offset while giving the muxer a distinct DTS.
-            if self.previous_video_dts == Some(dts) {
-                let next_dts = dts.checked_add(1).ok_or("hls_write_failed")?;
-                let next_pts = packet
-                    .pts()
-                    .and_then(|pts| pts.checked_add(1))
-                    .ok_or("hls_write_failed")?;
-                packet.set_dts(Some(next_dts));
-                packet.set_pts(Some(next_pts));
-            }
-            self.previous_video_dts = packet.dts();
+            self.previous_video_dts = Some((source_dts, written_dts));
         }
         packet
             .write_interleaved(&mut self.context)
