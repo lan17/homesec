@@ -6,5 +6,6 @@
 - [x] Verify native WebRTC copy and conversion, viewer delivery, shared-input failure recovery, and recording isolation.
 - [x] Verify real native HLS segments and audio, rolling playlist, software fallback, recording priority, and cleanup.
 - [x] Audit production launch paths and verify the application on macOS and native helper on Linux ARM64 with media executables absent.
-- [ ] Finish emulated Linux x86-64 checks and validate the physical Linux hardware and representative camera configurations in the coverage matrix.
+- [x] Run the no-CLI software checks in emulated Linux x86-64.
+- [ ] Validate physical Linux hardware and representative real camera configurations in the coverage matrix.
 - [ ] Run strict OpenSpec and full repository validation, then repeat independent review rounds until clean.

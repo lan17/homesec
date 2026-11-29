@@ -50,6 +50,7 @@ if trace.exists() and mode in (
 ):
     mode = 'normal'
 recordings = {}
+completed_recordings = set()
 pending_recordings = set()
 peers = {}
 preview = False
@@ -96,6 +97,12 @@ for line in sys.stdin:
     elif command == 'discard_frame':
         if motion_id is None or request.get('motion_id') != motion_id:
             reply.update(ok=False, error_code='motion_generation_mismatch')
+        elif mode == 'complete_during_reconnect':
+            for recording_id, path in list(recordings.items()):
+                path.with_name(path.name + '.partial').replace(path)
+                completed_recordings.add(recording_id)
+                del recordings[recording_id]
+            reply['frame_available'] = False
         else:
             reply['frame_available'] = True
     elif command == 'stop_motion':
@@ -150,11 +157,14 @@ for line in sys.stdin:
                 sys.exit(0)
         elif path is not None:
             reply.update(ok=False, error_code='recording_finalize_failed')
+        elif request['recording_id'] in completed_recordings:
+            reply['recording_finalized'] = True
         reply['recording_active'] = False
     elif command == 'recording_status':
         if mode == 'exit_on_status':
             sys.exit(2)
         reply['recording_active'] = request['recording_id'] in recordings
+        reply['recording_finalized'] = request['recording_id'] in completed_recordings
     elif command == 'start':
         if preview:
             reply.update(ok=False, error_code='preview_already_active')
@@ -603,10 +613,15 @@ def test_consumers_share_helper_and_detach_without_interrupting_rotation(
     assert commands(helper)[-1] == "stop"
 
 
-@pytest.mark.parametrize("mode", ["normal", "finish_failure", "exit_on_status"])
+@pytest.mark.parametrize(
+    "mode", ["normal", "finish_failure", "exit_on_status", "complete_during_reconnect"]
+)
 @pytest.mark.parametrize("video_codec", ["copy", "h264"])
 def test_source_hands_off_only_finalized_native_files(
-    tmp_path: Path, mode: str, video_codec: Literal["copy", "h264"]
+    tmp_path: Path,
+    mode: str,
+    video_codec: Literal["copy", "h264"],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Given: the actual source wiring with a negotiated H264/AAC profile and helper boundary
     helper = helper_script(tmp_path, mode)
@@ -616,6 +631,7 @@ def test_source_hands_off_only_finalized_native_files(
             "detect_rtsp_url": "rtsp://camera/sub",
             "output_dir": str(tmp_path / "recordings"),
             "stream": {"disable_hwaccel": True},
+            "reconnect": {"max_attempts": 2},
             "__runtime_preview__": {
                 "enabled": True,
                 "backend": "webrtc",
@@ -656,21 +672,55 @@ def test_source_hands_off_only_finalized_native_files(
         offer = source.negotiate_preview(PreviewOffer(sdp="v=0"), time.time() + 10)
         assert isinstance(offer, PreviewAnswer)
         source.stop_preview()
-        if mode == "exit_on_status":
+        if mode == "complete_during_reconnect":
+            assert not source._reconnect_frame_pipeline(aggressive=True)
+        elif mode == "exit_on_status":
             assert not source.check_recording_health()
         else:
             assert source.check_recording_health()
             source.stop_recording()
 
-        # Then: incomplete bytes stay outside replay paths and never reach the clip callback
-        assert len(clips) == int(mode == "normal")
+        # Then: only finalized bytes reach the clip callback, even when motion stays down
+        finalized = mode in ("normal", "complete_during_reconnect")
+        assert len(clips) == int(finalized)
         final_files = list((tmp_path / "recordings").glob("*.mp4"))
         partial_files = list((tmp_path / "recordings").glob("*.partial"))
-        assert len(final_files) == int(mode == "normal")
-        assert len(partial_files) == int(mode != "normal")
+        assert len(final_files) == int(finalized)
+        assert len(partial_files) == int(not finalized)
+        if mode == "complete_during_reconnect":
+            media_commands = commands(helper)
+            assert [
+                command
+                for command in media_commands
+                if command in ("recording_status", "stop_recording")
+            ] == ["recording_status", "recording_status", "stop_recording"]
+            assert (
+                media_commands.index("recording_status")
+                < media_commands.index("discard_frame")
+                < media_commands.index("stop_recording")
+            )
+            assert "recording_process_died" not in {
+                getattr(record, "event_type", None) for record in caplog.records
+            }
         if clips:
             assert clips[0].local_path == final_files[0]
-        assert len({record["pid"] for record in requests(helper)}) == 1
+        assert (
+            len(
+                {
+                    record["pid"]
+                    for record in requests(helper)
+                    if record["request"]["command"]
+                    in (
+                        "start_recording",
+                        "recording_status",
+                        "stop_recording",
+                        "offer",
+                        "stop_preview",
+                    )
+                }
+            )
+            == 1
+        )
         start_recording = next(
             record["request"]
             for record in requests(helper)

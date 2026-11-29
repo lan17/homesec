@@ -185,6 +185,7 @@ fn serve_rtsp_camera(
     let encoding = if codec == "H265" { "H265" } else { "H264" };
     let audio_only = codec == "AUDIO_ONLY";
     let broken_audio = codec == "H264_AAC_BROKEN";
+    let refuse_audio_setup = codec == "AUDIO_SETUP_REFUSED";
     let copied_audio = match codec {
         "H264_AC3" => Some("ac3"),
         "H264_ALAC" => Some("alac"),
@@ -192,7 +193,7 @@ fn serve_rtsp_camera(
         "H264_MP2" => Some("mp2"),
         "H264_MP3" => Some("mp3"),
         "H264_PCMA" => Some("pcm_alaw"),
-        "H264_PCMU" => Some("pcm_mulaw"),
+        "H264_PCMU" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => Some("pcm_mulaw"),
         "H264_OPUS" => Some("libopus"),
         _ => None,
     };
@@ -204,7 +205,9 @@ fn serve_rtsp_camera(
     let audio = matches!(codec, "H264_AAC" | "H264_AAC_BURST")
         || audio_only
         || broken_audio
+        || refuse_audio_setup
         || copied_audio.is_some();
+    let send_audio = audio && !refuse_audio_setup;
     let mut sdp = format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 101\r\na=rtpmap:101 {encoding}/90000\r\na=fmtp:101 packetization-mode=1;profile-level-id={:02x}{:02x}{:02x};sprop-parameter-sets={},{}\r\na=control:trackID=0\r\n",
         sps[1],
@@ -309,13 +312,13 @@ fn serve_rtsp_camera(
                 }
             }
         }
-        if method == "SETUP" {
-            if request
+        let setup_audio = method == "SETUP"
+            && request
                 .split_whitespace()
                 .nth(1)
-                .unwrap()
-                .ends_with("trackID=1")
-            {
+                .is_some_and(|uri| uri.ends_with("trackID=1"));
+        if method == "SETUP" {
+            if setup_audio {
                 audio_channel = channel;
             } else {
                 video_channel = channel;
@@ -326,10 +329,11 @@ fn serve_rtsp_camera(
             codec,
             "SESSION_LIMIT" | "SESSION_PHRASE" | "SESSION_MAX_CONNECTIONS" | "GENERIC_503"
         ) && method == "SETUP")
+            || (refuse_audio_setup && setup_audio)
             || (codec == "AUTH_FAILURE" && method == "DESCRIBE")
         {
             let status = match codec {
-                "SESSION_LIMIT" => "453 Not Enough Bandwidth",
+                "SESSION_LIMIT" | "AUDIO_SETUP_REFUSED" => "453 Not Enough Bandwidth",
                 "SESSION_PHRASE" => "503 Too Many Sessions",
                 "SESSION_MAX_CONNECTIONS" => "503 MaX NuMbEr Of CoNnEcTiOnS ReAcHeD",
                 "GENERIC_503" => "503 Service Unavailable",
@@ -359,7 +363,7 @@ fn serve_rtsp_camera(
                 headers.push_str("Session: fixture\r\nRange: npt=0.000-\r\n");
                 if codec != "UNTIMED_INITIAL_IDR" {
                     headers.push_str(&format!("RTP-Info: url={url}/trackID=0;seq=1;rtptime=0"));
-                    if audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
+                    if send_audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
                     headers.push_str("\r\n");
                 }
             },
@@ -391,7 +395,7 @@ fn serve_rtsp_camera(
                     stream_mpegts(writer, stop, video_channel);
                     return;
                 }
-                let audio_worker = if audio {
+                let audio_worker = if send_audio {
                     // Both sender reports share one NTP epoch, while the first
                     // AAC sample deliberately begins 250ms after video time zero.
                     if !sender_report(&writer, video_channel + 1, 0x12345678)
@@ -493,9 +497,15 @@ fn stream_h264(
         {
             return;
         }
-        if mode == "LATE_CLOSE" && frame_index == 30 {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
-            return;
+        if frame_index == 30 {
+            match mode {
+                "LATE_CLOSE" | "H264_PCMU_LATE_CLOSE" => {
+                    let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                "H264_PCMU_LATE_STALL" => return,
+                _ => {}
+            }
         }
         if mode == "CLOCK_BACKWARDS" && frame_index == 30 {
             timestamp -= 18_000;
@@ -503,10 +513,10 @@ fn stream_h264(
         if mode == "CLOCK_RESET" && frame_index >= 30 {
             timestamp = 0;
         }
-        let packet_timestamp = if mode == "CLOCK_SINGLE_BACKWARDS" && frame_index == 14 {
-            timestamp - 13_000
-        } else {
-            timestamp
+        let packet_timestamp = match (mode, frame_index) {
+            ("CLOCK_SINGLE_DUPLICATE", 14) => timestamp - 9000,
+            ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
+            _ => timestamp,
         };
         let mut payloads = Vec::new();
         let first_slice = frame.iter().position(|nal| nal[0] & 31 == 5);

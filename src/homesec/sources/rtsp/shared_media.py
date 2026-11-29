@@ -631,28 +631,30 @@ class NativeRecorder:
     def is_alive(self, proc: RecordingHandle) -> bool:
         handle = self._check_handle(proc)
         self.failure_reason = None
+        if handle.exit_code == 0:
+            return False
         if handle.returncode is not None:
-            active = False
-            if handle.returncode != 0:
-                self.failure_reason = "recording_worker_exited"
+            self.failure_reason = "recording_worker_exited"
         else:
             try:
                 response = handle.helper.request(
                     "recording_status", recording_id=handle.recording_id
                 )
-                active = response.ok and response.recording_active is True
-                if not active:
-                    self.failure_reason = _recording_reason(
-                        response.error_code, "recording_inactive"
-                    )
+                if response.ok and response.recording_active is True:
+                    return True
+                if (
+                    response.ok
+                    and response.recording_active is False
+                    and response.recording_finalized
+                ):
+                    handle.exit_code = 0
+                    return False
+                self.failure_reason = _recording_reason(response.error_code, "recording_inactive")
             except HelperTimeoutError:
-                active = False
                 self.failure_reason = "recording_status_timeout"
             except HelperError:
-                active = False
                 self.failure_reason = "recording_worker_unavailable"
-        if not active and handle.returncode != 0:
-            handle.exit_code = 1
-            if handle.session is self._session:
-                self._shared_failed = True
-        return active
+        handle.exit_code = 1
+        if handle.session is self._session:
+            self._shared_failed = True
+        return False

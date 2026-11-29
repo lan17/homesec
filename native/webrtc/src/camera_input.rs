@@ -43,6 +43,33 @@ pub enum Event {
         track: Track,
         packet: ffmpeg::Packet,
     },
+    ReadEnded(MediaReadEnd),
+}
+
+#[derive(Clone, Copy)]
+pub enum MediaReadEnd {
+    Eof,
+    Timeout,
+}
+
+impl MediaReadEnd {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Eof => "rtsp_source_failed",
+            Self::Timeout => "rtsp_timeout",
+        }
+    }
+
+    fn report(
+        self,
+        media_started: bool,
+        publish: &mut impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        if media_started {
+            publish(Event::ReadEnded(self))?;
+        }
+        Err(self.code())
+    }
 }
 
 pub(crate) struct VideoStart {
@@ -115,6 +142,7 @@ impl VideoStart {
 struct StartupOptions {
     readiness_deadline: Option<Instant>,
     recover_initial_video_clock: bool,
+    video_only: bool,
 }
 
 struct Interruption {
@@ -140,6 +168,14 @@ impl Interruption {
                 .deadline
                 .lock()
                 .map_or(true, |deadline| Instant::now() >= *deadline)
+    }
+
+    fn media_deadline_elapsed(&self) -> bool {
+        !self.cancel.load(Ordering::Acquire)
+            && self
+                .deadline
+                .lock()
+                .is_ok_and(|deadline| Instant::now() >= *deadline)
     }
 
     fn refresh(&self, timeout: Duration) -> Result<()> {
@@ -204,6 +240,7 @@ impl CameraInput {
 
     pub fn start_preview(
         url: String,
+        audio: bool,
         connect_timeout: Duration,
         io_timeout: Duration,
         publish: impl FnMut(Event) -> Result<()> + Send + 'static,
@@ -218,6 +255,7 @@ impl CameraInput {
             StartupOptions {
                 readiness_deadline: Some(Instant::now() + PREVIEW_STARTUP_TIMEOUT),
                 recover_initial_video_clock: true,
+                video_only: !audio,
             },
             publish,
         )
@@ -264,6 +302,7 @@ impl CameraInput {
                     audio_enabled,
                     wallclock_timestamps,
                     io_timeout,
+                    startup.video_only,
                     &worker_interruption,
                     &mut publish,
                 );
@@ -311,16 +350,21 @@ fn ingest(
     audio_enabled: bool,
     wallclock_timestamps: bool,
     io_timeout: Duration,
+    video_only: bool,
     interruption: &Arc<Interruption>,
     publish: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<()> {
-    let mut input =
-        open_input(url, io_timeout, interruption, wallclock_timestamps).map_err(|reason| {
-            match reason {
-                "authentication_failed" | "session_limit" => "rtsp_connection_failed",
-                other => other,
-            }
-        })?;
+    let mut input = open_input(
+        url,
+        io_timeout,
+        interruption,
+        wallclock_timestamps,
+        video_only,
+    )
+    .map_err(|reason| match reason {
+        "authentication_failed" | "session_limit" => "rtsp_connection_failed",
+        other => other,
+    })?;
     let result = consume_input(&mut input, audio_enabled, io_timeout, interruption, publish);
     close_input(input, interruption);
     result
@@ -342,11 +386,16 @@ fn open_input(
     io_timeout: Duration,
     interruption: &Arc<Interruption>,
     wallclock_timestamps: bool,
+    video_only: bool,
 ) -> Result<format::context::Input> {
     ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Quiet);
     ffmpeg::init().map_err(|_| "rtsp_source_failed")?;
     let mut options = ffmpeg::Dictionary::new();
     options.set("rtsp_transport", "tcp");
+    if video_only {
+        // Independent silent preview has no consumer for the camera's audio track.
+        options.set("allowed_media_types", "video");
+    }
     options.set("probesize", "262144");
     options.set("analyzeduration", "1000000");
     options.set("max_probe_packets", &MAX_PROBE_PACKETS.to_string());
@@ -539,7 +588,7 @@ impl InspectionInput {
         if interruption.interrupted() {
             return Err("rtsp_timeout");
         }
-        let input = open_input(url, io_timeout, &interruption, wallclock_timestamps)?;
+        let input = open_input(url, io_timeout, &interruption, wallclock_timestamps, false)?;
         // find_stream_info may return a partially described input when its
         // interrupt callback fired. Never turn that deadline into invalid
         // camera metadata or refresh it into another successful operation.
@@ -650,20 +699,31 @@ fn consume_input(
     interruption.refresh(io_timeout)?;
     let mut video_clock_started = false;
     loop {
+        let media_started = metadata.is_none();
         if interruption.interrupted() {
+            if interruption.media_deadline_elapsed() {
+                return MediaReadEnd::Timeout.report(media_started, publish);
+            }
             return Err("rtsp_timeout");
         }
-        if metadata.is_some() && Instant::now() >= startup_deadline {
+        if !media_started && Instant::now() >= startup_deadline {
             return Err("rtsp_keyframe_timeout");
         }
         let mut packet = ffmpeg::Packet::empty();
-        packet.read(input).map_err(|_| {
-            if interruption.interrupted() {
-                "rtsp_timeout"
-            } else {
-                "rtsp_source_failed"
+        match packet.read(input) {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => return MediaReadEnd::Eof.report(media_started, publish),
+            Err(ffmpeg::Error::Other {
+                errno: ffmpeg::error::ETIMEDOUT,
+            }) => {
+                return MediaReadEnd::Timeout.report(media_started, publish);
             }
-        })?;
+            Err(ffmpeg::Error::Exit) if interruption.media_deadline_elapsed() => {
+                return MediaReadEnd::Timeout.report(media_started, publish);
+            }
+            Err(_) if interruption.interrupted() => return Err("rtsp_timeout"),
+            Err(_) => return Err("rtsp_source_failed"),
+        }
         let track = if packet.stream() == video_index {
             Track::Video
         } else if Some(packet.stream()) == audio_index {
@@ -816,6 +876,10 @@ mod tests {
         // When: The input reaches EOF without opening another source for recording audio.
         assert_eq!(wait_for_failure(&input), "rtsp_source_failed");
         let events = events.lock().unwrap();
+        let Some(Event::ReadEnded(end)) = events.last() else {
+            panic!("the established input reports why the packet stream ended");
+        };
+        assert!(matches!(end, MediaReadEnd::Eof));
         let Some(Event::Ready(metadata)) = events.first() else {
             panic!("metadata precedes packets");
         };
@@ -1189,6 +1253,7 @@ mod tests {
         // When: Standalone preview configures a short media I/O timeout.
         let input = CameraInput::start_preview(
             camera.url.clone(),
+            false,
             Duration::from_secs(5),
             Duration::from_millis(250),
             |_| panic!("stalled camera cannot publish"),
@@ -1208,6 +1273,7 @@ mod tests {
         // When: Standalone preview offers a longer time to find a first frame.
         let input = CameraInput::start_preview(
             camera.url.clone(),
+            false,
             Duration::from_millis(250),
             Duration::from_secs(5),
             |_| panic!("stalled camera cannot publish"),

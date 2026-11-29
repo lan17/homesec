@@ -160,7 +160,10 @@ impl VideoTranscoder {
     pub fn push(&mut self, input: &ffmpeg::Packet) -> Result<Vec<EncodedVideo>> {
         let packet = packet_on_clock(input, self.source_clock, VIDEO_CLOCK)?;
         let dts = packet.dts().ok_or("preview_timestamp_invalid")?;
-        if self.previous_dts.is_some_and(|previous| dts <= previous) {
+        if self
+            .previous_dts
+            .is_some_and(|previous| dts < previous || (dts == previous && self.hls.is_none()))
+        {
             return Err("preview_timestamp_invalid");
         }
         self.previous_dts = Some(dts);
@@ -181,6 +184,12 @@ impl VideoTranscoder {
                         .timestamp()
                         .or(decoded.pts())
                         .ok_or("preview_timestamp_invalid")?;
+                    // Keep the repeated access unit in the decoder so later
+                    // reference frames remain valid. HLS needs only one frame
+                    // at this presentation time.
+                    if self.hls.is_some() && self.previous_frame == Some(pts) {
+                        continue;
+                    }
                     if self.previous_frame.is_some_and(|previous| pts <= previous) {
                         return Err("preview_timestamp_invalid");
                     }

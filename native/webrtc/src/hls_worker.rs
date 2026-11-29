@@ -327,6 +327,7 @@ fn write_audio(
 struct HlsMuxer {
     context: format::context::Output,
     clocks: [Option<Rational>; 2],
+    previous_video_dts: Option<i64>,
 }
 
 impl HlsMuxer {
@@ -394,6 +395,7 @@ impl HlsMuxer {
         Ok(Self {
             context: output,
             clocks,
+            previous_video_dts: None,
         })
     }
 
@@ -407,6 +409,28 @@ impl HlsMuxer {
         packet.set_stream(track);
         packet.set_position(-1);
         packet.rescale_ts(source_clock, clock);
+        if track == 0
+            && let Some(dts) = packet.dts()
+        {
+            if self
+                .previous_video_dts
+                .is_some_and(|previous| dts < previous)
+            {
+                return Err("hls_write_failed");
+            }
+            // A copied access unit may be a reference. Preserve it and its
+            // composition offset while giving the muxer a distinct DTS.
+            if self.previous_video_dts == Some(dts) {
+                let next_dts = dts.checked_add(1).ok_or("hls_write_failed")?;
+                let next_pts = packet
+                    .pts()
+                    .and_then(|pts| pts.checked_add(1))
+                    .ok_or("hls_write_failed")?;
+                packet.set_dts(Some(next_dts));
+                packet.set_pts(Some(next_pts));
+            }
+            self.previous_video_dts = packet.dts();
+        }
         packet
             .write_interleaved(&mut self.context)
             .map_err(|_| "hls_write_failed")

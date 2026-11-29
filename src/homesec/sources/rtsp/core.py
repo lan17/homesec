@@ -1410,7 +1410,11 @@ class RTSPSource(ThreadedClipSource):
         if self.recording_process and not self._recorder.is_alive(self.recording_process):
             proc = self.recording_process
             output_file = self.output_file
-            exit_code = getattr(proc, "returncode", None)
+            exit_code = proc.returncode
+            if isinstance(self._recorder, NativeRecorder) and exit_code == 0:
+                self.stop_recording()
+                return False
+
             logger.warning("Recording process died unexpectedly (exit code: %s)", exit_code)
             if output_file:
                 logger.error(
@@ -1686,6 +1690,8 @@ class RTSPSource(ThreadedClipSource):
 
         first_attempt = True
         while not self._stop_event.is_set():
+            if self.recording_process is not None:
+                self.check_recording_health()
             self.reconnect_count += 1
 
             if self.max_reconnect_attempts == 0:
@@ -1975,15 +1981,17 @@ class RTSPSource(ThreadedClipSource):
         self._run_state = state
 
     def _ensure_recording(self, now: float) -> None:
-        if self.recording_process:
+        proc = self.recording_process
+        if proc:
             if not self.check_recording_health():
-                logger.warning(
-                    "Recording died, attempting restart",
-                    extra=self._event_extra(
-                        "recording_restart_attempt",
-                        reason="health_check",
-                    ),
-                )
+                if proc.returncode != 0 or not isinstance(self._recorder, NativeRecorder):
+                    logger.warning(
+                        "Recording died, attempting restart",
+                        extra=self._event_extra(
+                            "recording_restart_attempt",
+                            reason="health_check",
+                        ),
+                    )
                 if self.last_motion_time is not None and (
                     (now - self.last_motion_time) <= self.motion_stop_delay
                 ):

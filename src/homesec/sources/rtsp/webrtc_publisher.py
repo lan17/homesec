@@ -250,7 +250,9 @@ class RustWebRTCLivePublisher:
                         response = _HelperMessage(ok=False)
                     if not response.ok and self._can_isolate(helper):
                         response = self._restart_isolated(helper, generation)
-                elif self._config.video_codec == "copy" and not self._config.audio_enabled:
+                elif self._config.video_codec == "copy" and not (
+                    self._config.audio_enabled and self._audio_available
+                ):
                     # Older standalone helpers support native video-only RTSP
                     # copy through start without preview settings.
                     response = helper.request("start", rtsp_url=self._rtsp_url, timeout_s=10.0)

@@ -1157,6 +1157,75 @@ fn separate_stream_recording_repairs_one_small_camera_clock_regression() {
 }
 
 #[test]
+fn independent_recordings_finalize_after_camera_eof_or_read_timeout() {
+    use ffmpeg_next::{codec, format, media};
+
+    for (mode, clock) in [
+        ("H264_PCMU_LATE_CLOSE", "stream"),
+        ("H264_PCMU_LATE_STALL", "wallclock"),
+    ] {
+        // Given: The camera sends valid H.264 and G.711 media before ending or going silent.
+        let camera = RtspCamera::start(mode);
+        let directory = tempfile::tempdir().unwrap();
+        let clip = directory.path().join("ended.mp4");
+        let mut helper = Helper::start_with_path(false, Some(directory.path()));
+        helper.success(json!({ "command":"start_recording", "recording_id":"ended",
+            "rtsp_url":camera.url, "output_path":clip, "audio_mode":"aac",
+            "timestamp_mode":clock, "repair_small_stream_dts":clock == "stream",
+            "connect_timeout_s":5.0, "io_timeout_s":1.0 }));
+
+        // When: The video and audio stop arriving without a control stop from the owner.
+        wait_until(Duration::from_secs(6), || {
+            let status =
+                helper.request(json!({"command":"recording_status", "recording_id":"ended"}));
+            status["recording_active"] == false
+        });
+
+        // Then: The helper can acknowledge the finalized clip, and it contains both tracks.
+        helper.stop_recording("ended");
+        assert!(!partial(&clip).exists());
+        assert_decode(&clip, false);
+        let mut output = format::input(&clip).unwrap();
+        let audio = output.streams().best(media::Type::Audio).unwrap();
+        assert_eq!(audio.parameters().id(), codec::Id::AAC);
+        assert!(
+            output
+                .packets()
+                .any(|(stream, _)| stream.parameters().id() == codec::Id::AAC)
+        );
+        wait_until(Duration::from_secs(3), || camera.count("DISCONNECTED") == 1);
+        helper.success(json!({"command":"stop"}));
+        helper.wait_exit();
+    }
+}
+
+#[test]
+fn shared_recording_keeps_camera_eof_as_a_failure() {
+    // Given: A strict shared recorder receives decodable media from a camera that will close.
+    let camera = RtspCamera::start("LATE_CLOSE");
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("shared.mp4");
+    let mut helper = Helper::start(false);
+    assert_eq!(helper.start_recording(&camera, "shared", &clip)["ok"], true);
+
+    // When: The camera closes the shared stream before the owner has stopped recording.
+    wait_until(Duration::from_secs(6), || {
+        let status = helper.request(json!({"command":"recording_status", "recording_id":"shared"}));
+        status["recording_active"] == false
+    });
+
+    // Then: The shared writer continues to refuse publication after input failure.
+    let stopped = helper.request(json!({"command":"stop_recording", "recording_id":"shared"}));
+    assert_eq!(stopped["ok"], false);
+    assert_eq!(stopped["error_code"], "rtsp_source_failed");
+    assert_eq!(stopped["recording_finalized"], false);
+    assert!(!clip.exists());
+    assert!(partial(&clip).exists());
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn damaged_idr_or_reset_camera_clock_cannot_publish_a_successful_clip() {
     // Given: A selected input records valid media before the camera damages a keyframe or resets its clock.
     for mode in ["DAMAGED_IDR", "CLOCK_RESET"] {

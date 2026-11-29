@@ -187,16 +187,23 @@ def test_video_only_copy_starts_native_rtsp_over_helper_stdin(helper: tuple[Path
 
 
 @pytest.mark.parametrize(
-    ("video_codec", "audio_enabled", "accepts_preview"),
-    [("copy", False, True), ("copy", True, False), ("h264", False, False)],
+    ("video_codec", "audio_enabled", "audio_available", "accepts_preview"),
+    [
+        ("copy", False, True, True),
+        ("copy", True, False, True),
+        ("copy", True, True, False),
+        ("h264", False, False, False),
+    ],
 )
 def test_previous_standalone_helper_retains_video_only_copy(
     helper: tuple[Path, Path],
     video_codec: Literal["h264", "copy"],
     audio_enabled: bool,
+    audio_available: bool,
     accepts_preview: bool,
 ) -> None:
-    # Given: An older helper only accepts bare video-only RTSP starts.
+    # Given: Camera preflight detects whether audio is present, and an older
+    # helper only accepts bare video-only RTSP starts.
     helper[0].write_text(
         helper[0]
         .read_text()
@@ -210,6 +217,7 @@ def test_previous_standalone_helper_retains_video_only_copy(
         )
     )
     preview = publisher(helper, video_codec=video_codec, audio_enabled=audio_enabled)
+    preview.set_audio_available(audio_available)
     try:
         # When: The publisher receives a viewer offer.
         result = preview.negotiate(PreviewOffer(sdp="v=0"), time.time() + 10)

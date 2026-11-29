@@ -1,7 +1,8 @@
 //! Source-owned compressed packet fanout. Decode, disk I/O and WebRTC each
 //! consume independent bounded queues; none runs on the camera input thread.
 use crate::camera_input::{
-    CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, Metadata, PREVIEW_STARTUP_TIMEOUT,
+    CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, MediaReadEnd, Metadata,
+    PREVIEW_STARTUP_TIMEOUT,
 };
 use crate::decode::{GrayDecoder, GrayFrame};
 use crate::motion::{MotionConfig, MotionDetector};
@@ -49,12 +50,19 @@ struct Packet {
 #[derive(Default)]
 struct Hub {
     metadata: Option<Metadata>,
+    recording_input_end: Option<MediaReadEnd>,
     consumers: HashMap<String, Consumer>,
 }
 impl Hub {
     fn deliver(&mut self, event: CameraEvent) {
         match event {
             CameraEvent::Ready(metadata) => self.metadata = Some(metadata),
+            CameraEvent::ReadEnded(end) => {
+                self.recording_input_end = Some(end);
+                // Keep queued packets available in decode order, but signal
+                // disconnection when every accepted packet has been consumed.
+                self.consumers.clear();
+            }
             CameraEvent::Packet { track, packet } => {
                 // av_packet_ref clones share immutable compressed storage. A
                 // full consumer fails independently; camera reads never wait.
@@ -261,10 +269,16 @@ impl SharedRuntime {
             let hub = Arc::new(Mutex::new(Hub::default()));
             let sink = Arc::clone(&hub);
             let waker = Arc::clone(&self.waker);
+            let independent_recording = matches!(
+                input.mode,
+                InputMode::CompatibleRecording | InputMode::Wallclock
+            );
             let deliver = move |event| {
-                sink.lock()
-                    .map_err(|_| "camera_input_failed")?
-                    .deliver(event);
+                if independent_recording || !matches!(event, CameraEvent::ReadEnded(_)) {
+                    sink.lock()
+                        .map_err(|_| "camera_input_failed")?
+                        .deliver(event);
+                }
                 let _ = waker.wake();
                 Ok(())
             };
@@ -280,7 +294,7 @@ impl SharedRuntime {
                     )?
                 }
                 InputMode::Preview => {
-                    CameraInput::start_preview(input.url.clone(), connect, io, deliver)?
+                    CameraInput::start_preview(input.url.clone(), audio, connect, io, deliver)?
                 }
                 InputMode::Shared => {
                     CameraInput::start(input.url.clone(), false, connect, io, deliver)?
@@ -293,6 +307,10 @@ impl SharedRuntime {
             return Err(code);
         }
         let mut hub = input.hub.lock().map_err(|_| "camera_input_failed")?;
+        if let Some(end) = hub.recording_input_end {
+            // The dispatcher can observe the end before CameraInput::failure.
+            return Err(end.code());
+        }
         // A cold input releases libavformat's discovery packets as a burst.
         // Already-running inputs keep the normal subscriber queue limit.
         let queue_depth = if hub.metadata.is_none() {
@@ -1242,10 +1260,18 @@ fn record(
                 Err(_) => break,
             }
         } else {
-            let Some(packet) = receive(&packets, stop)? else {
-                continue;
-            };
-            packet
+            match receive(&packets, stop) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(_)
+                    if hub
+                        .lock()
+                        .is_ok_and(|hub| hub.recording_input_end.is_some()) =>
+                {
+                    break;
+                }
+                Err(code) => return Err(code),
+            }
         };
         if packet.track == Track::Audio && audio == RecordingAudioMode::None {
             continue;

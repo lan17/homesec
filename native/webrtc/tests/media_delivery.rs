@@ -415,6 +415,22 @@ fn standalone_native_preview_allows_a_keyframe_after_connection_deadline() {
 }
 
 #[test]
+fn standalone_native_video_only_preview_skips_audio_setup() {
+    // Given: The camera advertises audio but refuses to set up that track.
+    let camera = RtspCamera::start("AUDIO_SETUP_REFUSED");
+    let (mut helper, _) = Helper::start();
+
+    // When: Native video-only preview opens an independent camera connection.
+    helper.successful_request(json!({"command": "start", "rtsp_url": camera.url,
+        "preview_settings": {"video_codec": "copy", "audio_enabled": false}}));
+
+    // Then: Video starts after a single track setup.
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(camera.count("SETUP"), 1);
+    helper.successful_request(json!({"command": "stop"}));
+}
+
+#[test]
 fn standalone_native_preview_recovers_the_first_untimed_keyframe() {
     // Given: A camera provides one intact GOP and no initial RTP-Info timestamp.
     let camera = RtspCamera::start("UNTIMED_INITIAL_IDR");
