@@ -29,7 +29,7 @@ FROZEN = json.loads(MANIFEST_PATH.read_text())["fixtures"]
 
 def test_native_preparation_reports_the_pinned_local_profile() -> None:
     # Given: The packaged extension and the supported fixture format families.
-    required_decoders = {"h264", "hevc", "mpeg4"}
+    required_decoders = {"h264", "hevc", "mpeg4", "libdav1d"}
     required_demuxers = {"h264", "matroska", "avi", "mov"}
 
     # When: Reading metadata from the live linked media implementation.
@@ -45,6 +45,44 @@ def test_native_preparation_reports_the_pinned_local_profile() -> None:
         assert "--disable-asm" in identity["ffmpeg_configuration"]
     assert required_decoders <= set(_native_media.available_video_decoders())
     assert required_demuxers <= demuxers
+
+
+def test_hevc_seek_after_delayed_output_returns_the_requested_final_frame() -> None:
+    # Given: An HEVC clip whose penultimate read drains the decoder.
+    path = FIXTURE_DIR / "hevc-uncounted.mkv"
+    with _native_media.ClipReader(str(path)) as fresh:
+        expected = fresh.read_bgr(15)
+    assert expected is not None and expected.timestamp_ms == 1500.0
+
+    # When: Seeking from the penultimate frame to the last frame in one reader.
+    with _native_media.ClipReader(str(path)) as reader:
+        previous = reader.read_jpeg(14, 60, 85)
+        actual = reader.read_bgr(15)
+
+    # Then: Buffered output from the prior decoder position does not affect the seek.
+    assert previous is not None and previous.timestamp_ms == pytest.approx(1400.0)
+    assert actual is not None
+    assert (actual.timestamp_ms, actual.data) == (expected.timestamp_ms, expected.data)
+
+
+def test_av1_mp4_decodes_with_the_installed_software_decoder() -> None:
+    # Given: A generated AV1 MP4 at 15 fps with distinct content across frames.
+    path = FIXTURE_DIR / "av1-software.mp4"
+
+    # When: Reading indexed BGR and JPEG samples through the installed package.
+    with _native_media.ClipReader(str(path)) as reader:
+        first = reader.read_bgr(0)
+        fourth = reader.read_bgr(3)
+        jpeg = reader.read_jpeg(6, 48, 85)
+
+    # Then: Both preparation modes decode real frames with the correct time and size.
+    assert first is not None and fourth is not None and jpeg is not None
+    assert (first.width, first.height, first.timestamp_ms) == (96, 64, 0.0)
+    assert fourth.timestamp_ms == pytest.approx(200.0)
+    assert fourth.data != first.data
+    with Image.open(io.BytesIO(jpeg.data)) as decoded:
+        assert decoded.size == (48, 32)
+    assert jpeg.timestamp_ms == pytest.approx(400.0)
 
 
 @pytest.mark.parametrize("name", sorted(FROZEN))

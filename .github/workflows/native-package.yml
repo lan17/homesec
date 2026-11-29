@@ -55,6 +55,7 @@ jobs:
         run: |
           rustup show active-toolchain
           uv build --sdist --out-dir sdist
+          python3 .github/scripts/check_native_package.py --source sdist/*.tar.gz
           uvx twine==7.0.0 check --strict sdist/*.tar.gz
       - uses: actions/upload-artifact@v4
         with:

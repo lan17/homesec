@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import os
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,7 +22,7 @@ else:
 
 from pydantic import BaseModel
 
-from homesec.interfaces import VLMAnalyzer
+from homesec.interfaces import VLMAnalyzer, WorkerCapacityConfigurable
 from homesec.models.filter import FilterResult
 from homesec.models.vlm import AnalysisResult, SequenceAnalysis, VLMConfig, VLMPreprocessConfig
 from homesec.plugins._clip_workers import ClipWorkerPool
@@ -93,7 +94,7 @@ def _create_json_schema_format(
 
 
 @plugin(plugin_type=PluginType.ANALYZER, name="openai")
-class OpenAIVLM(VLMAnalyzer):
+class OpenAIVLM(VLMAnalyzer, WorkerCapacityConfigurable):
     """OpenAI-compatible VLM analyzer plugin.
 
     Uses aiohttp for async HTTP calls to OpenAI API.
@@ -183,8 +184,10 @@ class OpenAIVLM(VLMAnalyzer):
         if not frames:
             raise ValueError(f"No frames extracted from {video_path}")
 
-        messages = self._build_messages(frames, filter_result)
+        messages = await asyncio.to_thread(self._build_messages, frames, filter_result)
         del frames
+        if self._shutdown_called:
+            raise RuntimeError("VLM has been shut down")
         payload = self._build_payload(messages)
         headers = self._build_headers()
 
@@ -370,12 +373,12 @@ class OpenAIVLM(VLMAnalyzer):
         """Drain preparation workers and close the provider session."""
         self._shutdown_called = True
         session, self._session = self._session, None
-        try:
-            if session is not None:
-                await session.close()
-        finally:
-            if self._pool is not None:
-                await self._pool.shutdown(timeout)
+        closing: list[Awaitable[None]] = []
+        if session is not None:
+            closing.append(session.close())
+        if self._pool is not None:
+            closing.append(self._pool.shutdown(timeout))
+        await asyncio.gather(*closing)
 
     async def ping(self) -> bool:
         """Health check - verify API is reachable.

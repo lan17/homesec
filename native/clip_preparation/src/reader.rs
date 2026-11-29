@@ -284,6 +284,12 @@ impl Reader {
     }
 
     fn seek_before(&mut self, index: i64) {
+        // FFmpeg 8.1.3's HEVC decoder can leave output queued across a flush,
+        // especially after end of stream. Discard it without feeding packets.
+        let mut stale = frame::Video::empty();
+        if !unsafe { stale.as_ptr() }.is_null() {
+            while self.decoder.receive_frame(&mut stale).is_ok() {}
+        }
         let start = if self.stream_start == ffi::AV_NOPTS_VALUE {
             0
         } else {

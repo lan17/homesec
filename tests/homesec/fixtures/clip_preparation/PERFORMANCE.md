@@ -91,6 +91,11 @@ for the process. Sample identity, count, and provider labels matched. The
 process starts on the first eligible analysis, and the measured startup cost
 requires acceptance before publication.
 
+The review build, after moving Base64 message construction off the event loop,
+measured a first-job median of 104.4 ms for native and 6.2 ms for the legacy
+thread in the same three-clip provider-stub comparison. Warm medians were
+5.6 and 5.1 ms. The successful samples and labels matched again.
+
 In a separate comparison with both preparation paths running in spawned workers,
 the portrait's warm median worker CPU was 18.55 ms for the reference and
 12.70 ms for native. Peak worker RSS medians were 97.61 and 72.28 MiB, and

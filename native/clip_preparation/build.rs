@@ -16,6 +16,7 @@ fn main() {
         "FFMPEG_DIR bypasses the private pkg-config paths. {BUILD_HINT}"
     );
     let prefix = PathBuf::from(required_environment("HOMESEC_FFMPEG_PREFIX"));
+    let dav1d = PathBuf::from(required_environment("HOMESEC_DAV1D_PREFIX"));
     let identity = required_environment("HOMESEC_NATIVE_BUILD_ID");
     assert!(
         prefix.is_absolute(),
@@ -36,8 +37,8 @@ fn main() {
         let paths: Vec<_> = env::split_paths(&value).collect();
         assert_eq!(
             paths,
-            [prefix.join("lib/pkgconfig")],
-            "{key} must contain only the private FFmpeg directory. {BUILD_HINT}"
+            [prefix.join("lib/pkgconfig"), dav1d.join("lib/pkgconfig")],
+            "{key} must contain only the private FFmpeg and dav1d directories. {BUILD_HINT}"
         );
     }
     for library in ["avcodec", "avformat", "avutil", "swscale"] {
@@ -52,8 +53,18 @@ fn main() {
             );
         }
     }
+    for path in [
+        dav1d.join("lib/libdav1d.a"),
+        dav1d.join("lib/pkgconfig/dav1d.pc"),
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+        assert!(
+            path.is_file(),
+            "Missing private static dav1d artifact. {BUILD_HINT}"
+        );
+    }
     assert!(
-        prefix.join(".complete").is_file(),
+        prefix.join(".complete").is_file() && dav1d.join(".complete").is_file(),
         "Incomplete private FFmpeg build. {BUILD_HINT}"
     );
     println!("cargo:rustc-env=HOMESEC_NATIVE_BUILD_ID={identity}");

@@ -253,7 +253,7 @@ def test_parallel_builds_share_cache_and_repair_incomplete_install(
     cache = tmp_path / f"homesec-native-{os.getuid()}"
     cache.mkdir(mode=0o700)
     dependencies = []
-    for dependency in NATIVE_FIXTURES:
+    for dependency in (*NATIVE_FIXTURES, build_native.DAV1D):
         source = tmp_path / dependency.source_directory
         source.mkdir()
         if dependency.name == "FFmpeg":
@@ -303,6 +303,7 @@ pathlib.Path(prefix, 'configuration.json').write_text(json.dumps({{'arguments': 
         Path(build_native.__file__)
         .read_text()
         .replace(build_native.FFMPEG.sha256, ffmpeg.sha256)
+        .replace(build_native.DAV1D.sha256, dependencies[-1].sha256)
         .replace("sys.exit(main())", f"platform.system = lambda: {system!r}\n    sys.exit(main())")
     )
     tools = tmp_path / "tools"
@@ -375,7 +376,7 @@ with open(os.environ['BUILD_CALLS'], 'a') as out:
 if args[0] == 'setup':
     workspace = pathlib.Path(args[1]); workspace.mkdir()
     workspace.joinpath('.prefix').write_text(next(arg.removeprefix('--prefix=') for arg in args if arg.startswith('--prefix=')))
-    workspace.joinpath('.name').write_text('libva' if pathlib.Path(args[2]).name.startswith('libva-') else 'libdrm')
+    workspace.joinpath('.name').write_text(pathlib.Path(args[2]).name.split('-')[0])
     workspace.joinpath('configuration.json').write_text(json.dumps({{'arguments': args, 'PKG_CONFIG_PATH': os.environ['PKG_CONFIG_PATH']}}))
 if args[0] == 'install':
     workspace = pathlib.Path(args[args.index('-C') + 1])
@@ -560,6 +561,7 @@ if args[0] == 'install':
     media_keys = (
         "HOMESEC_FFMPEG_PREFIX",
         "HOMESEC_FFMPEG_PROFILE",
+        "HOMESEC_DAV1D_PREFIX",
         "HOMESEC_NATIVE_BUILD_ID",
         "PKG_CONFIG_PATH",
         "PKG_CONFIG_LIBDIR",
@@ -600,7 +602,11 @@ if args[0] == 'install':
     assert preparation_prefix not in (ffmpeg_prefix, updated_ffmpeg)
     assert media_environment["HOMESEC_FFMPEG_PROFILE"] == "preparation"
     assert media_environment["HOMESEC_NATIVE_BUILD_ID"] == preparation_prefix.name
-    assert media_environment["PKG_CONFIG_PATH"] == str(preparation_prefix / "lib/pkgconfig")
+    dav1d_prefix = Path(media_environment["HOMESEC_DAV1D_PREFIX"])
+    assert media_environment["PKG_CONFIG_PATH"] == os.pathsep.join(
+        str(prefix / "lib/pkgconfig") for prefix in (preparation_prefix, dav1d_prefix)
+    )
+    assert (dav1d_prefix / "lib/libdav1d.a").is_file()
     assert media_environment["PKG_CONFIG_LIBDIR"] == media_environment["PKG_CONFIG_PATH"]
     assert set(ambient_media_paths).isdisjoint(media_environment)
     arguments = json.loads((preparation_prefix / "configuration.json").read_text())["arguments"]
@@ -610,6 +616,8 @@ if args[0] == 'install':
         "--disable-programs",
         "--disable-muxers",
         "--disable-encoders",
+        "--enable-libdav1d",
+        "--disable-decoder=av1",
         "--disable-gpl",
         "--disable-version3",
         "--disable-nonfree",
@@ -630,7 +638,7 @@ if args[0] == 'install':
     }
     assert not (preparation_prefix / "bin").exists()
     assert not (preparation_prefix / "COPYING.GPLv3").exists()
-    assert len(calls.read_text().splitlines()) == calls_before_preparation + 2
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 5
 
     # Given: A later isolated preparation install loses a required header.
     scaling_header = preparation_prefix / "include/libswscale/swscale.h"
@@ -648,7 +656,7 @@ if args[0] == 'install':
 
     # Then: The damaged preparation prefix is repaired once, then reused.
     assert scaling_header.is_file()
-    assert len(calls.read_text().splitlines()) == calls_before_preparation + 4
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 7
     assert (updated_ffmpeg / "bin/ffmpeg").is_file()
 
 

@@ -70,6 +70,24 @@ FFMPEG_PREPARATION = replace(
         *_ffmpeg_library_artifacts("avcodec", "avformat", "avutil", "swscale"),
     ),
 )
+DAV1D = NativeDependency(
+    name="dav1d",
+    version="1.5.5",
+    archive="dav1d-1.5.5.tar.xz",
+    url="https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz",
+    sha256="ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e",
+    required=("lib/libdav1d.a", "lib/pkgconfig/dav1d.pc", "include/dav1d/dav1d.h", "COPYING"),
+)
+DAV1D_CONFIGURE = (
+    "--buildtype=release",
+    "--default-library=static",
+    "--libdir=lib",
+    "--wrap-mode=nodownload",
+    "-Db_staticpic=true",
+    "-Denable_tools=false",
+    "-Denable_tests=false",
+)
+
 FFMPEG_PREPARATION_CONFIGURE = (
     "--disable-everything",
     "--disable-autodetect",
@@ -86,6 +104,8 @@ FFMPEG_PREPARATION_CONFIGURE = (
     "--disable-muxers",
     "--disable-encoders",
     "--disable-hwaccels",
+    "--enable-libdav1d",
+    "--disable-decoder=av1",
     "--disable-gpl",
     "--disable-version3",
     "--disable-nonfree",
@@ -376,6 +396,12 @@ def verify_archive(path: Path, dependency: NativeDependency) -> None:
 
 
 def download_archive(root: Path, dependency: NativeDependency) -> Path:
+    bundled = (
+        Path(__file__).resolve().parents[1] / "clip_preparation" / "source" / dependency.archive
+    )
+    if bundled.is_file():
+        verify_archive(bundled, dependency)
+        return bundled
     archive = root / dependency.archive
     if not archive.exists():
         print(f"Downloading {dependency.name} {dependency.version} to {root}", flush=True)
@@ -739,6 +765,23 @@ def complete(prefix: Path, dependency: NativeDependency) -> bool:
     )
 
 
+def native_cache_root() -> Path:
+    root = Path(tempfile.gettempdir()) / f"homesec-native-{os.getuid()}"
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"Native cache must be an owned private directory: {root}")
+    return root
+
+
+def preparation_source_archives() -> tuple[Path, Path]:
+    """Collect the exact media sources for the clip preparation sdist."""
+    root = native_cache_root()
+    with (root / "build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return download_archive(root, FFMPEG_PREPARATION), download_archive(root, DAV1D)
+
+
 def ensure_dependency(
     dependency: NativeDependency,
     jobs: int,
@@ -749,11 +792,7 @@ def ensure_dependency(
 ) -> Path:
     if platform.system() not in ("Linux", "Darwin"):
         raise RuntimeError("The bundled native build supports Linux and macOS")
-    root = Path(tempfile.gettempdir()) / f"homesec-native-{os.getuid()}"
-    root.mkdir(mode=0o700, exist_ok=True)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError(f"Native cache must be an owned private directory: {root}")
+    root = native_cache_root()
     compiler_keys = ("CC", "CXX") if dependency.name in ("OpenCV", "libvpl") else ("CC",)
     toolchain: dict[str, object] = {}
     for variable in compiler_keys:
@@ -762,7 +801,7 @@ def ensure_dependency(
         toolchain[variable] = [compiler, identity]
     if dependency.name in ("OpenCV", "Opus", "libvpl"):
         toolchain["cmake"] = subprocess.check_output(["cmake", "--version"], text=True)
-    if dependency.name in ("libdrm", "libva"):
+    if dependency.name in ("libdrm", "libva", "dav1d"):
         toolchain["meson"] = subprocess.check_output(["meson", "--version"], text=True)
         toolchain["ninja"] = subprocess.check_output(["ninja", "--version"], text=True)
     fingerprint = {
@@ -818,8 +857,6 @@ def ensure_ffmpeg(jobs: int, encoders: tuple[Path, ...] = (), *, preparation: bo
     options: tuple[str, ...]
     machine = platform.machine().lower()
     if preparation:
-        if encoders:
-            raise RuntimeError("The clip preparation profile does not use external media libraries")
         dependency = FFMPEG_PREPARATION
         options = FFMPEG_PREPARATION_CONFIGURE
         if machine in ("arm64", "aarch64"):
@@ -847,8 +884,15 @@ def preparation_environment(jobs: int | None = None) -> dict[str, str]:
     jobs = available_jobs() if jobs is None else jobs
     if jobs < 1:
         raise ValueError("Native build jobs must be positive")
-    ffmpeg = ensure_ffmpeg(jobs, preparation=True)
-    return private_environment(ffmpeg, preparation=True)
+    options: tuple[str, ...] = DAV1D_CONFIGURE
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64") and not shutil.which("nasm"):
+        options += ("-Denable_asm=false",)
+    dav1d = ensure_dependency(DAV1D, jobs, options, build_meson)
+    ffmpeg = ensure_ffmpeg(jobs, (dav1d,), preparation=True)
+    environment = private_environment(ffmpeg, encoders=(dav1d,), preparation=True)
+    environment["HOMESEC_DAV1D_PREFIX"] = str(dav1d)
+    return environment
 
 
 def main() -> int:

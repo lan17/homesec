@@ -242,8 +242,8 @@ class CustomVLM(VLMAnalyzer):
 
 Note: `vlm.trigger_classes` and `vlm.run_mode` live in the core VLM config, not the analyzer plugin config. Keep analyzer configs backend-specific only.
 
-Analyzers that own a preparation pool can implement the optional
-`WorkerCapacityConfigurable` protocol. Runtime assembly calls
+Analyzers that own a preparation pool can explicitly opt in by inheriting
+`WorkerCapacityConfigurable`. Runtime assembly calls
 `configure_workers(limit)` after the registry validates and creates the plugin,
 before the first `analyze()` call. Use the limit for job admission and worker
 capacity, start workers when needed, and release them through `shutdown()`.

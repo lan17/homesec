@@ -130,6 +130,12 @@ class CIContracts(unittest.TestCase):
 
     def test_native_cache_is_saved_before_tests_and_is_not_required_for_correctness(self) -> None:
         # Given: The Rust and Python jobs reuse both private native dependency profiles.
+        self.assertTrue(
+            any(
+                step.get("uses", "").startswith("astral-sh/setup-uv@")
+                for step in NATIVE["runs"]["steps"]
+            )
+        )
         steps = JOBS["native-deps"]["steps"]
         prepare = next(i for i, step in enumerate(steps) if step.get("id") == "prepare")
         save = next(
@@ -141,7 +147,8 @@ class CIContracts(unittest.TestCase):
             steps[prepare]["run"].splitlines(),
             [
                 "python3 native/webrtc/build_native.py -- cargo --version",
-                "python3 native/webrtc/build_native.py --profile preparation -- cargo --version",
+                "uv run --locked --isolated --only-group native-build -- python3 "
+                "native/webrtc/build_native.py --profile preparation -- cargo --version",
             ],
         )
         # Then: Saving happens immediately, independent of later build/test results.

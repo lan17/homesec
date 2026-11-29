@@ -66,3 +66,8 @@ ffmpeg -hide_banner -loglevel error -n -loop 1 -framerate 8 -i astronaut.png \
   -vf scale=320:320:flags=lanczos -frames:v 8 -an -map_metadata -1 \
   -c:v libx264 -g 8 -bf 2 -threads 1 -pix_fmt yuv420p astronaut-person.mp4
 ```
+
+
+`av1-software.mp4` is an additional software decoder regression fixture outside
+the frozen performance corpus. It was generated with
+`ffmpeg -f lavfi -i testsrc2=size=96x64:rate=15 -t 1 -an -c:v libsvtav1 -crf 30 -preset 10 -pix_fmt yuv420p av1-software.mp4`.

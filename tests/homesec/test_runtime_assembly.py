@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from homesec.interfaces import WorkerCapacityConfigurable
 from homesec.models.config import (
     AlertPolicyConfig,
     CameraConfig,
@@ -231,8 +232,7 @@ async def test_runtime_assembly_cleans_filter_and_notifier_when_analyzer_build_f
 
     monkeypatch.setattr("homesec.runtime.assembly.load_filter", lambda _cfg: filter_plugin)
 
-    def _raise_analyzer_error(_: object, *, worker_capacity: int | None = None) -> object:
-        assert worker_capacity == config.concurrency.vlm_workers
+    def _raise_analyzer_error(_: object) -> object:
         raise RuntimeError("analyzer build failed")
 
     monkeypatch.setattr("homesec.runtime.assembly.load_analyzer", _raise_analyzer_error)
@@ -256,11 +256,15 @@ async def test_runtime_assembly_passes_capacity_through_optional_analyzer_capabi
     config.concurrency.vlm_workers = 3
     capacities: list[int] = []
 
-    class ConfigurableAnalyzer(_StubVLM):
+    class ConfigurableAnalyzer(_StubVLM, WorkerCapacityConfigurable):
         def configure_workers(self, limit: int) -> None:
             capacities.append(limit)
 
-    analyzer = ConfigurableAnalyzer() if opts_in else _StubVLM()
+    class LegacyAnalyzer(_StubVLM):
+        def configure_workers(self) -> None:
+            raise AssertionError("Methods on legacy plugins do not opt in")
+
+    analyzer = ConfigurableAnalyzer() if opts_in else LegacyAnalyzer()
 
     def create_analyzer(kind: PluginType, backend: str, settings: object) -> _StubVLM:
         assert kind is PluginType.ANALYZER
@@ -285,6 +289,33 @@ async def test_runtime_assembly_passes_capacity_through_optional_analyzer_capabi
         assert result.summary == "none"
     finally:
         await assembler.shutdown_bundle(runtime)
+
+
+@pytest.mark.asyncio
+async def test_runtime_assembly_closes_analyzer_when_capacity_configuration_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: An opted-in analyzer that allocates a resource before configuration.
+    released = asyncio.Event()
+
+    class FailingAnalyzer(_StubVLM, WorkerCapacityConfigurable):
+        def configure_workers(self, limit: int) -> None:
+            raise ValueError(f"Cannot configure {limit} workers")
+
+        async def shutdown(self, timeout: float | None = None) -> None:
+            released.set()
+
+    analyzer = FailingAnalyzer()
+    monkeypatch.setattr("homesec.plugins.analyzers.load_plugin", lambda *_args: analyzer)
+    monkeypatch.setattr("homesec.runtime.assembly.load_filter", lambda _cfg: _StubFilter())
+    assembler = _make_assembler(_StubNotifier())
+
+    # When: Runtime assembly configures the constructed analyzer.
+    with pytest.raises(ValueError, match="Cannot configure"):
+        await assembler.build_bundle(_make_config(), generation=1)
+
+    # Then: Partial-build cleanup releases the analyzer too.
+    assert released.is_set()
 
 
 @pytest.mark.asyncio

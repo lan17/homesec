@@ -50,7 +50,7 @@ PNPM ?= pnpm
 WEBRTC_MANIFEST := native/webrtc/Cargo.toml
 CLIP_PREPARATION_MANIFEST := native/clip_preparation/Cargo.toml
 NATIVE_BUILD := $(PYTHON) native/webrtc/build_native.py $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
-PREPARATION_BUILD := $(PYTHON) native/webrtc/build_native.py --profile preparation $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
+PREPARATION_BUILD := $(UV_RUN) --isolated --only-group native-build -- $(PYTHON) native/webrtc/build_native.py --profile preparation $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
 WEBRTC_RELEASE_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(CURDIR)/native/webrtc/target)/release
 
 # Docker

@@ -61,7 +61,7 @@ Source = "https://github.com/lan17/homesec"
 Issues = "https://github.com/lan17/homesec/issues"
 
 [build-system]
-requires = ["maturin==1.13.0"]
+requires = ["maturin==1.13.0", "meson==1.3.2", "ninja==1.11.1.1"]
 build-backend = "build_backend"
 backend-path = [".", "native/webrtc"]
 
@@ -75,6 +75,7 @@ include = [
     { path = "build_backend.py", format = "sdist" },
     { path = "rust-toolchain.toml", format = "sdist" },
     { path = "native/clip_preparation/NOTICE.md", format = ["sdist", "wheel"] },
+    { path = "native/clip_preparation/licenses/*", format = ["sdist", "wheel"] },
     { path = "native/webrtc/build_native.py", format = "sdist" },
     { path = "native/webrtc/Cargo.toml", format = "sdist" },
 ]
@@ -103,8 +104,8 @@ dev = [
     "types-pyyaml>=6.0.12.20250915",
 ]
 native-build = [
-    "meson==1.3.2; sys_platform == 'linux'",
-    "ninja==1.11.1.1; sys_platform == 'linux'",
+    "meson==1.3.2",
+    "ninja==1.11.1.1",
 ]
 
 [tool.pytest.ini_options]

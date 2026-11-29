@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol
 
 from homesec.models.enums import ClipStatus
 
@@ -327,12 +327,13 @@ class ObjectFilter(Shutdownable, ABC):
         raise NotImplementedError
 
 
-@runtime_checkable
-class WorkerCapacityConfigurable(Protocol):
+class WorkerCapacityConfigurable(ABC):
     """Optional capability for a plugin that owns an analysis worker pool."""
 
+    @abstractmethod
     def configure_workers(self, limit: int) -> None:
         """Set the capacity before admitting analysis jobs."""
+        raise NotImplementedError
 
 
 class VLMAnalyzer(Shutdownable, ABC):

@@ -47,6 +47,16 @@ The full Mac `make check` passed strict typing, lint, lockfile validation,
 the Rust checks, 1,801 Python tests, and 325 UI tests. Database-backed tests
 used an approved disposable loopback Postgres 16 instance with tmpfs storage.
 
+Review regressions cover consecutive reads of the last two frames in the HEVC
+fixture and software AV1 MP4 decoding. The Mac wheel and Linux ARM64 Docker
+builder each decoded the AV1 fixture with the FFmpeg CLI unavailable. The
+source distribution contains the verified FFmpeg and dav1d archives and builds
+against those copies. Analyzer lifecycle tests verify opt-in ownership and
+concurrent worker drain and provider session close.
+The review batch passed the full Mac `make check` with 1,805 Python tests
+and 325 UI tests. An offline relink from the sdist and a fresh media cache
+loaded the modified FFmpeg library and reproduced the AV1 and H.264 sample hashes.
+
 ### Clip processing stage ordering
 
 Implementation leads: [src/homesec/pipeline/core.py](../src/homesec/pipeline/core.py); [src/homesec/storage_paths.py](../src/homesec/storage_paths.py).

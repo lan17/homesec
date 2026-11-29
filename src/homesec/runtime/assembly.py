@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
+from homesec.interfaces import WorkerCapacityConfigurable
 from homesec.models.enums import VLMRunMode
 from homesec.notifiers.multiplex import NotifierEntry
 from homesec.pipeline import ClipPipeline
@@ -82,9 +83,9 @@ class RuntimeAssembler:
                 logger.info("VLM run_mode=never; runtime will use disabled analyzer")
                 vlm_plugin = DisabledVLMAnalyzer()
             else:
-                vlm_plugin = load_analyzer(
-                    config.vlm, worker_capacity=config.concurrency.vlm_workers
-                )
+                vlm_plugin = load_analyzer(config.vlm)
+                if isinstance(vlm_plugin, WorkerCapacityConfigurable):
+                    vlm_plugin.configure_workers(config.concurrency.vlm_workers)
             alert_policy = self._alert_policy_factory(config)
 
             sources, sources_by_camera = self._source_factory(config)

@@ -12,6 +12,9 @@ profile and [component notice](../webrtc/FFMPEG-NOTICE.md).
   The Docker image includes the verified archive at
   `/usr/share/homesec-native/source/ffmpeg-8.1.3.tar.xz`.
   [Upstream source archive](https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz)
+- dav1d 1.5.5 provides software AV1 decoding. The verified VideoLAN archive
+  is included in the sdist and its BSD license is included with the wheel.
+  [Upstream source archive](https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz)
 - PyO3 0.28.2. Copyright (c) 2023-present PyO3 Project and Contributors.
   The crate declares `MIT OR Apache-2.0`.
   [Pinned crate source](https://crates.io/crates/pyo3/0.28.2)
@@ -21,8 +24,18 @@ profile and [component notice](../webrtc/FFMPEG-NOTICE.md).
   [Pinned crate source](https://crates.io/crates/jpeg-encoder/0.7.1)
 
 Docker installs the FFmpeg, PyO3, and `jpeg-encoder` license texts alongside this
-notice under `/usr/share/licenses/homesec-clip-preparation/`. The crate manifests
-and `Cargo.lock` identify the Rust dependency graph. Before public wheel and
-image release, verify the corresponding-source and dependency license inventory
-for the exact linked artifact and demonstrate the relink procedure for its
-static FFmpeg linkage.
+notice under `/usr/share/licenses/homesec-clip-preparation/`. The corresponding HomeSec source distribution accompanies the wheels on the
+package index and is installed under `/usr/share/homesec-native/source/` in
+Docker. The sdist includes the pinned FFmpeg and dav1d source archives, the
+private build recipe, the locked crate manifests and the extension source.
+Extract the sdist and run `uv build --wheel` from its root. Configure flags
+are chosen by `native/webrtc/build_native.py`; the loaded extension reports
+the actual flags through `homesec._native_media.build_info()`.
+
+For a modified-library rebuild, replace the appropriate archive in
+`native/clip_preparation/source/` with one containing the same top-level
+source directory and only regular files and directories. On macOS, set
+`COPYFILE_DISABLE=1` when creating the tar archive to omit AppleDouble
+metadata. Update its SHA-256 pin in the extracted
+`native/webrtc/build_native.py`, then build a replacement wheel from that
+source tree. This leaves normal builds using the verified pins.

@@ -120,7 +120,8 @@ COPY alembic/ ./alembic/
 COPY alembic.ini ./
 
 # Install the mixed distribution and collect the clip extension's own licenses.
-RUN uv pip install --no-deps . \
+RUN uv build --sdist --out-dir /app/clip-source \
+    && uv pip install --no-deps /app/clip-source/*.tar.gz \
     && install -D -m 0644 /tmp/homesec-native-0/ffmpeg-*/COPYING.LGPLv2.1 \
         /app/clip-preparation-license/ffmpeg/COPYING.LGPLv2.1 \
     && mkdir -p /app/clip-preparation-license/pyo3 /app/clip-preparation-license/jpeg-encoder \
@@ -197,6 +198,7 @@ COPY native/webrtc/OPENCV-NOTICE.md /usr/share/licenses/homesec-opencv/NOTICE.md
 COPY native/webrtc/OPENCV-BINDINGS-LICENSE /usr/share/licenses/homesec-opencv/OPENCV-BINDINGS-LICENSE
 COPY --from=webrtc-builder /app/hardware-license/ /usr/share/licenses/homesec-hardware/
 COPY native/webrtc/HARDWARE-NOTICE.md /usr/share/licenses/homesec-hardware/NOTICE.md
+COPY --from=builder /app/clip-source/ /usr/share/homesec-native/source/
 COPY --from=builder /app/clip-preparation-license/ /usr/share/licenses/homesec-clip-preparation/
 COPY native/clip_preparation/NOTICE.md /usr/share/licenses/homesec-clip-preparation/NOTICE.md
 
@@ -206,7 +208,7 @@ RUN homesec-webrtc --help > /dev/null \
     && preparation_path="$(/app/.venv/bin/python -c 'from homesec import _native_media; print(_native_media.__file__)')" \
     && dependencies="$(ldd /usr/local/bin/homesec-webrtc "$preparation_path")" \
     && ! printf '%s\n' "$dependencies" \
-        | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus|drm|va|va-drm|vpl)\.so' \
+        | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus|drm|va|va-drm|vpl|dav1d)\.so' \
     && expected='from pathlib import Path; info = media.build_info(); source = Path("/usr/share/homesec-native/source"); assert (source / ("ffmpeg-{}.tar.xz".format(info["ffmpeg_version"]))).is_file(); assert {"--disable-network", "--disable-programs", "--disable-gpl"}.issubset(info["ffmpeg_configuration"].split())' \
     && /app/.venv/bin/python -c "from homesec import _native_media as media; import cv2, torch; $expected" \
     && /app/.venv/bin/python -c "import cv2, torch; from homesec import _native_media as media; $expected"

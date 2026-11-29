@@ -581,7 +581,7 @@ class TestOpenAIVLMShutdown:
             await analyzer.analyze(video_path, _make_filter_result(), _make_config())
 
     @pytest.mark.asyncio
-    async def test_closes_provider_session_before_waiting_for_preparation_shutdown(
+    async def test_closes_provider_session_while_preparation_is_draining(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         # Given: A real preparation pool, an open provider session, and a slow pool drain.
@@ -613,6 +613,43 @@ class TestOpenAIVLMShutdown:
             assert session.closed
         finally:
             release.set()
+            await stopping
+
+    @pytest.mark.asyncio
+    async def test_drains_preparation_while_provider_session_close_waits(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # Given: An analyzer with an initialized pool and a provider close that waits.
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        path = tmp_path / "clip.mp4"
+        _create_test_video(path, frames=1)
+        response = AsyncMock(status=200)
+        response.json.return_value = _analysis_response()
+        session = _patch_session(monkeypatch, async_cm=_make_async_cm(response))
+        analyzer = _make_vlm()
+        await analyzer.analyze(path, _make_filter_result(), _make_config())
+        drained = asyncio.Event()
+        release_provider = asyncio.Event()
+        shutdown = ClipWorkerPool.shutdown
+
+        async def slow_close() -> None:
+            await release_provider.wait()
+
+        async def observe_shutdown(pool: ClipWorkerPool, timeout: float | None) -> None:
+            await shutdown(pool, timeout)
+            drained.set()
+
+        session.close.side_effect = slow_close
+        monkeypatch.setattr(ClipWorkerPool, "shutdown", observe_shutdown)
+
+        # When: Shutdown starts while provider close waits.
+        stopping = asyncio.create_task(analyzer.shutdown(5))
+        try:
+            # Then: The pool drains without waiting for the provider connection.
+            await asyncio.wait_for(drained.wait(), timeout=5)
+            assert not release_provider.is_set()
+        finally:
+            release_provider.set()
             await stopping
 
     @pytest.mark.asyncio

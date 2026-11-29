@@ -35,7 +35,7 @@ supports explicit close and returns bytes that remain valid after close. It
 uses the first video stream, applies cardinal rotation metadata, and seeks by
 the reported frame count and timestamps. Unknown counts can yield no samples.
 The corpus covers H.264, HEVC, and MPEG-4 through MP4/MOV, Matroska, AVI, and
-raw H.264. The ARM64 preparation profile uses scalar FFmpeg to preserve the
+raw H.264, plus software AV1 in MP4 through pinned dav1d. The ARM64 preparation profile uses scalar FFmpeg to preserve the
 reviewed BGR conversion and YOLO inputs. [Reference corpus](../tests/homesec/fixtures/clip_preparation/README.md) · [Performance and image gates](../tests/homesec/fixtures/clip_preparation/PERFORMANCE.md)
 
 Analysis plugins own their spawned workers. YOLO inference stays in Python and
@@ -44,3 +44,15 @@ bytes and timestamps for the Python provider request. Cancellation takes effect
 between samples and after a model call. A call that does not return can outlive
 the component's shutdown budget. Runtime process-group signals can interrupt
 cooperative cleanup, and abrupt parent exit can leave descendants running.
+
+
+## Recover a partial package release
+
+The release workflow keeps the audited wheel and sdist files as artifacts.
+If an upload stops after only some files reach PyPI, use the artifact files
+from that exact workflow run. Compare the SHA-256 of each existing PyPI file
+to its archived copy and upload only the missing files. Stop on a hash
+mismatch or an unexpected filename. Once PyPI has the full audited set, use
+the existing GitHub tag to finish publishing the release notes and attach the
+same wheel and sdist bytes. A fresh version dispatch cannot recreate that
+already-tagged candidate.

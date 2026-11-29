@@ -102,7 +102,7 @@ jobs:
         # Validate or build both profiles even when a cache was restored.
         run: |
           python3 native/webrtc/build_native.py -- cargo --version
-          python3 native/webrtc/build_native.py --profile preparation -- cargo --version
+          uv run --locked --isolated --only-group native-build -- python3 native/webrtc/build_native.py --profile preparation -- cargo --version
       - name: Save completed native libraries
         if: steps.prepare.outcome == 'success' && steps.native.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -196,7 +196,7 @@ jobs:
           extension="$(uv run --locked python -c 'from homesec import _native_media; import cv2, torch; print(_native_media.__file__)')"
           uv run --locked python -c 'import cv2, torch; from homesec import _native_media'
           dependencies="$(ldd "$extension")"
-          if printf '%s\n' "$dependencies" | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample)\.so'; then
+          if printf '%s\n' "$dependencies" | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|dav1d)\.so'; then
             echo "The clip preparation extension must use its bundled static media libraries." >&2
             exit 1
           fi
