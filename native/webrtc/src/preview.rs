@@ -6,9 +6,10 @@
 
 use ffmpeg::{ChannelLayout, Error, Rational, codec, color, filter, format, frame, picture};
 use ffmpeg_next as ffmpeg;
+use serde::Deserialize;
 use std::sync::Arc;
 
-const VIDEO_CLOCK: Rational = Rational(1, 90_000);
+pub(crate) const VIDEO_CLOCK: Rational = Rational(1, 90_000);
 const AUDIO_CLOCK: Rational = Rational(1, 48_000);
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUDIO_PACKET_BYTES: usize = 4000;
@@ -48,21 +49,80 @@ struct VideoShape {
 struct VideoEncoding {
     shape: VideoShape,
     graph: filter::Graph,
-    encoder: X264Encoder,
+    encoder: H264Encoder,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HlsVideoMode {
+    Copy,
+    Libx264,
+    H264Vaapi,
+    H264Nvenc,
+    H264Videotoolbox,
+    H264Qsv,
+}
+
+impl HlsVideoMode {
+    fn encoder_name(self) -> &'static str {
+        match self {
+            Self::Copy => unreachable!("copy is not an encoder"),
+            Self::Libx264 => "libx264",
+            Self::H264Vaapi => "h264_vaapi",
+            Self::H264Nvenc => "h264_nvenc",
+            Self::H264Videotoolbox => "h264_videotoolbox",
+            Self::H264Qsv => "h264_qsv",
+        }
+    }
+
+    fn pixel_format(self) -> format::Pixel {
+        match self {
+            Self::H264Vaapi | Self::H264Qsv => format::Pixel::NV12,
+            _ => format::Pixel::YUV420P,
+        }
+    }
+}
+
+pub(crate) struct HlsVideoOptions {
+    pub mode: HlsVideoMode,
+    pub device: Option<String>,
+    pub keyframe_interval: i64,
 }
 
 pub struct VideoTranscoder {
     decoder: codec::decoder::Video,
     source_clock: Rational,
     encoding: Option<VideoEncoding>,
+    hls: Option<HlsVideoOptions>,
     previous_dts: Option<i64>,
     previous_frame: Option<i64>,
 }
 
 impl VideoTranscoder {
     pub fn new(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
+        Self::open(parameters, time_base, None)
+    }
+
+    pub(crate) fn for_hls(
+        parameters: codec::Parameters,
+        time_base: Rational,
+        options: HlsVideoOptions,
+    ) -> Result<Self> {
+        if options.mode == HlsVideoMode::Copy || options.keyframe_interval <= 0 {
+            return Err("invalid_hls_options");
+        }
+        Self::open(parameters, time_base, Some(options))
+    }
+
+    fn open(
+        parameters: codec::Parameters,
+        time_base: Rational,
+        hls: Option<HlsVideoOptions>,
+    ) -> Result<Self> {
         valid_clock(time_base)?;
-        if parameters.id() != codec::Id::H264 {
+        if parameters.medium() != ffmpeg::media::Type::Video
+            || codec::decoder::find(parameters.id()).is_none()
+        {
             return Err("unsupported_preview_codec");
         }
         initialize()?;
@@ -82,9 +142,16 @@ impl VideoTranscoder {
             decoder,
             source_clock: time_base,
             encoding: None,
+            hls,
             previous_dts: None,
             previous_frame: None,
         })
+    }
+
+    pub(crate) fn parameters(&self) -> Option<codec::Parameters> {
+        self.encoding
+            .as_ref()
+            .map(|encoding| codec::Parameters::from(&encoding.encoder.encoder))
     }
 
     pub fn push(&mut self, input: &ffmpeg::Packet) -> Result<Vec<EncodedVideo>> {
@@ -155,7 +222,7 @@ impl VideoTranscoder {
                     .decoder
                     .frame_rate()
                     .filter(|rate| rate.numerator() > 0 && rate.denominator() > 0);
-                self.encoding = Some(VideoEncoding::new(shape, frame_rate)?);
+                self.encoding = Some(VideoEncoding::new(shape, frame_rate, self.hls.as_ref())?);
             }
             _ => {}
         }
@@ -204,7 +271,11 @@ impl VideoTranscoder {
 }
 
 impl VideoEncoding {
-    fn new(shape: VideoShape, rate: Option<Rational>) -> Result<Self> {
+    fn new(
+        shape: VideoShape,
+        rate: Option<Rational>,
+        hls: Option<&HlsVideoOptions>,
+    ) -> Result<Self> {
         let mut graph = filter::Graph::new();
         // SAFETY: This private graph is not configured or shared yet.
         unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
@@ -229,13 +300,20 @@ impl VideoEncoding {
         }
         add_filter(&mut graph, "buffer", "in", &arguments)?;
         add_filter(&mut graph, "buffersink", "out", "")?;
+        let pixel_format = hls.map_or(format::Pixel::YUV420P, |options| {
+            options.mode.pixel_format()
+        });
+        let name = pixel_format
+            .descriptor()
+            .ok_or("preview_prepare_failed")?
+            .name();
         graph
             .output("in", 0)
             .and_then(|parser| parser.input("out", 0))
-            .and_then(|parser| parser.parse("format=pix_fmts=yuv420p"))
+            .and_then(|parser| parser.parse(&format!("format=pix_fmts={name}")))
             .map_err(|_| "preview_prepare_failed")?;
         graph.validate().map_err(|_| "preview_prepare_failed")?;
-        let encoder = X264Encoder::new(shape, rate)?;
+        let encoder = H264Encoder::new(shape, rate, pixel_format, hls)?;
         Ok(Self {
             shape,
             graph,
@@ -244,24 +322,32 @@ impl VideoEncoding {
     }
 }
 
-/// Keep all x264-specific settings and IDR policy in this private adapter.
-struct X264Encoder {
+/// Keep encoder selection and keyframe policy in this private adapter.
+struct H264Encoder {
     encoder: codec::encoder::video::Encoder,
+    vaapi_frames: Option<crate::hls_hardware::VaapiFrames>,
+    keyframe_interval: i64,
     next_idr: Option<i64>,
     previous_output: Option<i64>,
 }
 
-impl X264Encoder {
-    fn new(shape: VideoShape, rate: Option<Rational>) -> Result<Self> {
-        let implementation =
-            ffmpeg::encoder::find_by_name("libx264").ok_or("preview_encoder_unavailable")?;
+impl H264Encoder {
+    fn new(
+        shape: VideoShape,
+        rate: Option<Rational>,
+        pixel_format: format::Pixel,
+        hls: Option<&HlsVideoOptions>,
+    ) -> Result<Self> {
+        let mode = hls.map_or(HlsVideoMode::Libx264, |options| options.mode);
+        let implementation = ffmpeg::encoder::find_by_name(mode.encoder_name())
+            .ok_or("preview_encoder_unavailable")?;
         let mut encoder = codec::Context::new_with_codec(implementation)
             .encoder()
             .video()
             .map_err(|_| "preview_encoder_unavailable")?;
         encoder.set_width(shape.width);
         encoder.set_height(shape.height);
-        encoder.set_format(format::Pixel::YUV420P);
+        encoder.set_format(pixel_format);
         encoder.set_aspect_ratio(shape.aspect);
         encoder.set_colorspace(shape.color_space);
         encoder.set_color_range(shape.color_range);
@@ -275,17 +361,34 @@ impl X264Encoder {
         encoder.set_max_b_frames(0);
         encoder.set_threading(codec::threading::Config::count(1));
         let mut options = ffmpeg::Dictionary::new();
-        options.set("preset", "veryfast");
-        options.set("tune", "zerolatency");
-        options.set("profile", "baseline");
-        options.set("sc_threshold", "0");
-        options.set("forced-idr", "1");
-        options.set("x264-params", "repeat-headers=1:annexb=1");
+        if mode == HlsVideoMode::Libx264 {
+            options.set("preset", "veryfast");
+            options.set("tune", "zerolatency");
+            if hls.is_none() {
+                options.set("profile", "baseline");
+            }
+            options.set("sc_threshold", "0");
+            options.set("forced-idr", "1");
+            options.set("x264-params", "repeat-headers=1:annexb=1");
+        }
+        if mode == HlsVideoMode::H264Nvenc {
+            options.set("forced-idr", "1");
+        }
+        let vaapi_frames = if mode == HlsVideoMode::H264Vaapi {
+            Some(crate::hls_hardware::VaapiFrames::attach(
+                &mut encoder,
+                hls.and_then(|options| options.device.as_deref()),
+            )?)
+        } else {
+            None
+        };
         let encoder = encoder
             .open_as_with(implementation, options)
             .map_err(|_| "preview_encoder_unavailable")?;
         Ok(Self {
             encoder,
+            vaapi_frames,
+            keyframe_interval: hls.map_or(90_000, |options| options.keyframe_interval),
             next_idr: None,
             previous_output: None,
         })
@@ -295,12 +398,20 @@ impl X264Encoder {
         let pts = prepared.pts().ok_or("preview_timestamp_invalid")?;
         if self.next_idr.is_none_or(|deadline| pts >= deadline) {
             prepared.set_kind(picture::Type::I);
-            self.next_idr = Some(pts.checked_add(90_000).ok_or("preview_timestamp_invalid")?);
+            self.next_idr = Some(
+                pts.checked_add(self.keyframe_interval)
+                    .ok_or("preview_timestamp_invalid")?,
+            );
         } else {
             prepared.set_kind(picture::Type::None);
         }
+        let frame = self
+            .vaapi_frames
+            .as_ref()
+            .map(|frames| frames.upload(prepared))
+            .transpose()?;
         self.encoder
-            .send_frame(prepared)
+            .send_frame(frame.as_ref().unwrap_or(prepared))
             .map_err(|_| "preview_encode_failed")?;
         self.drain(output)
     }
@@ -361,10 +472,9 @@ pub struct AudioTranscoder {
 impl AudioTranscoder {
     pub fn new(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
         valid_clock(time_base)?;
-        if !matches!(
-            parameters.id(),
-            codec::Id::AAC | codec::Id::PCM_ALAW | codec::Id::PCM_MULAW | codec::Id::OPUS
-        ) {
+        if parameters.medium() != ffmpeg::media::Type::Audio
+            || codec::decoder::find(parameters.id()).is_none()
+        {
             return Err("unsupported_preview_audio_codec");
         }
         // SAFETY: Read scalar metadata from the owned parameters before opening

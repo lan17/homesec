@@ -270,9 +270,32 @@ fn parent_eof_releases_the_active_motion_camera() {
 }
 
 #[test]
-fn unsupported_codec_returns_only_a_sanitized_failure() {
-    // Given: A camera advertises unsupported H.265 and the URL contains private credentials.
-    let camera = RtspCamera::start("H265");
+fn compatibility_motion_decodes_hevc_through_pinned_rtsp_input() {
+    // Given: A camera publishes HEVC and the motion helper has no media CLI on PATH.
+    let camera = RtspCamera::start("H265_VALID");
+    let mut helper = Helper::start();
+    helper.start_camera(&camera.url);
+
+    // When: The caller consumes decoded frames through the existing motion contract.
+    for _ in 0..3 {
+        let observation = helper.observation();
+        assert!(observation["motion"].is_boolean());
+        assert!(observation["changed_pixels"].as_u64().unwrap() <= 320 * 240);
+    }
+    helper.success(json!({"command": "stop"}));
+    let stderr = helper.finish();
+
+    // Then: The camera session tears down with no retained diagnostics or media.
+    assert!(stderr.is_empty());
+    wait_until(|| camera.count("DISCONNECTED") == 1);
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(camera.count("TEARDOWN"), 1);
+}
+
+#[test]
+fn missing_video_returns_only_a_sanitized_failure() {
+    // Given: A camera publishes only audio and the URL contains private credentials.
+    let camera = RtspCamera::start("AUDIO_ONLY");
     let url = camera
         .url
         .replacen("rtsp://", "rtsp://private-user:secret-password@", 1);
@@ -288,14 +311,16 @@ fn unsupported_codec_returns_only_a_sanitized_failure() {
 
     // Then: A stable refusal reaches the fallback boundary without credentials, URL or codec diagnostics.
     assert_eq!(failure["ok"], false, "{failure}");
-    assert_eq!(failure["error_code"], "unsupported_codec", "{failure}");
+    assert_eq!(
+        failure["error_code"], "motion_video_unavailable",
+        "{failure}"
+    );
     assert!(failure.get("observation").is_none());
     assert!(stderr.is_empty());
     let history = serde_json::to_string(&helper.history).unwrap();
     for private in ["private-user", "secret-password", "rtsp://", &camera.url] {
         assert!(!history.contains(private));
     }
-    assert_eq!(camera.count("PLAY"), 0);
     wait_until(|| camera.count("DISCONNECTED") == 1);
 }
 
@@ -333,4 +358,27 @@ fn stop_cancels_a_pending_read_during_stalled_startup_or_media() {
             assert_eq!(camera.count("TEARDOWN"), 1);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires VideoToolbox-capable macOS hardware"]
+fn videotoolbox_motion_downloads_hardware_frames() {
+    // Given: A local H.264 camera and the pinned native helper on an actual Mac.
+    let camera = RtspCamera::start("H264");
+    let mut helper = Helper::start();
+
+    // When: The caller selects VideoToolbox and requests an observation.
+    helper.success(json!({
+        "command": "start", "rtsp_url": camera.url, "backend": "videotoolbox",
+        "motion_config": {"pixel_threshold": 18, "min_changed_pct": 1.0, "blur_kernel": 5,
+                          "recording_sensitivity_factor": 2.0},
+        "frame_queue_size": 64, "connect_timeout_s": 7.0, "io_timeout_s": 7.0,
+    }));
+    let observation = helper.observation();
+
+    // Then: The strict hardware decoder downloads a frame for the CPU filter.
+    assert!(observation["motion"].is_boolean());
+    helper.success(json!({"command": "stop"}));
+    assert!(helper.finish().is_empty());
 }

@@ -196,7 +196,8 @@ async def test_webrtc_waits_for_discovery_before_opening_audio_input(
             commands = [json.loads(raw) for raw in helper[1].read_text().splitlines()]
             starts = [command for command in commands if command["command"] == "start"]
             assert len(starts) == 1
-            assert "libopus" in starts[0]["ffmpeg_args"]
+            assert starts[0]["preview_settings"]["audio_enabled"] is True
+            assert "ffmpeg_args" not in starts[0]
     finally:
         camera_tools[1].touch()
         await source.shutdown()

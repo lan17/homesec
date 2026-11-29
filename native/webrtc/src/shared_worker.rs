@@ -1,11 +1,15 @@
 //! Source-owned compressed packet fanout. Decode, disk I/O and WebRTC each
 //! consume independent bounded queues; none runs on the camera input thread.
-use crate::camera_input::{CameraInput, Event as CameraEvent, Metadata};
+use crate::camera_input::{CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, Metadata};
 use crate::decode::{GrayDecoder, GrayFrame};
 use crate::motion::{MotionConfig, MotionDetector};
 use crate::preview::{AudioTranscoder, VideoTranscoder};
-use crate::protocol::{Operation, PreviewSettings, PreviewVideoCodec, Reply, Request};
-use crate::recording::{EncodedPacket, Mp4Recorder, StreamConfig, Track};
+use crate::protocol::{
+    Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode, RecordingTimestampMode,
+    Reply, Request,
+};
+use crate::recording::{EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration};
+use crate::recording_audio::AudioConverter;
 use crate::rtp::{EncodedFrame, Event};
 use ffmpeg::Rescale;
 use ffmpeg_next as ffmpeg;
@@ -19,7 +23,7 @@ use std::time::{Duration, Instant};
 
 const PACKETS: usize = 16;
 const MAX_STREAMS: usize = 2;
-const RETIREMENT_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const RETIREMENT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_RECORDINGS: usize = 2; // Old and new clip overlap at policy-controlled rotation.
 type Failure = Arc<Mutex<Option<&'static str>>>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -64,6 +68,19 @@ impl Hub {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum InputMode {
+    Shared,
+    Wallclock,
+    Preview,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct InputKey {
+    url: String,
+    mode: InputMode,
+}
+
 struct Input {
     source: CameraInput,
     hub: Arc<Mutex<Hub>>,
@@ -75,7 +92,7 @@ struct Frames {
 }
 struct Motion {
     motion_id: Option<String>,
-    url: String,
+    input: InputKey,
     frames: Arc<Mutex<Frames>>,
     detection: mpsc::SyncSender<DetectionRequest>,
     observations: mpsc::Receiver<DetectionResult>,
@@ -109,7 +126,7 @@ struct RecordingState {
     finalized: bool,
 }
 struct Recording {
-    url: String,
+    input: InputKey,
     state: Arc<Mutex<RecordingState>>,
     failure: Failure,
     stop: Arc<AtomicBool>,
@@ -119,7 +136,7 @@ struct Recording {
     deadline: Instant,
 }
 struct Preview {
-    url: String,
+    input: InputKey,
     video: mpsc::Receiver<PreviewEvent>,
     audio: mpsc::Receiver<PreviewEvent>,
     pending_video: Option<PreviewEvent>,
@@ -177,7 +194,7 @@ impl PreviewClock {
 }
 
 pub struct SharedRuntime {
-    inputs: HashMap<String, Input>,
+    inputs: HashMap<InputKey, Input>,
     motion: Option<Motion>,
     read: Option<PendingMotion>,
     pending_motion_start: Option<(Request, Instant)>,
@@ -207,33 +224,52 @@ impl SharedRuntime {
     }
     fn subscribe(
         &mut self,
-        url: &str,
+        input: &InputKey,
         id: &str,
         connect: Duration,
         io: Duration,
         audio: bool,
+        queue_depth: usize,
     ) -> Result<(mpsc::Receiver<Packet>, Arc<Mutex<Hub>>, Failure)> {
-        if !self.inputs.contains_key(url) {
-            if self.inputs.len() >= MAX_STREAMS {
+        if !self.inputs.contains_key(input) {
+            // The two shared stream slots cover main/substream. Dedicated
+            // wallclock and preview inputs each retain a private session.
+            let limit = if input.mode == InputMode::Shared {
+                MAX_STREAMS
+            } else {
+                1
+            };
+            if self
+                .inputs
+                .keys()
+                .filter(|key| key.mode == input.mode)
+                .count()
+                >= limit
+            {
                 return Err("camera_session_budget_exceeded");
             }
             let hub = Arc::new(Mutex::new(Hub::default()));
             let sink = Arc::clone(&hub);
             let waker = Arc::clone(&self.waker);
-            let source = CameraInput::start(url.to_owned(), false, connect, io, move |event| {
+            let deliver = move |event| {
                 sink.lock()
                     .map_err(|_| "camera_input_failed")?
                     .deliver(event);
                 let _ = waker.wake();
                 Ok(())
-            })?;
-            self.inputs.insert(url.to_owned(), Input { source, hub });
+            };
+            let source = if input.mode == InputMode::Wallclock {
+                CameraInput::start_with_clock(input.url.clone(), false, connect, io, true, deliver)?
+            } else {
+                CameraInput::start(input.url.clone(), false, connect, io, deliver)?
+            };
+            self.inputs.insert(input.clone(), Input { source, hub });
         }
-        let input = self.inputs.get(url).ok_or("camera_input_failed")?;
+        let input = self.inputs.get(input).ok_or("camera_input_failed")?;
         if let Some(code) = input.source.failure() {
             return Err(code);
         }
-        let (sender, receiver) = mpsc::sync_channel(PACKETS);
+        let (sender, receiver) = mpsc::sync_channel(queue_depth);
         let failure = Arc::new(Mutex::new(None));
         input
             .hub
@@ -250,14 +286,14 @@ impl SharedRuntime {
             );
         Ok((receiver, Arc::clone(&input.hub), failure))
     }
-    fn unsubscribe(&mut self, url: &str, id: &str) {
-        if let Some(input) = self.inputs.get(url) {
+    fn unsubscribe(&mut self, key: &InputKey, id: &str) {
+        if let Some(input) = self.inputs.get(key) {
             if let Ok(mut hub) = input.hub.lock() {
                 hub.consumers.remove(id);
             }
             let empty = input.hub.lock().is_ok_and(|hub| hub.consumers.is_empty());
             if empty {
-                self.inputs.remove(url);
+                self.inputs.remove(key);
             }
         }
     }
@@ -313,8 +349,12 @@ impl SharedRuntime {
                 }
                 let mut detector =
                     MotionDetector::new(config).map_err(|_| "invalid_motion_config")?;
+                let input = InputKey {
+                    url: rtsp_url,
+                    mode: InputMode::Shared,
+                };
                 let (packets, hub, failure) =
-                    self.subscribe(&rtsp_url, "motion", connect, io, false)?;
+                    self.subscribe(&input, "motion", connect, io, false, PACKETS)?;
                 let frames = Arc::new(Mutex::new(Frames::default()));
                 let (detection, requests) = mpsc::sync_channel(1);
                 let (results, observations) = mpsc::sync_channel(1);
@@ -385,12 +425,12 @@ impl SharedRuntime {
                         let _ = waker.wake();
                     })
                     .map_err(|_| {
-                        self.unsubscribe(&rtsp_url, "motion");
+                        self.unsubscribe(&input, "motion");
                         "motion_worker_failed"
                     })?;
                 self.motion = Some(Motion {
                     motion_id,
-                    url: rtsp_url,
+                    input,
                     frames,
                     detection,
                     observations,
@@ -440,6 +480,7 @@ impl SharedRuntime {
                 rtsp_url,
                 output_path,
                 audio_mode,
+                timestamp_mode,
                 connect_timeout_s,
                 io_timeout_s,
             } => {
@@ -449,6 +490,7 @@ impl SharedRuntime {
                     rtsp_url,
                     output_path,
                     audio_mode,
+                    timestamp_mode,
                     connect_timeout_s,
                     io_timeout_s,
                 );
@@ -464,8 +506,8 @@ impl SharedRuntime {
                     } else {
                         recording.stop_request = Some(id);
                         recording.stop.store(true, Ordering::Release);
-                        let url = recording.url.clone();
-                        self.unsubscribe(&url, &recording_id);
+                        let input = recording.input.clone();
+                        self.unsubscribe(&input, &recording_id);
                         return None;
                     }
                 } else {
@@ -627,7 +669,7 @@ impl SharedRuntime {
         }
         if let Some(mut motion) = self.motion.take() {
             motion.stop.store(true, Ordering::Release);
-            self.unsubscribe(&motion.url, "motion");
+            self.unsubscribe(&motion.input, "motion");
             self.retired_motion = motion.thread.take();
             reap_worker(&mut self.retired_motion);
         }
@@ -639,7 +681,8 @@ impl SharedRuntime {
         id: &str,
         url: String,
         output: String,
-        audio: String,
+        audio: RecordingAudioMode,
+        clock: RecordingTimestampMode,
         connect_s: f64,
         io_s: f64,
     ) -> Result<()> {
@@ -655,9 +698,6 @@ impl SharedRuntime {
         if self.recordings.len() >= MAX_RECORDINGS {
             return Err("recording_budget_exceeded");
         }
-        if !matches!(audio.as_str(), "copy" | "none") {
-            return Err("unsupported_recording_codec");
-        }
         let connect = timeout(connect_s)?;
         let io = timeout(io_s)?;
         let path = PathBuf::from(output);
@@ -667,7 +707,22 @@ impl SharedRuntime {
         {
             return Err("recording_path_invalid");
         }
-        let (packets, hub, failure) = self.subscribe(&url, id, connect, io, audio == "copy")?;
+        let mode = if clock == RecordingTimestampMode::Wallclock {
+            InputMode::Wallclock
+        } else {
+            InputMode::Shared
+        };
+        let input = InputKey { url, mode };
+        // Libavformat releases its buffered discovery packets as a burst.
+        // A recorder preserves those packets without stalling the shared input.
+        let (packets, hub, failure) = self.subscribe(
+            &input,
+            id,
+            connect,
+            io,
+            audio != RecordingAudioMode::None,
+            MAX_PROBE_PACKETS + PACKETS,
+        )?;
         let state = Arc::new(Mutex::new(RecordingState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -681,7 +736,8 @@ impl SharedRuntime {
                     packets,
                     hub,
                     &path,
-                    audio == "copy",
+                    audio,
+                    clock,
                     connect,
                     io,
                     &thread_state,
@@ -699,13 +755,13 @@ impl SharedRuntime {
                 let _ = waker.wake();
             })
             .map_err(|_| {
-                self.unsubscribe(&url, id);
+                self.unsubscribe(&input, id);
                 "recording_worker_failed"
             })?;
         self.recordings.insert(
             id.to_owned(),
             Recording {
-                url,
+                input,
                 state,
                 failure,
                 stop,
@@ -767,7 +823,7 @@ impl SharedRuntime {
                 reply.recording_active = Some(!state.finished);
                 self.replies.push(reply);
                 if !state.started || failure.is_some() {
-                    detach.push((id.clone(), recording.url.clone()));
+                    detach.push((id.clone(), recording.input.clone()));
                 }
             }
             if state.finished && recording.stop_request.is_some() {
@@ -789,8 +845,8 @@ impl SharedRuntime {
                 remove.push(id.clone());
             }
         }
-        for (id, url) in detach {
-            self.unsubscribe(&url, &id);
+        for (id, input) in detach {
+            self.unsubscribe(&input, &id);
         }
         for id in remove {
             if let Some(mut recording) = self.recordings.remove(&id) {
@@ -799,7 +855,7 @@ impl SharedRuntime {
                     self.completed.pop_front();
                 }
                 self.completed.push_back((id.clone(), finalized));
-                self.unsubscribe(&recording.url, &id);
+                self.unsubscribe(&recording.input, &id);
                 if let Some(thread) = recording.thread.take()
                     && thread.is_finished()
                 {
@@ -820,8 +876,20 @@ impl SharedRuntime {
         if self.preview.is_some() || self.retired_preview.is_some() {
             return Err("preview_already_started");
         }
-        let (packets, hub, failure) =
-            self.subscribe(&url, "preview", connect, io, settings.audio_enabled)?;
+        let mode = if settings.isolated_input {
+            InputMode::Preview
+        } else {
+            InputMode::Shared
+        };
+        let input = InputKey { url, mode };
+        let (packets, hub, failure) = self.subscribe(
+            &input,
+            "preview",
+            connect,
+            io,
+            settings.audio_enabled,
+            PACKETS,
+        )?;
         // Independent complete-video and Opus queues preserve fair draining.
         let (video_sender, video) = mpsc::sync_channel(8);
         let (audio_sender, audio) = mpsc::sync_channel(64);
@@ -850,11 +918,11 @@ impl SharedRuntime {
                 let _ = waker.wake();
             })
             .map_err(|_| {
-                self.unsubscribe(&url, "preview");
+                self.unsubscribe(&input, "preview");
                 "preview_worker_failed"
             })?;
         self.preview = Some(Preview {
-            url,
+            input,
             video,
             audio,
             pending_video: None,
@@ -923,10 +991,14 @@ impl SharedRuntime {
     pub fn stop_preview(&mut self) {
         if let Some(mut preview) = self.preview.take() {
             preview.stop.store(true, Ordering::Release);
-            self.unsubscribe(&preview.url, "preview");
+            self.unsubscribe(&preview.input, "preview");
             self.retired_preview = preview.thread.take();
             reap_worker(&mut self.retired_preview);
         }
+    }
+
+    pub fn preview_detached(&self) -> bool {
+        self.preview.is_none() && self.retired_preview.is_none()
     }
 }
 impl Drop for SharedRuntime {
@@ -1071,7 +1143,8 @@ fn record(
     packets: mpsc::Receiver<Packet>,
     hub: Arc<Mutex<Hub>>,
     path: &Path,
-    audio: bool,
+    audio: RecordingAudioMode,
+    clock: RecordingTimestampMode,
     connect: Duration,
     io: Duration,
     state: &Mutex<RecordingState>,
@@ -1084,17 +1157,36 @@ fn record(
     }
     let metadata = wait_metadata(&hub, stop, failure, connect + io)?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
-    let audio_config = if audio {
-        metadata
+    let mut converter = None;
+    let audio_config = match audio {
+        RecordingAudioMode::None => None,
+        RecordingAudioMode::Copy => metadata
             .audio
             .as_ref()
             .map(|stream| StreamConfig::copy(stream.parameters.clone(), stream.time_base))
-            .transpose()?
-    } else {
-        None
+            .transpose()?,
+        RecordingAudioMode::Aac => {
+            let source = metadata
+                .audio
+                .as_ref()
+                .ok_or("recording_audio_unavailable")?;
+            let transcoder = AudioConverter::new(source.parameters.clone(), source.time_base)?;
+            let config = StreamConfig::copy(transcoder.parameters(), transcoder.time_base())?;
+            converter = Some(transcoder);
+            Some(config)
+        }
     };
     let partial = PathBuf::from(format!("{}.partial", path.display()));
     let mut writer = Mp4Recorder::create(&partial, video, audio_config)?;
+    if clock == RecordingTimestampMode::Wallclock {
+        writer.allow_wallclock_rounding();
+    }
+    let mut converted_audio = false;
+    let mut write_audio = |writer: &mut Mp4Recorder, packet| {
+        let result = writer.push_packet(Track::Audio, packet)?;
+        converted_audio |= result == crate::recording::WriteOutcome::Written;
+        Ok(())
+    };
     let deadline = Instant::now() + io;
     let mut epoch = None;
     let mut audio_started = false;
@@ -1103,7 +1195,7 @@ fn record(
         if let Some(code) = failure_code(failure) {
             return Err(code);
         }
-        let packet = if stop.load(Ordering::Acquire) {
+        let mut packet = if stop.load(Ordering::Acquire) {
             match packets.try_recv() {
                 Ok(packet) => packet,
                 Err(_) => break,
@@ -1117,7 +1209,7 @@ fn record(
             };
             packet
         };
-        if packet.track == Track::Audio && !audio {
+        if packet.track == Track::Audio && audio == RecordingAudioMode::None {
             continue;
         }
         let stream = match packet.track {
@@ -1144,18 +1236,34 @@ fn record(
             }
             return Err("recording_timestamp_invalid");
         }
-        writer.push(EncodedPacket {
-            track: packet.track,
-            data: packet.packet.data().ok_or("recording_packet_invalid")?,
-            pts: pts
-                .checked_sub(offset)
-                .ok_or("recording_timestamp_invalid")?,
-            dts: dts
-                .checked_sub(offset)
-                .ok_or("recording_timestamp_invalid")?,
-            duration: packet.packet.duration(),
-            keyframe: packet.packet.is_key(),
-        })?;
+        let pts = pts
+            .checked_sub(offset)
+            .ok_or("recording_timestamp_invalid")?;
+        let dts = dts
+            .checked_sub(offset)
+            .ok_or("recording_timestamp_invalid")?;
+        if packet.track == Track::Audio
+            && let Some(converter) = &mut converter
+        {
+            packet.packet.set_pts(Some(pts));
+            packet.packet.set_dts(Some(dts));
+            converter.push(&packet.packet, &mut |packet| {
+                write_audio(&mut writer, packet)
+            })?;
+        } else {
+            writer.push(EncodedPacket {
+                track: packet.track,
+                data: packet.packet.data().ok_or("recording_packet_invalid")?,
+                pts,
+                dts,
+                duration: copy_packet_duration(
+                    &packet.packet,
+                    &stream.parameters,
+                    stream.time_base,
+                )?,
+                keyframe: packet.packet.is_key(),
+            })?;
+        }
         audio_started |= packet.track == Track::Audio;
         if count == 0 {
             // Python stops the previous clip after this acknowledgement.
@@ -1167,6 +1275,12 @@ fn record(
         count += 1;
         if count >= 1_000_000 {
             return Err("recording_packet_budget_exceeded");
+        }
+    }
+    if let Some(converter) = &mut converter {
+        converter.finish(&mut |packet| write_audio(&mut writer, packet))?;
+        if !converted_audio {
+            return Err("recording_audio_unavailable");
         }
     }
     writer.finish()?;
@@ -1355,6 +1469,9 @@ struct VideoFraming {
 }
 impl VideoFraming {
     fn new(parameters: &ffmpeg::codec::Parameters) -> Result<Self> {
+        if parameters.id() != ffmpeg::codec::Id::H264 {
+            return Err("unsupported_codec");
+        }
         // SAFETY: Parameters owns bounded extradata for this borrow. The demux
         // boundary and recording validator check its allocation and codec.
         let raw = unsafe { &*parameters.as_ptr() };
@@ -1753,7 +1870,10 @@ mod tests {
         });
         runtime.motion = Some(Motion {
             motion_id: motion_id.map(str::to_owned),
-            url: "test-motion".into(),
+            input: InputKey {
+                url: "test-motion".into(),
+                mode: InputMode::Shared,
+            },
             frames: Arc::clone(&frames),
             detection,
             observations,
@@ -1953,7 +2073,10 @@ mod tests {
             runtime.recordings.insert(
                 id.into(),
                 Recording {
-                    url: "test-recording".into(),
+                    input: InputKey {
+                        url: "test-recording".into(),
+                        mode: InputMode::Shared,
+                    },
                     state,
                     failure: Arc::new(Mutex::new(failure_code)),
                     stop: Arc::new(AtomicBool::new(false)),
@@ -2082,7 +2205,10 @@ mod tests {
         runtime.recordings.insert(
             "active".into(),
             Recording {
-                url: "test-recording".into(),
+                input: InputKey {
+                    url: "test-recording".into(),
+                    mode: InputMode::Shared,
+                },
                 state: Arc::new(Mutex::new(RecordingState {
                     started: true,
                     ..RecordingState::default()
@@ -2270,7 +2396,10 @@ mod tests {
                 .unwrap();
         }
         runtime.preview = Some(Preview {
-            url: "queued-output".into(),
+            input: InputKey {
+                url: "queued-output".into(),
+                mode: InputMode::Shared,
+            },
             video,
             audio,
             pending_video: None,
@@ -2342,7 +2471,10 @@ mod tests {
             })
             .unwrap();
         runtime.preview = Some(Preview {
-            url: "early-output".into(),
+            input: InputKey {
+                url: "early-output".into(),
+                mode: InputMode::Shared,
+            },
             video,
             audio,
             pending_video: None,
@@ -2411,7 +2543,10 @@ mod tests {
                 .unwrap();
         }
         runtime.preview = Some(Preview {
-            url: "early-output".into(),
+            input: InputKey {
+                url: "early-output".into(),
+                mode: InputMode::Shared,
+            },
             video,
             audio,
             pending_video: None,

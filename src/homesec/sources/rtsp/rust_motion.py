@@ -1,4 +1,4 @@
-"""Source-owned Rust decoding/motion, with the existing input as compatibility fallback."""
+"""Source-owned Rust decoding and motion detection."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError, HelperMessage
 from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.recording_profile import MotionProfile
@@ -35,6 +36,8 @@ class _MotionRequest(BaseModel):
     command: Literal["start", "read_motion", "discard_frame", "status", "stop"]
     rtsp_url: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
     motion_config: _MotionSettings | None = None
+    backend: Literal["vaapi", "cuda", "qsv", "videotoolbox"] | None = None
+    device: str | None = Field(default=None, min_length=1, max_length=4096)
     frame_queue_size: int | None = Field(default=None, ge=1)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
     io_timeout_s: float | None = Field(default=None, gt=0, le=120)
@@ -63,6 +66,7 @@ class _MotionRequest(BaseModel):
 
 class _MotionReply(HelperMessage):
     observation: MotionObservation | None = None
+    motion_hardware_decode: bool = False
     frame_available: bool = False
 
 
@@ -83,13 +87,15 @@ class RustMotionInput:
     def __init__(
         self,
         *,
-        fallback: MotionInput,
+        fallback: MotionInput | None,
         settings: _MotionSettings,
         helper_path: str,
         frame_queue_size: int,
         rtsp_connect_timeout_s: float,
         rtsp_io_timeout_s: float,
         on_frame: Callable[[], None],
+        hardware: HardwareAccelConfig | None = None,
+        on_hwaccel_failure: Callable[[], None] | None = None,
         helper_factory: Callable[[Callable[[_MotionReply], None]], _MotionHelper] | None = None,
     ) -> None:
         self._fallback = fallback
@@ -99,100 +105,164 @@ class RustMotionInput:
         self._connect_timeout = rtsp_connect_timeout_s
         self._io_timeout = rtsp_io_timeout_s
         self._on_frame = on_frame
+        self._hardware = hardware
+        self._on_hwaccel_failure = on_hwaccel_failure
+        self._hardware_failed = False
         self._helper_factory = helper_factory
         self._lock = RLock()
         self._helper: _MotionHelper | None = None
         self._url: str | None = None
         self._fallback_url: str | None = None
-        self._compatible_profile = True
-        self._legacy_active = False
+        self._fallback_active = False
+        self._using_shared = False
+        self._backend: str | None = None
         self._stopped = True
         self._generation = 0
-        self._frame_generation: int | None = None
+        self._callback_generation = 0
+        self._has_frame = False
 
     def _message(self, reply: _MotionReply, generation: int) -> None:
-        if reply.event == "frame" and generation == self._generation and not self._stopped:
+        if reply.event == "frame" and generation == self._callback_generation and not self._stopped:
             self._on_frame()
 
     def set_motion_profile(self, profile: MotionProfile) -> None:
-        self._fallback.set_motion_profile(profile)
-        # Negotiated workaround flags must retain their established FFmpeg semantics.
-        self._compatible_profile = not profile.ffmpeg_input_args
+        if self._fallback is not None:
+            self._fallback.set_motion_profile(profile)
 
     def start(self, rtsp_url: str) -> None:
         with self._lock:
             self.stop()
             self._stopped = False
             self._url = rtsp_url
-            if not self._compatible_profile or self._fallback_url == rtsp_url:
-                self._start_fallback("incompatible_input")
+            if self._fallback is not None and self._fallback_url == rtsp_url:
+                self._start_fallback("previous_native_failure")
                 return
-            reason: str | None = None
-            generation = self._generation
-            try:
-
-                def callback(reply: _MotionReply) -> None:
-                    self._message(reply, generation)
-
-                if self._helper_factory is not None:
-                    self._helper = self._helper_factory(callback)
-                else:
-                    self._helper = HelperClient(
-                        [self._helper_path, "--motion"],
-                        request_model=_MotionRequest,
-                        reply_model=_MotionReply,
-                        on_message=callback,
-                        context="Motion",
-                    )
-                self._helper.wait_ready(timeout_s=2.0)
-                reply = self._helper.request(
-                    "start",
-                    rtsp_url=rtsp_url,
-                    motion_config=self._settings,
-                    frame_queue_size=self._queue_size,
-                    connect_timeout_s=self._connect_timeout,
-                    io_timeout_s=self._io_timeout,
-                )
-                if not reply.ok:
-                    reason = "motion_worker_refused"
-            except (OSError, HelperError):
-                reason = "motion_worker_unavailable"
+            hardware = self._hardware if not self._hardware_failed else None
+            use_shared = (
+                hardware is None
+                and self._helper_factory is not None
+                and self._fallback_url != rtsp_url
+            )
+            reason = self._start_helper(use_shared=use_shared, hardware=hardware)
             if reason is not None:
-                # Leave the handled exception context before starting legacy input.
                 self._start_fallback(reason)
+
+    def _start_helper(
+        self, *, use_shared: bool, hardware: HardwareAccelConfig | None = None
+    ) -> str | None:
+        self._using_shared = use_shared
+        self._backend = hardware.hwaccel if hardware is not None else None
+        self._has_frame = False
+        generation = self._callback_generation
+
+        def callback(reply: _MotionReply) -> None:
+            self._message(reply, generation)
+
+        try:
+            if use_shared and self._helper_factory is not None:
+                self._helper = self._helper_factory(callback)
+            else:
+                self._helper = HelperClient(
+                    [self._helper_path, "--motion"],
+                    request_model=_MotionRequest,
+                    reply_model=_MotionReply,
+                    on_message=callback,
+                    context="Motion",
+                )
+            ready = self._helper.wait_ready(timeout_s=2.0)
+            fields: dict[str, object] = {}
+            if hardware is not None:
+                if not ready.motion_hardware_decode:
+                    return "motion_hardware_decoder_unavailable"
+                fields.update(backend=hardware.hwaccel, device=hardware.hwaccel_device)
+            reply = self._helper.request(
+                "start",
+                timeout_s=2.0,
+                rtsp_url=self._url,
+                motion_config=self._settings,
+                frame_queue_size=self._queue_size,
+                connect_timeout_s=self._connect_timeout,
+                io_timeout_s=self._io_timeout,
+                **fields,
+            )
+            return None if reply.ok else "motion_worker_refused"
+        except (OSError, HelperError):
+            return "motion_worker_unavailable"
+
+    def _close_helper(self) -> None:
+        self._callback_generation += 1
+        if self._helper is not None:
+            # Leave the handle owned until stop confirms that a successor can open input.
+            self._helper.stop()
+            self._helper = None
 
     def _start_fallback(
         self,
         reason: str,
         expected_helper: _MotionHelper | None = None,
-    ) -> None:
+    ) -> bool:
         with self._lock:
             if (
                 (expected_helper is not None and expected_helper is not self._helper)
                 or self._stopped
                 or self._url is None
             ):
-                return
-            if self._helper is not None:
-                self._helper.stop()
-                self._helper = None
-            self._fallback_url = self._url
-            self._fallback.start(self._url)
-            self._legacy_active = True
+                return False
+            self._close_helper()
+            if self._fallback is not None:
+                self._fallback_url = self._url
+                self._fallback.start(self._url)
+                self._fallback_active = True
+                logger.info(
+                    "Using configured motion input",
+                    extra={"event_type": "motion_backend_fallback", "reason": reason},
+                )
+                return False
+            if self._using_shared:
+                self._fallback_url = self._url
+            elif self._backend is not None and not self._has_frame:
+                self._hardware_failed = True
+                if self._on_hwaccel_failure is not None:
+                    self._on_hwaccel_failure()
+            else:
+                logger.warning(
+                    "Native motion input unavailable; source will reconnect",
+                    extra={"event_type": "motion_backend_failed", "reason": reason},
+                )
+                return False
             logger.info(
-                "Using compatible FFmpeg/Python motion input",
+                "Using standalone software motion input",
                 extra={"event_type": "motion_backend_fallback", "reason": reason},
             )
+            if self._start_helper(use_shared=False) is None:
+                return True
+            self._close_helper()
+            return False
 
     def _consume(
         self,
         command: Literal["read_motion", "discard_frame"],
         timeout_s: float,
+        generation: int,
         threshold: float | None = None,
     ) -> _MotionReply | None:
-        helper = self._helper
-        if helper is None or self._stopped:
-            return None
+        for _ in range(2):
+            with self._lock:
+                helper = self._helper
+                if helper is None or self._stopped or generation != self._generation:
+                    return None
+            reply, retry = self._consume_once(helper, command, timeout_s, threshold)
+            if not retry:
+                return reply
+        return None
+
+    def _consume_once(
+        self,
+        helper: _MotionHelper,
+        command: Literal["read_motion", "discard_frame"],
+        timeout_s: float,
+        threshold: float | None,
+    ) -> tuple[_MotionReply | None, bool]:
         reason = "incompatible_deadline"
         if math.isfinite(timeout_s) and 0 <= timeout_s <= 120:
             reason = "motion_worker_failed"
@@ -203,7 +273,7 @@ class RustMotionInput:
                 reply = helper.request(command, timeout_s=max(0.5, timeout_s + 0.5), **fields)
                 with self._lock:
                     if helper is not self._helper or self._stopped:
-                        return None
+                        return None, False
                     if reply.ok:
                         frame_received = (
                             reply.observation is not None
@@ -211,18 +281,15 @@ class RustMotionInput:
                             else reply.frame_available
                         )
                         if frame_received:
-                            self._frame_generation = self._generation
-                            return reply
-                        if timeout_s == 0 or self._frame_generation == self._generation:
-                            return reply
-                        # Native ingest may need a later keyframe. Reconnecting it at
-                        # every first-frame deadline can prevent readiness indefinitely.
-                        # Use the existing compatibility path before the source restarts.
+                            self._has_frame = True
+                            return reply, False
+                        if timeout_s == 0 or self._has_frame:
+                            return reply, False
                         reason = "motion_startup_timeout"
             except HelperError:
                 pass
         try:
-            self._start_fallback(reason, expected_helper=helper)
+            return None, self._start_fallback(reason, expected_helper=helper)
         except Exception:
             # Runtime startup failure is missing input, handled by the source's reconnect
             # policy. Diagnostics deliberately omit exception data from the media boundary.
@@ -230,38 +297,38 @@ class RustMotionInput:
                 "Compatible motion input failed to start; source will reconnect",
                 extra={"event_type": "motion_backend_fallback", "reason": "fallback_start_failed"},
             )
-        return None
+        return None, False
 
     def read_motion(self, timeout_s: float, threshold: float) -> MotionObservation | None:
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.read_motion(timeout_s, threshold)
         generation = self._generation
-        reply = self._consume("read_motion", timeout_s, threshold)
+        reply = self._consume("read_motion", timeout_s, generation, threshold)
         if generation != self._generation or self._stopped:
             return None
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.read_motion(timeout_s, threshold)
         return reply.observation if reply is not None else None
 
     def discard_frame(self, timeout_s: float) -> bool:
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.discard_frame(timeout_s)
         generation = self._generation
-        reply = self._consume("discard_frame", timeout_s)
+        reply = self._consume("discard_frame", timeout_s, generation)
         if generation != self._generation or self._stopped:
             return False
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.discard_frame(timeout_s)
         return reply is not None and reply.frame_available
 
     def is_running(self) -> bool:
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.is_running()
         helper = self._helper
         return helper is not None and helper.process.poll() is None
 
     def exit_code(self) -> int | None:
-        if self._legacy_active:
+        if self._fallback_active and self._fallback is not None:
             return self._fallback.exit_code()
         helper = self._helper
         return helper.process.poll() if helper is not None else None
@@ -270,16 +337,18 @@ class RustMotionInput:
         with self._lock:
             self._stopped = True
             self._generation += 1
-            helper, self._helper = self._helper, None
-            if helper is not None:
-                helper.stop()
-            self._fallback.stop()
-            self._legacy_active = False
+            self._close_helper()
+            if self._fallback is not None:
+                self._fallback.stop()
+            self._fallback_active = False
+            self._using_shared = False
+            self._backend = None
+            self._has_frame = False
 
 
 def build_motion_input(
     *,
-    fallback: MotionInput,
+    fallback: MotionInput | None = None,
     pixel_threshold: int,
     min_changed_pct: float,
     blur_kernel: int,
@@ -289,14 +358,16 @@ def build_motion_input(
     rtsp_io_timeout_s: float,
     hwaccel_active: bool,
     on_frame: Callable[[], None],
+    hwaccel_config: HardwareAccelConfig | None = None,
+    on_hwaccel_failure: Callable[[], None] | None = None,
     helper_path: str = "homesec-webrtc",
     helper_factory: Callable[[Callable[[_MotionReply], None]], _MotionHelper] | None = None,
 ) -> MotionInput:
-    """Reuse the existing path for settings not supported by the native CPU decoder."""
-    if hwaccel_active:
+    """Select a source-owned helper or use an explicitly injected motion input."""
+    if hwaccel_active and hwaccel_config is None and fallback is not None:
         return fallback
     resolved = shutil.which(helper_path)
-    if resolved is None:
+    if resolved is None and fallback is not None:
         return fallback
     if (
         any(
@@ -305,7 +376,9 @@ def build_motion_input(
         )
         or not 0 < frame_queue_size < 2**63
     ):
-        return fallback
+        if fallback is not None:
+            return fallback
+        raise ValueError("Motion timeouts and frame queue are outside native limits")
     try:
         settings = _MotionSettings(
             pixel_threshold=pixel_threshold,
@@ -314,14 +387,18 @@ def build_motion_input(
             recording_sensitivity_factor=recording_sensitivity_factor,
         )
     except ValueError:
-        return fallback
+        if fallback is not None:
+            return fallback
+        raise
     return RustMotionInput(
         fallback=fallback,
         settings=settings,
-        helper_path=resolved,
+        helper_path=resolved or helper_path,
         frame_queue_size=frame_queue_size,
         rtsp_connect_timeout_s=rtsp_connect_timeout_s,
         rtsp_io_timeout_s=rtsp_io_timeout_s,
         on_frame=on_frame,
+        hardware=hwaccel_config if hwaccel_active else None,
+        on_hwaccel_failure=on_hwaccel_failure,
         helper_factory=helper_factory,
     )

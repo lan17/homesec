@@ -2,24 +2,16 @@ from __future__ import annotations
 
 import logging
 import shutil
-import signal
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, RLock, Thread, current_thread
-from typing import Literal, Protocol, TextIO
+from typing import Literal, Protocol
 
 from homesec._compat import StrEnum
 from homesec.preview_paths import (
     preview_camera_dir,
-    preview_ffmpeg_log_path,
     preview_playlist_path,
-    preview_segment_filename_pattern,
     sanitize_preview_camera_name,
-)
-from homesec.sources.rtsp.capabilities import (
-    RTSPTimeoutCapabilities,
-    get_global_rtsp_timeout_capabilities,
 )
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import (
@@ -30,25 +22,17 @@ from homesec.sources.rtsp.discovery import (
     build_camera_key,
 )
 from homesec.sources.rtsp.hardware import (
-    H264HardwareEncoder,
     HardwareAccelConfig,
     HardwareAccelDetector,
 )
+from homesec.sources.rtsp.helper_client import HelperError
+from homesec.sources.rtsp.hls_client import AudioMode, HlsOptions, HlsWorker
 from homesec.sources.rtsp.inspection import InspectionGroup
-from homesec.sources.rtsp.utils import (
-    _build_timeout_attempts,
-    _format_cmd,
-    _is_rtsp_session_limit_error,
-    _is_timeout_option_error,
-    _redact_rtsp_url,
-    _signal_process_group,
-)
 
 logger = logging.getLogger(__name__)
 
 _READY_POLL_INTERVAL_S = 0.1
 _DEFAULT_VIEWER_WINDOW_S = 2.0
-_START_FAILURE_MAX_BYTES = 4_000
 _HLS_BROWSER_COPY_AUDIO_CODECS: frozenset[str] = frozenset({"aac"})
 CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON = (
     "concurrent_preview_downgraded_after_repeated_recording_failures"
@@ -113,10 +97,8 @@ class StreamDiscovery(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _CodecPlan:
-    codec_name: str
-    ffmpeg_global_args: tuple[str, ...]
-    video_args: tuple[str, ...]
-    audio_args: tuple[str, ...]
+    video_mode: str
+    audio_mode: AudioMode
     uses_hardware_encoder: bool = False
 
 
@@ -142,7 +124,6 @@ class HLSLivePublisher(LivePublisher):
         rtsp_io_timeout_s: float,
         hwaccel_config: HardwareAccelConfig | None = None,
         clock: Clock | None = None,
-        timeout_capabilities: RTSPTimeoutCapabilities | None = None,
         stream_discovery: StreamDiscovery | None = None,
         inspection_helper_path: str = "homesec-webrtc",
         background_maintenance: bool = True,
@@ -155,12 +136,8 @@ class HLSLivePublisher(LivePublisher):
         self._storage_dir = Path(storage_dir)
         self._camera_dir = preview_camera_dir(self._storage_dir, camera_name)
         self._playlist_path = preview_playlist_path(self._storage_dir, camera_name)
-        self._stderr_log_path = preview_ffmpeg_log_path(self._storage_dir, camera_name)
-        self._segment_filename_pattern = preview_segment_filename_pattern(
-            self._storage_dir,
-            camera_name,
-        )
-        self._segment_duration_s = max(0.001, float(segment_duration_ms) / 1000.0)
+        self._segment_duration_ms = max(1, segment_duration_ms)
+        self._segment_duration_s = self._segment_duration_ms / 1000.0
         self._live_window_segments = int(live_window_segments)
         self._idle_timeout_s = max(0.0, float(idle_timeout_s))
         self._recording_policy = recording_policy
@@ -171,7 +148,6 @@ class HLSLivePublisher(LivePublisher):
         self._rtsp_connect_timeout_s = float(rtsp_connect_timeout_s)
         self._rtsp_io_timeout_s = float(rtsp_io_timeout_s)
         self._clock = clock or SystemClock()
-        self._timeout_capabilities = timeout_capabilities or get_global_rtsp_timeout_capabilities()
         self._owns_stream_discovery = stream_discovery is None
         self._active_inspection: InspectionGroup | None = None
         self._inspection_helper_path = inspection_helper_path
@@ -208,8 +184,7 @@ class HLSLivePublisher(LivePublisher):
         self._active_start_token = 0
         self._cancelled_start_token = 0
         self._stop_request_token = 0
-        self._process: subprocess.Popen[bytes] | None = None
-        self._stderr_handle: TextIO | None = None
+        self._process: HlsWorker | None = None
         self._preview_ready_at: float | None = None
         self._recording_active = False
         self._recording_active_since: float | None = None
@@ -250,7 +225,7 @@ class HLSLivePublisher(LivePublisher):
                 completed_start_result = self._completed_start_results.get(queued_start_token)
                 if completed_start_result is not None:
                     # A queued caller may observe a completed READY result even if the
-                    # underlying ffmpeg process has already exited. In that case, drop the
+                    # underlying HLS worker has already exited. In that case, drop the
                     # cached READY result and proceed with normal startup logic.
                     if (
                         isinstance(completed_start_result, LivePublisherStatus)
@@ -274,6 +249,11 @@ class HLSLivePublisher(LivePublisher):
 
                 if self._is_process_running_locked():
                     self._release_queued_start_waiter_locked(queued_start_token)
+                    if self._status.state is LivePublisherState.ERROR:
+                        return LivePublisherStartRefusal(
+                            reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
+                            message="Previous preview worker has not stopped",
+                        )
                     self._mark_activity_locked(now=now)
                     self._status = self._build_running_status_locked(
                         now=now,
@@ -439,73 +419,47 @@ class HLSLivePublisher(LivePublisher):
         *,
         start_token: int,
     ) -> LivePublisherStatus | LivePublisherStartRefusal:
-        codec_plans = self._build_codec_plans()
-        timeout_args = self._timeout_capabilities.build_ffmpeg_timeout_args_for_user_flags(
-            connect_timeout_s=self._rtsp_connect_timeout_s,
-            io_timeout_s=self._rtsp_io_timeout_s,
-            user_flags=[],
-        )
-
-        attempts = _build_timeout_attempts(timeout_args)
-
-        for codec_plan in codec_plans:
-            codec_refusal: LivePublisherStartRefusal | None = None
-            codec_failure_error = ""
-
-            for label, timeout_attempt_args in attempts:
-                attempt_refusal: LivePublisherStartRefusal | None = None
-                timeout_option_error = False
-                stop_error: str | None = None
-                attempt_last_error = ""
-                with self._lock:
-                    if self._start_was_cancelled_locked(start_token):
-                        self._stop_locked(clear_error=True)
-                        return self._last_cancellation_result
-
-                    if self._recording_blocks_preview_locked():
-                        return self._recording_priority_refusal()
-
-                    if not self._prepare_live_dir_locked():
-                        return self._set_error_locked(
-                            reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
-                            message="Preview storage directory is unavailable",
-                            last_error="Preview storage directory could not be prepared",
-                        )
-
-                    cmd = self._build_ffmpeg_cmd(
-                        codec_plan=codec_plan,
-                        timeout_args=timeout_attempt_args,
+        for codec_plan in self._build_codec_plans():
+            with self._lock:
+                if self._start_was_cancelled_locked(start_token):
+                    self._stop_locked(clear_error=True)
+                    return self._last_cancellation_result
+                if self._recording_blocks_preview_locked():
+                    return self._recording_priority_refusal()
+                if not self._prepare_live_dir_locked():
+                    return self._set_error_locked(
+                        reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
+                        message="Preview storage directory is unavailable",
+                        last_error="Preview storage directory could not be prepared",
                     )
-                    self._log_ffmpeg_cmd(label=f"{codec_plan.codec_name}:{label}", cmd=cmd)
 
-                    try:
-                        stderr_handle = open(self._stderr_log_path, "w", encoding="utf-8")
-                    except Exception as exc:
-                        logger.warning("Failed to open preview stderr log: %s", exc, exc_info=True)
-                        return self._set_error_locked(
-                            reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
-                            message="Preview stderr log could not be created",
-                            last_error=f"Preview stderr log create failed: {type(exc).__name__}",
-                        )
+                worker: HlsWorker | None = None
+                error_code = None
+                try:
+                    options = HlsOptions.model_validate(
+                        {
+                            "rtsp_url": self._rtsp_url,
+                            "output_dir": str(self._camera_dir.absolute()),
+                            "segment_duration_ms": self._segment_duration_ms,
+                            "live_window_segments": self._live_window_segments,
+                            "video_mode": codec_plan.video_mode,
+                            "audio_mode": codec_plan.audio_mode,
+                            "hardware_device": (
+                                self._hwaccel_config.hwaccel_device
+                                if codec_plan.uses_hardware_encoder
+                                else None
+                            ),
+                            "connect_timeout_s": self._rtsp_connect_timeout_s,
+                            "io_timeout_s": self._rtsp_io_timeout_s,
+                        }
+                    )
+                    worker = HlsWorker(self._inspection_helper_path)
+                    self._process = worker
+                    worker.start(options)
+                except (OSError, ValueError, HelperError):
+                    error_code = "hls_worker_start_failed"
 
-                    try:
-                        process = subprocess.Popen(
-                            cmd,
-                            stdout=subprocess.DEVNULL,
-                            stderr=stderr_handle,
-                            start_new_session=True,
-                        )
-                    except Exception as exc:
-                        stderr_handle.close()
-                        logger.warning("Failed to start preview ffmpeg: %s", exc, exc_info=True)
-                        return self._set_error_locked(
-                            reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
-                            message="Preview ffmpeg could not be started",
-                            last_error=f"Preview ffmpeg start failed: {type(exc).__name__}",
-                        )
-
-                    self._process = process
-                    self._stderr_handle = stderr_handle
+                if error_code is None:
                     self._preview_ready_at = None
                     started_now = self._clock.now()
                     self._mark_activity_locked(now=started_now)
@@ -514,10 +468,7 @@ class HLSLivePublisher(LivePublisher):
                         viewer_count=self._viewer_count_locked(now=started_now),
                         idle_shutdown_at=started_now + self._idle_timeout_s,
                     )
-
                     if self._wait_until_ready_locked():
-                        if label == "timeouts":
-                            self._timeout_capabilities.note_ffmpeg_timeout_success()
                         ready_now = self._clock.now()
                         self._preview_ready_at = ready_now
                         self._consecutive_recording_preview_start_failures = 0
@@ -530,73 +481,49 @@ class HLSLivePublisher(LivePublisher):
                         )
                         return self._status
 
-                    if self._start_was_cancelled_locked(start_token):
-                        self._stop_locked(clear_error=True)
-                        return self._last_cancellation_result
+                if self._start_was_cancelled_locked(start_token):
+                    self._stop_locked(clear_error=True)
+                    return self._last_cancellation_result
+                if self._recording_blocks_preview_locked():
+                    self._stop_locked(clear_error=True)
+                    return self._recording_priority_refusal()
 
-                    if self._recording_blocks_preview_locked():
-                        self._stop_locked(clear_error=True)
-                        return self._recording_priority_refusal()
+                if worker is not None:
+                    error_code = worker.error_code or error_code
+                    if error_code is None and worker.poll() is not None:
+                        error_code = "hls_worker_exited"
+                stop_error = self._stop_locked(clear_error=False)
+                reason = _classify_start_refusal(error_code)
+                message = (
+                    "Preview could not start because the camera session budget is exhausted"
+                    if reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
+                    else "Preview publisher failed to become ready"
+                )
+                refusal = self._set_error_locked(
+                    reason=reason,
+                    message=message,
+                    last_error=stop_error or error_code or "hls_startup_timeout",
+                )
 
-                    stderr_tail = self._read_stderr_tail_locked()
-                    timeout_option_error = (
-                        bool(stderr_tail)
-                        and label == "timeouts"
-                        and (_is_timeout_option_error(stderr_tail))
-                    )
-                    stop_error = self._stop_locked(clear_error=False)
-
-                    if stop_error is not None:
-                        stderr_tail = f"{stderr_tail}; {stop_error}" if stderr_tail else stop_error
-
-                    if not timeout_option_error or stop_error is not None:
-                        refusal_reason = _classify_start_refusal(stderr_tail)
-                        message = (
-                            "Preview could not start because the camera session budget is exhausted"
-                            if refusal_reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
-                            else "Preview publisher failed to become ready"
-                        )
-                        attempt_last_error = (
-                            stderr_tail or "Preview publisher exited before producing HLS output"
-                        )
-                        attempt_refusal = self._set_error_locked(
-                            reason=refusal_reason,
-                            message=message,
-                            last_error=attempt_last_error,
-                        )
-
-                if timeout_option_error and stop_error is None:
-                    changed = self._timeout_capabilities.mark_ffmpeg_timeout_unsupported()
-                    if changed:
-                        logger.warning(
-                            "Preview ffmpeg timeout options unsupported; retrying without timeout options"
-                        )
-                    continue
-
-                if attempt_refusal is not None:
-                    codec_refusal = attempt_refusal
-                    codec_failure_error = attempt_last_error
-                    break
-
-            if codec_refusal is None:
-                continue
-
-            if _should_retry_with_software_codec(codec_plan, codec_refusal):
+            if (
+                worker is not None
+                and stop_error is None
+                and _should_retry_with_software_codec(codec_plan, refusal)
+            ):
                 logger.warning(
                     "Preview hardware encoder failed, retrying with software: camera=%s encoder=%s error=%s",
                     self._camera_name,
-                    codec_plan.codec_name,
-                    codec_failure_error,
+                    codec_plan.video_mode,
+                    error_code,
                 )
                 continue
-
-            return codec_refusal
+            return refusal
 
         with self._lock:
             return self._set_error_locked(
                 reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
                 message="Preview publisher failed to start",
-                last_error="Preview publisher failed after retrying timeout options",
+                last_error="hls_no_codec_plan",
             )
 
     def _wait_until_ready_locked(self) -> bool:
@@ -616,21 +543,21 @@ class HLSLivePublisher(LivePublisher):
 
         if self._process is not None and not self._is_process_running_locked():
             exit_code = self._process.poll()
-            stderr_tail = self._read_stderr_tail_locked()
+            error_code = self._process.error_code
+            self._terminate_process(self._process)
             self._process = None
-            self._close_process_handles_locked()
             self._cleanup_live_dir_locked()
             self._viewer_activity.clear()
             self._anonymous_viewer_last_seen = None
             self._last_activity_at = None
-            last_error = stderr_tail or f"Preview ffmpeg exited unexpectedly ({exit_code})"
+            last_error = error_code or f"Preview HLS worker exited unexpectedly ({exit_code})"
             early_exit_while_recording = self._is_recording_preview_early_exit_locked(now=now)
             self._preview_ready_at = None
             was_downgraded = self._preview_downgraded_locked()
             if early_exit_while_recording:
                 self._maybe_downgrade_after_recording_preview_failure_locked(
                     LivePublisherStartRefusal(
-                        reason=_classify_start_refusal(last_error),
+                        reason=_classify_start_refusal(error_code),
                         message="Preview publisher exited early while recording was active",
                     ),
                     failure_kind="early_exit",
@@ -653,6 +580,9 @@ class HLSLivePublisher(LivePublisher):
                 self._status = self._idle_status_locked()
             return
 
+        if self._status.state is LivePublisherState.ERROR:
+            return
+
         self._reset_recording_preview_early_exit_streak_after_healthy_run_locked(now=now)
         viewer_count = self._viewer_count_locked(now=now)
         if viewer_count == 0 and self._last_activity_at is not None:
@@ -673,34 +603,18 @@ class HLSLivePublisher(LivePublisher):
 
     def _build_codec_plans(self) -> tuple[_CodecPlan, ...]:
         stream_info = self._probe_stream_info()
-        audio_args = _build_audio_codec_args(
+        audio_mode = _select_audio_mode(
             audio_enabled=self._audio_enabled,
             audio_codec=self._audio_codec,
             stream_info=stream_info,
         )
-
         source_video_codec = (
             (stream_info.video_codec or "").strip().lower() if stream_info is not None else None
         )
+        if self._video_codec == "copy" or source_video_codec == "h264":
+            return (_CodecPlan(video_mode="copy", audio_mode=audio_mode),)
 
-        if self._video_codec == "copy" or (
-            self._video_codec in ("auto", "h264") and source_video_codec == "h264"
-        ):
-            return (
-                _CodecPlan(
-                    codec_name="copy",
-                    ffmpeg_global_args=(),
-                    video_args=("-c:v", "copy"),
-                    audio_args=audio_args,
-                ),
-            )
-
-        software_plan = _CodecPlan(
-            codec_name="libx264",
-            ffmpeg_global_args=(),
-            video_args=_software_h264_transcode_args(self._segment_duration_s),
-            audio_args=audio_args,
-        )
+        software_plan = _CodecPlan(video_mode="libx264", audio_mode=audio_mode)
         hardware_encoder = HardwareAccelDetector.select_h264_encoder(
             self._hwaccel_config,
             helper_path=self._inspection_helper_path,
@@ -716,13 +630,8 @@ class HLSLivePublisher(LivePublisher):
         )
         return (
             _CodecPlan(
-                codec_name=hardware_encoder.ffmpeg_encoder,
-                ffmpeg_global_args=hardware_encoder.ffmpeg_global_args,
-                video_args=_hardware_h264_transcode_args(
-                    hardware_encoder,
-                    self._segment_duration_s,
-                ),
-                audio_args=audio_args,
+                video_mode=hardware_encoder.ffmpeg_encoder,
+                audio_mode=audio_mode,
                 uses_hardware_encoder=True,
             ),
             software_plan,
@@ -764,58 +673,6 @@ class HLSLivePublisher(LivePublisher):
         return self._recording_active and (
             self._recording_policy == "stop_on_recording" or self._preview_downgraded_locked()
         )
-
-    def _build_ffmpeg_cmd(
-        self,
-        *,
-        codec_plan: _CodecPlan,
-        timeout_args: list[str],
-    ) -> list[str]:
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "warning",
-            "-rtsp_transport",
-            "tcp",
-            "-rtsp_flags",
-            "prefer_tcp",
-            "-user_agent",
-            "Lavf",
-        ]
-        cmd.extend(codec_plan.ffmpeg_global_args)
-        cmd.extend(timeout_args)
-        cmd.extend(["-fflags", "+genpts+igndts", "-i", self._rtsp_url, "-map", "0:v:0"])
-        cmd.extend(codec_plan.video_args)
-        cmd.extend(codec_plan.audio_args)
-        cmd.extend(
-            [
-                "-muxdelay",
-                "0",
-                "-muxpreload",
-                "0",
-                "-f",
-                "hls",
-                "-hls_time",
-                _format_segment_duration(self._segment_duration_s),
-                "-hls_list_size",
-                str(self._live_window_segments),
-                "-hls_delete_threshold",
-                "1",
-                "-hls_allow_cache",
-                "0",
-                "-hls_flags",
-                "delete_segments+append_list+omit_endlist+program_date_time+temp_file",
-                "-hls_segment_filename",
-                str(self._segment_filename_pattern),
-                "-start_number",
-                "0",
-                "-y",
-                str(self._playlist_path),
-            ]
-        )
-        return cmd
 
     def _build_running_status_locked(
         self,
@@ -982,7 +839,7 @@ class HLSLivePublisher(LivePublisher):
 
     def _stop_locked(self, *, clear_error: bool) -> str | None:
         has_live_window = self._camera_dir.exists()
-        if self._process is None and self._stderr_handle is None and not has_live_window:
+        if self._process is None and not has_live_window:
             if clear_error:
                 self._status = self._idle_status_locked()
             return None
@@ -990,14 +847,14 @@ class HLSLivePublisher(LivePublisher):
         self._status = LivePublisherStatus(state=LivePublisherState.STOPPING, viewer_count=0)
         teardown_errors: list[str] = []
         process = self._process
-        self._process = None
         self._preview_ready_at = None
         if process is not None:
             stop_error = self._terminate_process(process)
             if stop_error is not None:
                 teardown_errors.append(stop_error)
-        self._close_process_handles_locked()
-        if not self._cleanup_live_dir_locked():
+            if process.poll() is not None:
+                self._process = None
+        if self._process is None and not self._cleanup_live_dir_locked():
             teardown_errors.append("Preview live output could not be removed")
         self._viewer_activity.clear()
         self._anonymous_viewer_last_seen = None
@@ -1018,36 +875,12 @@ class HLSLivePublisher(LivePublisher):
             return "; ".join(teardown_errors)
         return None
 
-    def _terminate_process(self, process: subprocess.Popen[bytes]) -> str | None:
+    def _terminate_process(self, process: HlsWorker) -> str | None:
         try:
-            if process.poll() is None:
-                if not _signal_process_group(process.pid, signal.SIGTERM):
-                    process.terminate()
-                process.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "Preview process did not terminate, killing: camera=%s pid=%s",
-                self._camera_name,
-                process.pid,
-            )
-            try:
-                if not _signal_process_group(process.pid, signal.SIGKILL):
-                    process.kill()
-                process.wait(timeout=2.0)
-            except Exception:
-                logger.exception(
-                    "Failed to kill preview process: camera=%s pid=%s",
-                    self._camera_name,
-                    process.pid,
-                )
-        except Exception:
-            logger.exception(
-                "Failed while stopping preview process: camera=%s pid=%s",
-                self._camera_name,
-                process.pid,
-            )
-        if process.poll() is None:
-            return "Preview ffmpeg could not be stopped cleanly"
+            process.stop()
+        except (OSError, HelperError):
+            logger.warning("Preview HLS worker could not be stopped: camera=%s", self._camera_name)
+            return "Preview HLS worker could not be stopped cleanly"
         return None
 
     def _prepare_live_dir_locked(self) -> bool:
@@ -1077,20 +910,6 @@ class HLSLivePublisher(LivePublisher):
                 self._camera_dir,
             )
             return False
-
-    def _close_process_handles_locked(self) -> None:
-        if self._stderr_handle is None:
-            return
-        try:
-            self._stderr_handle.close()
-        except Exception:
-            logger.exception(
-                "Failed to close preview stderr log: camera=%s path=%s",
-                self._camera_name,
-                self._stderr_log_path,
-            )
-        finally:
-            self._stderr_handle = None
 
     def _cancel_pending_start_locked(self) -> None:
         if self._start_in_progress:
@@ -1153,33 +972,6 @@ class HLSLivePublisher(LivePublisher):
 
     def _is_process_running_locked(self) -> bool:
         return self._process is not None and self._process.poll() is None
-
-    def _read_stderr_tail_locked(self) -> str:
-        if not self._stderr_log_path.exists():
-            return ""
-        try:
-            data = self._stderr_log_path.read_bytes()
-        except Exception as exc:
-            logger.warning("Failed to read preview stderr tail: %s", exc, exc_info=True)
-            return ""
-
-        if len(data) > _START_FAILURE_MAX_BYTES:
-            data = data[-_START_FAILURE_MAX_BYTES:]
-        text = data.decode(errors="replace")
-        return text.replace(self._rtsp_url, _redact_rtsp_url(self._rtsp_url)).strip()
-
-    def _log_ffmpeg_cmd(self, *, label: str, cmd: list[str]) -> None:
-        safe_cmd = list(cmd)
-        try:
-            input_idx = safe_cmd.index("-i")
-            safe_cmd[input_idx + 1] = _redact_rtsp_url(str(safe_cmd[input_idx + 1]))
-        except Exception as exc:
-            logger.warning("Failed to redact preview RTSP URL: %s", exc, exc_info=True)
-        logger.debug(
-            "Preview ffmpeg (%s): %s",
-            label,
-            _format_cmd(safe_cmd),
-        )
 
     def _set_error_locked(
         self,
@@ -1264,72 +1056,26 @@ class NoopLivePublisher(LivePublisher):
         self._status = LivePublisherStatus(state=LivePublisherState.IDLE)
 
 
-def _format_segment_duration(segment_duration_s: float) -> str:
-    return f"{segment_duration_s:.3f}".rstrip("0").rstrip(".")
-
-
-def _classify_start_refusal(stderr_tail: str) -> LivePublisherRefusalReason:
-    if _is_rtsp_session_limit_error(stderr_tail):
+def _classify_start_refusal(error_code: str | None) -> LivePublisherRefusalReason:
+    if error_code == "session_limit":
         return LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
     return LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
 
 
-def _is_hls_browser_audio_copy_compatible(audio_codec: str | None) -> bool:
-    if audio_codec is None:
-        return False
-    return audio_codec.strip().lower() in _HLS_BROWSER_COPY_AUDIO_CODECS
-
-
-def _build_audio_codec_args(
+def _select_audio_mode(
     *,
     audio_enabled: bool,
     audio_codec: Literal["auto", "copy", "aac"],
     stream_info: ProbeStreamInfo | None,
-) -> tuple[str, ...]:
+) -> AudioMode:
     if not audio_enabled:
-        return ("-an",)
-    if audio_codec == "copy":
-        return ("-map", "0:a:0?", "-c:a", "copy")
-    if audio_codec == "aac":
-        return ("-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k")
-    if stream_info is not None and _is_hls_browser_audio_copy_compatible(stream_info.audio_codec):
-        return ("-map", "0:a:0?", "-c:a", "copy")
-    return ("-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k")
-
-
-def _software_h264_transcode_args(segment_duration_s: float) -> tuple[str, ...]:
-    return (
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-tune",
-        "zerolatency",
-        "-pix_fmt",
-        "yuv420p",
-        "-sc_threshold",
-        "0",
-        "-force_key_frames",
-        f"expr:gte(t,n_forced*{_format_segment_duration(segment_duration_s)})",
-    )
-
-
-def _hardware_h264_transcode_args(
-    encoder: H264HardwareEncoder,
-    segment_duration_s: float,
-) -> tuple[str, ...]:
-    args: list[str] = []
-    if encoder.requires_hwupload:
-        args.extend(["-vf", "format=nv12,hwupload"])
-    args.extend(
-        [
-            "-c:v",
-            encoder.ffmpeg_encoder,
-            "-force_key_frames",
-            f"expr:gte(t,n_forced*{_format_segment_duration(segment_duration_s)})",
-        ]
-    )
-    return tuple(args)
+        return "none"
+    if audio_codec != "auto":
+        return audio_codec
+    if stream_info is not None and stream_info.audio_codec is not None:
+        if stream_info.audio_codec.strip().lower() in _HLS_BROWSER_COPY_AUDIO_CODECS:
+            return "copy"
+    return "aac"
 
 
 def _should_retry_with_software_codec(

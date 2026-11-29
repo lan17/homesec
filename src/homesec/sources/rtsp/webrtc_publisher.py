@@ -1,7 +1,7 @@
 """Source-owned supervision for the Rust WebRTC preview helper.
 
-Only typed signaling crosses the runtime boundary. Native workers or compatibility
-FFmpeg deliver encoded media inside the helper; camera credentials never enter logs.
+Typed signaling and media settings cross the runtime boundary. The native helper
+owns encoded media and keeps camera credentials out of diagnostics.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from homesec.models.preview import (
     PreviewSessionRefusal,
     PreviewSessionRefusalReason,
 )
-from homesec.sources.rtsp.capabilities import RTSPTimeoutCapabilities
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError, HelperMessage
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
@@ -32,6 +31,7 @@ from homesec.sources.rtsp.live_publisher import (
     LivePublisherState,
     LivePublisherStatus,
 )
+from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +55,6 @@ class _HelperMessage(HelperMessage):
     active_session_count: int = Field(default=0, ge=0, le=32)
     media_active: bool = True
     state: Literal["starting", "ready", "error"] | None = None
-    video_port: int | None = Field(default=None, ge=1, le=65535)
-    audio_port: int | None = Field(default=None, ge=1, le=65535)
     media_port: int | None = Field(default=None, ge=1, le=65535)
     native_preview: bool = False
 
@@ -66,6 +64,7 @@ class _PreviewSettings(BaseModel):
 
     video_codec: Literal["copy", "h264"]
     audio_enabled: bool
+    isolated_input: bool | None = None
 
 
 class _HelperRequest(BaseModel):
@@ -73,8 +72,9 @@ class _HelperRequest(BaseModel):
 
     request_id: str
     command: Literal["start", "offer", "renew", "close", "status", "stop_preview", "stop"]
-    ffmpeg_args: list[str] | None = None
-    rtsp_url: str | None = Field(default=None, min_length=1)
+    rtsp_url: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
+    connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
+    io_timeout_s: float | None = Field(default=None, gt=0, le=120)
     preview_settings: _PreviewSettings | None = None
     session_id: str | None = None
     sdp: str | None = Field(default=None, max_length=48_000)
@@ -83,11 +83,8 @@ class _HelperRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_command_fields(self) -> _HelperRequest:
-        if self.command == "start":
-            if (self.ffmpeg_args is None) == (self.rtsp_url is None):
-                raise ValueError("Media startup requires exactly one input")
-            if self.ffmpeg_args is not None and not self.ffmpeg_args:
-                raise ValueError("Media startup requires arguments")
+        if self.command == "start" and self.rtsp_url is None:
+            raise ValueError("Media startup requires an RTSP input")
         if self.preview_settings is not None and (self.command != "start" or self.rtsp_url is None):
             raise ValueError("Native preview settings require an RTSP input")
         if self.command in ("offer", "renew", "close") and not self.session_id:
@@ -107,7 +104,7 @@ class _HelperClient(HelperClient[_HelperRequest, _HelperMessage]):
 
     def wait_ready(self, timeout_s: float) -> _HelperMessage:
         result = super().wait_ready(timeout_s)
-        if result.video_port is None or result.audio_port is None:
+        if result.media_port is None:
             raise HelperError("Preview helper did not become ready")
         return result
 
@@ -138,7 +135,6 @@ class RustWebRTCLivePublisher:
         recording_policy: Literal["stop_on_recording", "allow_during_recording"],
         rtsp_connect_timeout_s: float,
         rtsp_io_timeout_s: float,
-        timeout_capabilities: RTSPTimeoutCapabilities,
         helper_factory: Callable[[list[str]], _PreviewHelper] | None = None,
     ) -> None:
         advertised_ip = config.advertised_ip
@@ -151,16 +147,13 @@ class RustWebRTCLivePublisher:
         self._audio_available = False
         self._idle_timeout_s = idle_timeout_s
         self._recording_policy = recording_policy
-        self._connect_timeout_s = rtsp_connect_timeout_s
-        self._io_timeout_s = rtsp_io_timeout_s
-        self._timeout_capabilities = timeout_capabilities
+        self._connect_timeout_s = bounded_rtsp_timeout(rtsp_connect_timeout_s)
+        self._io_timeout_s = bounded_rtsp_timeout(rtsp_io_timeout_s)
         self._helper_factory = helper_factory
         self._lock = RLock()
         self._startup_lock = Lock()
         self._helper: _PreviewHelper | None = None
-        self._helper_ready: _HelperMessage | None = None
-        self._native_preview_active = False
-        self._native_preview_failed = False
+        self._isolated_input = False
         self._generation = 0
         self._recording_active = False
         self._degraded_reason: str | None = None
@@ -194,8 +187,6 @@ class RustWebRTCLivePublisher:
                     return self._status
                 expired_helper = self._helper
                 self._helper = None
-                self._helper_ready = None
-                self._native_preview_active = False
                 self._status = LivePublisherStatus(
                     state=LivePublisherState.STARTING, viewer_count=0
                 )
@@ -203,7 +194,6 @@ class RustWebRTCLivePublisher:
             helper: _PreviewHelper | None = None
             try:
                 if expired_helper is not None:
-                    # An abrupt helper exit can leave FFmpeg alive in its process group.
                     expired_helper.stop()
                 with self._lock:
                     if generation != self._generation or self._shutdown.is_set():
@@ -247,34 +237,14 @@ class RustWebRTCLivePublisher:
                             if self._recording_blocks()
                             else self._unavailable()
                         )
-                    self._helper_ready = ready
-                if ready.native_preview and not self._native_preview_failed:
-                    try:
-                        response = helper.request(
-                            "start",
-                            rtsp_url=self._rtsp_url,
-                            preview_settings=_PreviewSettings(
-                                video_codec=self._config.video_codec,
-                                audio_enabled=self._config.audio_enabled and self._audio_available,
-                            ),
-                            timeout_s=10.0,
-                        )
-                    except HelperError:
-                        response = _HelperMessage(ok=False)
-                    if response.ok:
-                        with self._lock:
-                            if self._helper is helper and generation == self._generation:
-                                self._native_preview_active = True
-                    else:
-                        response = self._fallback_to_ffmpeg(helper, ready, generation)
-                elif (
-                    self._config.video_codec == "copy"
-                    and not self._config.audio_enabled
-                    and not self._native_preview_failed
-                ):
-                    response = helper.request("start", rtsp_url=self._rtsp_url, timeout_s=10.0)
-                else:
-                    response = helper.request("start", ffmpeg_args=self._ffmpeg_args(ready))
+                if not ready.native_preview:
+                    raise HelperError("Preview helper lacks native media support")
+                try:
+                    response = self._start_media(helper)
+                except HelperError:
+                    response = _HelperMessage(ok=False)
+                if not response.ok and self._can_isolate(helper):
+                    response = self._restart_isolated(helper, generation)
                 if not response.ok:
                     raise HelperError("Preview media startup failed")
                 with self._lock:
@@ -303,8 +273,6 @@ class RustWebRTCLivePublisher:
                             else self._unavailable()
                         )
                     self._helper = None
-                    self._helper_ready = None
-                    self._native_preview_active = False
                     self._status = LivePublisherStatus(
                         state=LivePublisherState.ERROR,
                         viewer_count=0,
@@ -456,8 +424,6 @@ class RustWebRTCLivePublisher:
             generation = self._generation
             helper = self._helper
             self._helper = None
-            self._helper_ready = None
-            self._native_preview_active = False
             self._status = LivePublisherStatus(state=LivePublisherState.STOPPING, viewer_count=0)
         if helper is not None:
             try:
@@ -481,7 +447,7 @@ class RustWebRTCLivePublisher:
 
     def _maintain(self) -> None:
         while not self._shutdown.wait(0.5):
-            # Startup and fallback have their own bounded request deadlines.
+            # Startup and input replacement have their own bounded deadlines.
             # Do not classify an intermediate media state as another failure.
             if self._startup_lock.locked():
                 continue
@@ -518,13 +484,11 @@ class RustWebRTCLivePublisher:
             return
         if not response.ok or not response.media_active:
             with self._lock:
-                native = self._native_preview_active and self._helper is helper
-                helper_ready = self._helper_ready
                 generation = self._generation
-            if native and helper_ready is not None:
+            if self._can_isolate(helper):
                 try:
                     with self._startup_lock:
-                        response = self._fallback_to_ffmpeg(helper, helper_ready, generation)
+                        response = self._restart_isolated(helper, generation)
                 except HelperError:
                     response = _HelperMessage(ok=False)
                 if response.ok:
@@ -551,22 +515,39 @@ class RustWebRTCLivePublisher:
         if idle:
             self._stop_owned_helper(expected=helper, idle_since=idle_since)
 
-    def _fallback_to_ffmpeg(
-        self, helper: _PreviewHelper, ready: _HelperMessage, generation: int
-    ) -> _HelperMessage:
+    def _start_media(self, helper: _PreviewHelper) -> _HelperMessage:
+        return helper.request(
+            "start",
+            rtsp_url=self._rtsp_url,
+            preview_settings=_PreviewSettings(
+                video_codec=self._config.video_codec,
+                audio_enabled=self._config.audio_enabled and self._audio_available,
+                isolated_input=True if self._isolated_input else None,
+            ),
+            connect_timeout_s=self._connect_timeout_s,
+            io_timeout_s=self._io_timeout_s,
+            timeout_s=10.0,
+        )
+
+    def _can_isolate(self, helper: _PreviewHelper) -> bool:
+        with self._lock:
+            return (
+                self._helper_factory is not None
+                and self._helper is helper
+                and not self._isolated_input
+            )
+
+    def _restart_isolated(self, helper: _PreviewHelper, generation: int) -> _HelperMessage:
         with self._lock:
             if (
-                self._helper is not helper
+                not self._can_isolate(helper)
                 or generation != self._generation
                 or self._recording_blocks()
                 or self._shutdown.is_set()
             ):
                 raise HelperError("Preview activation was cancelled")
-            self._native_preview_active = False
-            self._native_preview_failed = True
-        # Only the capability-advertising shared helper reaches this path.
-        # A lost startup reply may still own a consumer: explicit acknowledgement
-        # must precede another input, without terminating recording or motion.
+        # A lost startup reply can leave a consumer attached. Confirm its
+        # detach before opening another input while recording stays active.
         detached = helper.request("stop_preview")
         if not detached.ok:
             raise HelperError("Native preview detach was not confirmed")
@@ -578,12 +559,13 @@ class RustWebRTCLivePublisher:
                 or self._shutdown.is_set()
             ):
                 raise HelperError("Preview activation was cancelled")
+            self._isolated_input = True
             self._media_start_at = time.monotonic()
         logger.info(
-            "Using compatible FFmpeg preview",
+            "Using separate native preview input",
             extra={"camera_name": self._camera_name, "event_type": "preview_backend_fallback"},
         )
-        return helper.request("start", ffmpeg_args=self._ffmpeg_args(ready))
+        return self._start_media(helper)
 
     def _running_status(self, response: _HelperMessage) -> LivePublisherStatus:
         return LivePublisherStatus(
@@ -631,84 +613,3 @@ class RustWebRTCLivePublisher:
             reason=PreviewSessionRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
             message="WebRTC preview is unavailable",
         )
-
-    def _ffmpeg_args(self, ready: _HelperMessage) -> list[str]:
-        args = ["-hide_banner", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp"]
-        args.extend(
-            self._timeout_capabilities.build_ffmpeg_timeout_args(
-                connect_timeout_s=self._connect_timeout_s, io_timeout_s=self._io_timeout_s
-            )
-        )
-        # Frame threading queues future frames before decoding; slice threading
-        # keeps parallel decoding within the current frame for live preview.
-        args.extend(
-            [
-                "-fflags",
-                "+genpts+igndts",
-                "-thread_type:v",
-                "slice",
-                "-i",
-                self._rtsp_url,
-                "-map",
-                "0:v:0",
-                "-an",
-            ]
-        )
-        if self._config.video_codec == "copy":
-            args.extend(["-c:v", "copy"])
-        else:
-            args.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-profile:v",
-                    "baseline",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-preset",
-                    "veryfast",
-                    "-tune",
-                    "zerolatency",
-                    "-bf",
-                    "0",
-                    "-sc_threshold",
-                    "0",
-                    "-force_key_frames",
-                    "expr:gte(t,n_forced*1)",
-                ]
-            )
-        args.extend(
-            [
-                "-f",
-                "rtp",
-                "-payload_type",
-                "96",
-                f"rtp://127.0.0.1:{ready.video_port}?pkt_size=1200",
-            ]
-        )
-        if self._config.audio_enabled and self._audio_available:
-            args.extend(
-                [
-                    "-map",
-                    "0:a:0?",
-                    "-vn",
-                    "-c:a",
-                    "libopus",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-b:a",
-                    "64k",
-                    "-application",
-                    "lowdelay",
-                    "-frame_duration",
-                    "20",
-                    "-f",
-                    "rtp",
-                    "-payload_type",
-                    "97",
-                    f"rtp://127.0.0.1:{ready.audio_port}?pkt_size=1200",
-                ]
-            )
-        return args

@@ -40,7 +40,6 @@ impl From<crate::motion::MotionObservation> for Observation {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Operation {
     Start {
-        ffmpeg_args: Option<Vec<String>>,
         rtsp_url: Option<String>,
         connect_timeout_s: Option<f64>,
         io_timeout_s: Option<f64>,
@@ -70,7 +69,9 @@ pub enum Operation {
         recording_id: String,
         rtsp_url: String,
         output_path: String,
-        audio_mode: String,
+        audio_mode: RecordingAudioMode,
+        #[serde(default)]
+        timestamp_mode: RecordingTimestampMode,
         connect_timeout_s: f64,
         io_timeout_s: f64,
     },
@@ -99,12 +100,30 @@ pub enum Operation {
     Stop,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingAudioMode {
+    Copy,
+    Aac,
+    None,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingTimestampMode {
+    #[default]
+    Stream,
+    Wallclock,
+}
+
 /// Existing preview choices, kept independent of the concrete encoder library.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewSettings {
     pub video_codec: PreviewVideoCodec,
     pub audio_enabled: bool,
+    #[serde(default)]
+    pub isolated_input: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -119,6 +138,7 @@ impl Default for PreviewSettings {
         Self {
             video_codec: PreviewVideoCodec::Copy,
             audio_enabled: false,
+            isolated_input: false,
         }
     }
 }

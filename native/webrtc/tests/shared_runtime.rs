@@ -837,6 +837,205 @@ fn shared_recording_copies_ac3_across_rotation_without_ffmpeg() {
 }
 
 #[test]
+fn shared_recording_copies_remaining_rtp_audio_and_hevc() {
+    use ffmpeg_next::{codec, format, media};
+
+    // Given: Real RTSP fixtures exercising MPEG audio over RTP, E-AC-3 over
+    // MPEG-TS, and independently decodable H.265 video access units.
+    ffmpeg_next::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+    for (mode, fixture, video_id, audio_id) in [
+        (
+            "H264_MP2",
+            "h264-mp2.mov",
+            codec::Id::H264,
+            Some(codec::Id::MP2),
+        ),
+        (
+            "H264_MP3",
+            "h264-mp3.mov",
+            codec::Id::H264,
+            Some(codec::Id::MP3),
+        ),
+        (
+            "MP2T_EAC3",
+            "h264-eac3.ts",
+            codec::Id::H264,
+            Some(codec::Id::EAC3),
+        ),
+        (
+            "H264_HE_AAC",
+            "he-aac.m4a",
+            codec::Id::H264,
+            Some(codec::Id::AAC),
+        ),
+        (
+            "H264_ALAC",
+            "h264-alac.mov",
+            codec::Id::H264,
+            Some(codec::Id::ALAC),
+        ),
+        ("H265_VALID", "hevc.h265", codec::Id::HEVC, None),
+    ] {
+        let camera = RtspCamera::start(mode);
+        let target = directory.path().join(format!("{mode}.mp4"));
+        // When: The recording helper copies the negotiated profile and stops.
+        helper.success(json!({"command": "start_recording", "recording_id": mode,
+            "rtsp_url": camera.url, "output_path": target,
+            "audio_mode": if audio_id.is_some() { "copy" } else { "none" },
+            "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }));
+        assert!(!target.exists());
+        thread::sleep(Duration::from_millis(500));
+        helper.stop_recording(mode);
+        // Then: The final MP4 decodes from its first keyframe. Copying preserves
+        // compressed audio even when MP4 reports layer II audio as MP3.
+        assert!(!partial(&target).exists());
+        assert_decode(&target, false);
+        let mut output = format::input(&target).unwrap();
+        assert_eq!(
+            output
+                .streams()
+                .best(media::Type::Video)
+                .unwrap()
+                .parameters()
+                .id(),
+            video_id
+        );
+        if let Some(expected) = audio_id {
+            let audio = output
+                .streams()
+                .best(media::Type::Audio)
+                .unwrap()
+                .parameters();
+            let actual = audio.id();
+            assert!(actual == expected || (expected == codec::Id::MP2 && actual == codec::Id::MP3));
+            if mode == "H264_HE_AAC" {
+                // SAFETY: The demuxer owns this stream's descriptor.
+                assert_eq!(
+                    unsafe { (*audio.as_ptr()).profile },
+                    ffmpeg_next::ffi::AV_PROFILE_AAC_HE
+                );
+            }
+            let mut source = format::input(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/inspection")
+                    .join(fixture),
+            )
+            .unwrap();
+            let originals = source
+                .packets()
+                .filter(|(stream, _)| stream.parameters().medium() == media::Type::Audio)
+                .map(|(_, packet)| packet.data().unwrap().to_vec())
+                .collect::<Vec<_>>();
+            let copied = output
+                .packets()
+                .filter(|(stream, _)| stream.parameters().medium() == media::Type::Audio)
+                .map(|(_, packet)| packet.data().unwrap().to_vec())
+                .collect::<Vec<_>>();
+            assert!(!copied.is_empty(), "{mode}");
+            assert!(
+                copied.iter().all(|packet| originals.contains(packet)),
+                "{mode}"
+            );
+        }
+        wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 1);
+    }
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
+fn shared_recording_converts_g711_and_opus_to_aac_across_rotation() {
+    use ffmpeg_next::{codec, format, frame, media};
+
+    // Given: An RTSP camera whose audio is negotiated for AAC conversion.
+    ffmpeg_next::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+    for (mode, sample_rate) in [("H264_PCMU", 8_000), ("H264_OPUS", 48_000)] {
+        let camera = RtspCamera::start(mode);
+        let clips = [
+            directory.path().join(format!("{mode}-first.mp4")),
+            directory.path().join(format!("{mode}-next.mp4")),
+        ];
+        let ids = [format!("{mode}-first"), format!("{mode}-next")];
+        // When: Two independently encoded clips rotate over the same input.
+        for (id, path) in ids.iter().zip(&clips) {
+            helper.success(json!({"command": "start_recording", "recording_id": id,
+                "rtsp_url": camera.url, "output_path": path, "audio_mode": "aac",
+                "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }));
+        }
+        helper.stop_recording(&ids[0]);
+        helper.recording_active(&ids[1]);
+        thread::sleep(Duration::from_millis(700));
+        helper.stop_recording(&ids[1]);
+        // Then: Each finished clip has a playable independent video and audio
+        // stream. Encoder priming never pushes presentation ahead of clip zero.
+        for path in &clips {
+            assert_decode(path, false);
+            let mut output = format::input(path).unwrap();
+            let audio = output.streams().best(media::Type::Audio).unwrap();
+            assert_eq!(audio.parameters().id(), codec::Id::AAC);
+            assert!(audio.start_time() >= 0);
+            let audio_index = audio.index();
+            let mut decoder = codec::Context::from_parameters(audio.parameters())
+                .unwrap()
+                .decoder()
+                .audio()
+                .unwrap();
+            assert_eq!(decoder.rate(), sample_rate);
+            let mut samples = 0;
+            for (_, packet) in output
+                .packets()
+                .filter(|(stream, _)| stream.index() == audio_index)
+            {
+                decoder.send_packet(&packet).unwrap();
+                let mut decoded = frame::Audio::empty();
+                while decoder.receive_frame(&mut decoded).is_ok() {
+                    samples += decoded.samples();
+                }
+            }
+            assert!(samples >= 1024, "{mode}");
+        }
+        wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 1);
+        assert_eq!(camera.count("PLAY"), 1);
+    }
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
+fn wallclock_recording_keeps_an_independent_rtsp_input() {
+    // Given: A stream-clock clip is already running from the selected camera.
+    let camera = RtspCamera::start("H264");
+    let directory = tempfile::tempdir().unwrap();
+    let stream = directory.path().join("stream.mp4");
+    let wallclock = directory.path().join("wallclock.mp4");
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+    assert_eq!(
+        helper.start_recording(&camera, "stream", &stream)["ok"],
+        true
+    );
+    // When: A second recording uses the same URL but asks for wallclock input.
+    helper.success(
+        json!({"command": "start_recording", "recording_id": "wallclock",
+        "rtsp_url": camera.url, "output_path": wallclock, "audio_mode": "none",
+        "timestamp_mode": "wallclock", "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }),
+    );
+    helper.stop_recording("wallclock");
+    helper.recording_active("stream");
+    // Then: Clock selection is isolated at input open and both clips finalize.
+    assert_eq!(camera.count("PLAY"), 2);
+    assert_decode(&wallclock, false);
+    helper.stop_recording("stream");
+    assert_decode(&stream, false);
+    wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 2);
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn damaged_idr_or_reset_camera_clock_cannot_publish_a_successful_clip() {
     // Given: A selected input records valid media before the camera damages a keyframe or resets its clock.
     for mode in ["DAMAGED_IDR", "CLOCK_RESET"] {
@@ -889,10 +1088,36 @@ fn parent_eof_finalizes_owned_recording_and_releases_every_source_and_socket() {
     wait_until(Duration::from_secs(3), || camera.count("DISCONNECTED") == 1);
     assert_eq!(camera.count("PLAY"), 1);
     assert_eq!(camera.count("TEARDOWN"), 1);
-    for key in ["media_port", "video_port", "audio_port"] {
-        let port = helper.ready[key].as_u64().unwrap();
-        assert!(UdpSocket::bind(format!("127.0.0.1:{port}")).is_ok());
-    }
+    let port = helper.ready["media_port"].as_u64().unwrap();
+    assert!(UdpSocket::bind(format!("127.0.0.1:{port}")).is_ok());
+}
+
+#[test]
+fn isolated_native_preview_detaches_without_disrupting_shared_recording() {
+    // Given: One camera connection is recording a clip through the shared helper.
+    let camera = RtspCamera::start("H264");
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("recording.mp4");
+    let mut helper = Helper::start(true);
+    helper.success(
+        json!({"command":"start_recording", "recording_id":"recording", "rtsp_url":camera.url,
+        "output_path":clip, "audio_mode":"none", "connect_timeout_s":5.0,"io_timeout_s":5.0}),
+    );
+
+    // When: A replacement preview opens an independent connection and then detaches.
+    helper.success(json!({"command":"start", "rtsp_url":camera.url,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false,"isolated_input":true},
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
+    assert_eq!(camera.count("PLAY"), 2);
+    helper.success(json!({"command":"stop_preview"}));
+    wait_until(Duration::from_secs(3), || camera.count("DISCONNECTED") == 1);
+
+    // Then: Only preview stopped. The original writer remains active and can publish its clip.
+    helper.recording_active("recording");
+    helper.stop_recording("recording");
+    assert_decode(&clip, false);
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
 }
 
 #[test]

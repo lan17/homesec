@@ -1,17 +1,13 @@
 use crate::Options;
-use crate::protocol::{
-    Control, MAX_CONTROL_BYTES, MAX_SDP_BYTES, Operation, Reply, Request, controls, output,
-};
+use crate::protocol::{Control, MAX_SDP_BYTES, Operation, Reply, Request, controls, output};
 use crate::rtp::{Event as SourceEvent, TimestampClock};
-use crate::rtp_receiver::RtpReceiver;
 use crate::rtsp::RtspSource;
-use crate::shared_worker::SharedRuntime;
+use crate::shared_worker::{RETIREMENT_TIMEOUT, SharedRuntime};
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use str0m::change::{SdpAnswer, SdpOffer};
@@ -139,20 +135,7 @@ impl Peer {
     }
 }
 
-/// Drop always kills/reaps FFmpeg, including JSON/UDP failures and stdin EOF.
-struct MediaChild(Child);
-impl Drop for MediaChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 enum MediaInput {
-    Ffmpeg {
-        child: MediaChild,
-        source: RtpReceiver,
-    },
     Rtsp(RtspSource),
     Shared,
 }
@@ -271,29 +254,23 @@ pub fn run(options: Options) -> Result<()> {
             .ok_or("media_port_unavailable")?
     };
     let candidate_addr = SocketAddr::new(advertised_ip, media.local_addr()?.port());
-    let video = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let audio = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    video.set_nonblocking(true)?;
-    audio.set_nonblocking(true)?;
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut media, MEDIA, Interest::READABLE)?;
     let waker = Arc::new(Waker::new(poll.registry(), CONTROL)?);
-    let mut shared = options
-        .shared
-        .then(|| SharedRuntime::new(Arc::clone(&waker)));
+    let mut shared = SharedRuntime::new(Arc::clone(&waker));
     let controls = controls(Arc::clone(&waker), |bytes| {
         let request: Request = serde_json::from_slice(bytes).ok()?;
         (request.request_id.len() <= 128).then_some(request)
     });
     output(
-        &serde_json::json!({"event":"ready", "video_port":video.local_addr()?.port(),
-        "audio_port":audio.local_addr()?.port(), "media_port":candidate_addr.port(),
-        "native_preview":options.shared}),
+        &serde_json::json!({"event":"ready", "media_port":candidate_addr.port(),
+        "native_preview":true, "recording_clock_selection":true}),
     )?;
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut input: Option<MediaInput> = None;
     let mut pending_start: Option<String> = None;
+    let mut pending_stop: Option<(String, Instant)> = None;
     let mut source_profile: Option<u32> = None;
     let mut started: Option<Instant> = None;
     let mut last_video: Option<Instant> = None;
@@ -309,28 +286,25 @@ pub fn run(options: Options) -> Result<()> {
     let mut bytes = [0u8; 65536];
     loop {
         let now = Instant::now();
-        if let Some(shared) = &mut shared {
-            for reply in shared.poll() {
-                output(&reply)?;
+        for reply in shared.poll() {
+            output(&reply)?;
+        }
+        if let Some((request_id, deadline)) = pending_stop.take() {
+            if shared.preview_detached() {
+                output(&Reply::success(request_id))?;
+            } else if now >= deadline {
+                output(&Reply::error(request_id, "preview_detach_timeout"))?;
+            } else {
+                pending_stop = Some((request_id, deadline));
             }
         }
-        let exited = match &mut input {
-            Some(MediaInput::Ffmpeg { child, .. }) => child.0.try_wait()?.is_some(),
-            _ => false,
-        };
         if input.is_some()
-            && (exited
-                || last_video.map_or_else(
-                    || {
-                        started
-                            .is_some_and(|start| now.duration_since(start) >= input_start_timeout)
-                    },
-                    |last| now.duration_since(last) >= input_io_timeout,
-                ))
+            && last_video.map_or_else(
+                || started.is_some_and(|start| now.duration_since(start) >= input_start_timeout),
+                |last| now.duration_since(last) >= input_io_timeout,
+            )
         {
-            if matches!(input, Some(MediaInput::Shared))
-                && let Some(shared) = &mut shared
-            {
+            if matches!(input, Some(MediaInput::Shared)) {
                 shared.stop_preview();
             }
             input = None;
@@ -346,17 +320,12 @@ pub fn run(options: Options) -> Result<()> {
             let mut wallclock = None;
             let event = match &mut input {
                 Some(MediaInput::Rtsp(source)) => source.try_recv(),
-                Some(MediaInput::Ffmpeg { source, .. }) => source.try_recv(),
-                Some(MediaInput::Shared) => shared
-                    .as_mut()
-                    .ok_or("preview_temporarily_unavailable")
-                    .and_then(|runtime| runtime.try_recv_preview(now))
-                    .map(|event| {
-                        event.map(|event| {
-                            wallclock = event.wallclock;
-                            event.event
-                        })
-                    }),
+                Some(MediaInput::Shared) => shared.try_recv_preview(now).map(|event| {
+                    event.map(|event| {
+                        wallclock = event.wallclock;
+                        event.event
+                    })
+                }),
                 None => break,
             };
             match event {
@@ -403,9 +372,7 @@ pub fn run(options: Options) -> Result<()> {
                 }
                 Ok(None) => break,
                 Err(code) => {
-                    if matches!(input, Some(MediaInput::Shared))
-                        && let Some(shared) = &mut shared
-                    {
+                    if matches!(input, Some(MediaInput::Shared)) {
                         shared.stop_preview();
                     }
                     input = None;
@@ -439,101 +406,52 @@ pub fn run(options: Options) -> Result<()> {
             let mut stop = false;
             match request.operation {
                 Operation::Start {
-                    ffmpeg_args,
                     rtsp_url,
                     connect_timeout_s,
                     io_timeout_s,
                     preview_settings,
                 } => {
-                    if started.is_some() {
+                    if started.is_some() || pending_stop.is_some() {
                         reply = Reply::error(request.request_id, "preview_temporarily_unavailable");
-                    } else {
-                        match (ffmpeg_args, rtsp_url) {
-                            (Some(ffmpeg_args), None)
-                                if !ffmpeg_args.is_empty()
-                                    && preview_settings.is_none()
-                                    && ffmpeg_args.iter().map(String::len).sum::<usize>()
-                                        <= MAX_CONTROL_BYTES / 2 =>
-                            {
-                                // Register reception before FFmpeg can emit its
-                                // first large access unit into the loopback socket.
-                                match RtpReceiver::start(&video, &audio, Arc::clone(&waker)) {
-                                    Ok(source) => {
-                                        match Command::new("ffmpeg")
-                                            .args(ffmpeg_args)
-                                            .stdin(Stdio::null())
-                                            .stdout(Stdio::null())
-                                            .stderr(Stdio::null())
-                                            .spawn()
-                                        {
-                                            Ok(process) => {
-                                                input_start_timeout = MEDIA_TIMEOUT;
-                                                input_io_timeout = MEDIA_TIMEOUT;
-                                                input = Some(MediaInput::Ffmpeg {
-                                                    child: MediaChild(process),
-                                                    source,
-                                                });
-                                                started = Some(now);
-                                            }
-                                            Err(_) => {
-                                                reply = Reply::error(
-                                                    request.request_id,
-                                                    "preview_temporarily_unavailable",
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Err(code) => reply = Reply::error(request.request_id, code),
-                                }
-                            }
-                            (None, Some(url)) if !url.is_empty() && url.len() <= 16_384 => {
-                                let connect =
-                                    crate::shared_worker::timeout(connect_timeout_s.unwrap_or(5.0));
-                                let io = crate::shared_worker::timeout(
-                                    io_timeout_s.unwrap_or(MEDIA_TIMEOUT.as_secs_f64()),
-                                );
-                                let (Ok(connect), Ok(io)) = (connect, io) else {
-                                    output(&Reply::error(
-                                        request.request_id,
-                                        "invalid_rtsp_timeout",
-                                    ))?;
-                                    continue;
-                                };
-                                let source = if let Some(shared) = &mut shared {
-                                    shared
-                                        .start_preview(
-                                            url,
-                                            connect,
-                                            io,
-                                            preview_settings.unwrap_or_default(),
-                                        )
-                                        .map(|()| MediaInput::Shared)
-                                } else if preview_settings.is_none() {
-                                    RtspSource::start(url, connect, io, Arc::clone(&waker))
-                                        .map(MediaInput::Rtsp)
-                                } else {
-                                    Err("unsupported_preview_settings")
-                                };
-                                match source {
-                                    Ok(source) => {
-                                        input_start_timeout =
-                                            connect_timeout_s.map_or(MEDIA_TIMEOUT, |_| connect);
-                                        input_io_timeout = io;
-                                        input = Some(source);
-                                        started = Some(now);
-                                        pending_start = Some(request.request_id);
-                                        continue;
-                                    }
-                                    Err(code) => reply = Reply::error(request.request_id, code),
-                                }
-                            }
-                            _ => {
-                                reply = Reply::error(
-                                    request.request_id,
-                                    "preview_temporarily_unavailable",
+                    } else if let Some(url) =
+                        rtsp_url.filter(|url| !url.is_empty() && url.len() <= 16_384)
+                    {
+                        let connect =
+                            crate::shared_worker::timeout(connect_timeout_s.unwrap_or(5.0));
+                        let io = crate::shared_worker::timeout(
+                            io_timeout_s.unwrap_or(MEDIA_TIMEOUT.as_secs_f64()),
+                        );
+                        let (Ok(connect), Ok(io)) = (connect, io) else {
+                            output(&Reply::error(request.request_id, "invalid_rtsp_timeout"))?;
+                            continue;
+                        };
+                        let source = if options.shared || preview_settings.is_some() {
+                            shared
+                                .start_preview(
+                                    url,
+                                    connect,
+                                    io,
+                                    preview_settings.unwrap_or_default(),
                                 )
+                                .map(|()| MediaInput::Shared)
+                        } else {
+                            RtspSource::start(url, connect, io, Arc::clone(&waker))
+                                .map(MediaInput::Rtsp)
+                        };
+                        match source {
+                            Ok(source) => {
+                                input_start_timeout =
+                                    connect_timeout_s.map_or(MEDIA_TIMEOUT, |_| connect);
+                                input_io_timeout = io;
+                                input = Some(source);
+                                started = Some(now);
+                                pending_start = Some(request.request_id);
+                                continue;
                             }
+                            Err(code) => reply = Reply::error(request.request_id, code),
                         }
+                    } else {
+                        reply = Reply::error(request.request_id, "preview_temporarily_unavailable");
                     }
                 }
                 operation @ (Operation::StartMotion { .. }
@@ -543,7 +461,7 @@ pub fn run(options: Options) -> Result<()> {
                 | Operation::StartRecording { .. }
                 | Operation::StopRecording { .. }
                 | Operation::RecordingStatus { .. }) => {
-                    if let Some(shared) = &mut shared {
+                    if options.shared {
                         if let Some(reply) = shared.handle(Request {
                             request_id: request.request_id,
                             operation,
@@ -557,9 +475,11 @@ pub fn run(options: Options) -> Result<()> {
                     reply = Reply::error(request.request_id, "native_media_unavailable");
                 }
                 Operation::StopPreview => {
-                    if let Some(shared) = &mut shared {
-                        shared.stop_preview();
+                    if pending_stop.is_some() {
+                        output(&Reply::error(request.request_id, "preview_stop_pending"))?;
+                        continue;
                     }
+                    shared.stop_preview();
                     input = None;
                     peers.clear();
                     started = None;
@@ -570,6 +490,10 @@ pub fn run(options: Options) -> Result<()> {
                     audio_clock = TimestampClock::default();
                     if let Some(request_id) = pending_start.take() {
                         output(&Reply::error(request_id, "preview_stopped"))?;
+                    }
+                    if !shared.preview_detached() {
+                        pending_stop = Some((request.request_id, now + RETIREMENT_TIMEOUT));
+                        continue;
                     }
                 }
                 Operation::Offer {
@@ -754,8 +678,7 @@ pub fn run(options: Options) -> Result<()> {
             .min()
             .unwrap_or(now + Duration::from_millis(100));
         let wake = shared
-            .as_ref()
-            .and_then(SharedRuntime::preview_deadline)
+            .preview_deadline()
             .map_or(wake, |deadline| wake.min(deadline));
         poll.poll(
             &mut events,

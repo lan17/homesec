@@ -47,14 +47,11 @@ from homesec.models.talk import (
     TalkState,
 )
 from homesec.sources.base import ThreadedClipSource
-from homesec.sources.rtsp.capabilities import (
-    RTSPTimeoutCapabilities,
-    get_global_rtsp_timeout_capabilities,
-)
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscovery, ProbeStreamInfo
-from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline, FramePipeline
+from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
+from homesec.sources.rtsp.helper_client import HelperError
 from homesec.sources.rtsp.inspection import InspectionGroup, select_helper_path
 from homesec.sources.rtsp.live_publisher import (
     HLSLivePublisher,
@@ -66,23 +63,24 @@ from homesec.sources.rtsp.live_publisher import (
     NoopLivePublisher,
 )
 from homesec.sources.rtsp.motion import MotionDetector
-from homesec.sources.rtsp.motion_input import FfmpegMotionInput, MotionInput, MotionObservation
+from homesec.sources.rtsp.motion_input import FrameMotionInput, MotionInput, MotionObservation
 from homesec.sources.rtsp.preflight import (
     CameraPreflightDiagnostics,
     CameraPreflightOutcome,
     PreflightError,
     RTSPStartupPreflight,
 )
-from homesec.sources.rtsp.recorder import FfmpegRecorder, Recorder, RecordingHandle
+from homesec.sources.rtsp.recorder import Recorder, RecordingHandle
 from homesec.sources.rtsp.recording_profile import MotionProfile, build_default_recording_profile
 from homesec.sources.rtsp.rust_motion import build_motion_input
-from homesec.sources.rtsp.shared_media import SharedMediaSession, SharedRecorder
+from homesec.sources.rtsp.shared_media import NativeRecorder, SharedMediaSession
 from homesec.sources.rtsp.talk.backend import validate_rtsp_talk_backend_config
 from homesec.sources.rtsp.talk.manager import TalkManager, TalkManagerError, TalkSession
 from homesec.sources.rtsp.url_derivation import derive_detect_rtsp_url
 from homesec.sources.rtsp.utils import (
     _next_backoff,
     _redact_rtsp_url,
+    bounded_rtsp_timeout,
 )
 from homesec.sources.rtsp.webrtc_publisher import RustWebRTCLivePublisher, WebRTCPreviewPublisher
 from homesec.talk.backends import (
@@ -423,7 +421,6 @@ class RTSPSource(ThreadedClipSource):
         live_publisher: LivePublisher | None = None,
         recorder: Recorder | None = None,
         clock: Clock | None = None,
-        timeout_capabilities: RTSPTimeoutCapabilities | None = None,
     ) -> None:
         """Initialize RTSP source."""
         super().__init__()
@@ -475,7 +472,6 @@ class RTSPSource(ThreadedClipSource):
         self.rtsp_connect_timeout_s = float(config.stream.connect_timeout_s)
         self.rtsp_io_timeout_s = float(config.stream.io_timeout_s)
         self._legacy_ffmpeg_flags = list(config.stream.ffmpeg_flags)
-        self._timeout_capabilities = timeout_capabilities or get_global_rtsp_timeout_capabilities()
         self._inspection_helper_path = select_helper_path(config.runtime_preview)
         self._preflight = RTSPStartupPreflight(
             rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
@@ -577,56 +573,34 @@ class RTSPSource(ThreadedClipSource):
         self._talk_manager_shutdown = False
         self._owns_recorder = recorder is None
 
-        self._frame_pipeline: FramePipeline = frame_pipeline or FfmpegFramePipeline(
-            output_dir=self.output_dir,
-            frame_queue_size=self.frame_queue_size,
-            rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-            rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-            ffmpeg_flags=[],
-            motion_profile=MotionProfile(input_url=self.detect_rtsp_url),
-            hwaccel_config=self.hwaccel_config,
-            hwaccel_failed=self._hwaccel_failed,
-            on_hwaccel_failure=self._note_hwaccel_failure,
-            startup_timeout_s=min(2.0, max(0.5, self.frame_timeout_s)),
-            on_frame=self._touch_heartbeat,
-            clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
-        )
-        fallback = FfmpegMotionInput(self._frame_pipeline, self._motion_detector)
-        self._motion_input: MotionInput = fallback
-        if self._owns_frame_pipeline:
+        if frame_pipeline is not None:
+            self._motion_input: MotionInput = FrameMotionInput(
+                frame_pipeline, self._motion_detector
+            )
+        else:
             self._motion_input = build_motion_input(
-                fallback=fallback,
                 pixel_threshold=self.pixel_threshold,
                 min_changed_pct=self.min_changed_pct,
                 blur_kernel=self.blur_kernel,
                 recording_sensitivity_factor=self.recording_sensitivity_factor,
                 frame_queue_size=self.frame_queue_size,
-                rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-                rtsp_io_timeout_s=self.rtsp_io_timeout_s,
+                rtsp_connect_timeout_s=bounded_rtsp_timeout(self.rtsp_connect_timeout_s),
+                rtsp_io_timeout_s=bounded_rtsp_timeout(self.rtsp_io_timeout_s),
                 hwaccel_active=self.hwaccel_config.is_available and not self._hwaccel_failed,
+                hwaccel_config=self.hwaccel_config,
+                on_hwaccel_failure=self._note_hwaccel_failure,
                 helper_path=helper_path,
                 on_frame=self._touch_heartbeat,
                 helper_factory=(
                     self._shared_media.motion_client if self._shared_media is not None else None
                 ),
             )
-        self._recorder: Recorder = recorder or FfmpegRecorder(
-            rtsp_url=self.rtsp_url,
-            ffmpeg_flags=[],
-            recording_profile=None,
-            rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-            rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-            clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
+        self._recorder: Recorder = recorder or NativeRecorder(
+            session=self._shared_media,
+            helper_path=helper_path,
+            connect_timeout_s=self.rtsp_connect_timeout_s,
+            io_timeout_s=self.rtsp_io_timeout_s,
         )
-        if self._shared_media is not None and isinstance(self._recorder, FfmpegRecorder):
-            self._recorder = SharedRecorder(
-                session=self._shared_media,
-                fallback=self._recorder,
-                connect_timeout_s=self.rtsp_connect_timeout_s,
-                io_timeout_s=self.rtsp_io_timeout_s,
-            )
         self._run_state = RTSPRunState.IDLE
         self._motion_rtsp_url = self.detect_rtsp_url
         self._detect_stream_available = self.detect_rtsp_url != self.rtsp_url
@@ -980,7 +954,7 @@ class RTSPSource(ThreadedClipSource):
                 )
 
     def _build_fallback_preflight_outcome(self, camera_key: str) -> CameraPreflightOutcome:
-        motion_profile = MotionProfile(input_url=self.rtsp_url, ffmpeg_input_args=[])
+        motion_profile = MotionProfile(input_url=self.rtsp_url)
         recording_profile = build_default_recording_profile(self.rtsp_url)
         diagnostics = CameraPreflightDiagnostics(
             attempted_urls=[self.rtsp_url],
@@ -1011,9 +985,7 @@ class RTSPSource(ThreadedClipSource):
 
         if self._owns_frame_pipeline:
             self._motion_input.set_motion_profile(outcome.motion_profile)
-        if self._owns_recorder and isinstance(self._recorder, FfmpegRecorder):
-            self._recorder.configure_profile(outcome.recording_profile)
-        elif self._owns_recorder and isinstance(self._recorder, SharedRecorder):
+        if self._owns_recorder and isinstance(self._recorder, NativeRecorder):
             recording_probe = next(
                 (
                     probe
@@ -1335,7 +1307,6 @@ class RTSPSource(ThreadedClipSource):
                 recording_policy=preview_config.recording_policy,
                 rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
                 rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-                timeout_capabilities=self._timeout_capabilities,
                 helper_factory=(
                     self._shared_media.preview_client if self._shared_media is not None else None
                 ),
@@ -1356,7 +1327,6 @@ class RTSPSource(ThreadedClipSource):
             rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
             rtsp_io_timeout_s=self.rtsp_io_timeout_s,
             clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
         )
 
     def _telemetry_common_fields(self) -> dict[str, object]:
@@ -2044,6 +2014,11 @@ class RTSPSource(ThreadedClipSource):
             logger.exception("Error stopping frame pipeline")
         self._shutdown_live_publisher_once()
         self._shutdown_talk_manager_once()
+        if self._owns_recorder and isinstance(self._recorder, NativeRecorder):
+            try:
+                self._recorder.shutdown()
+            except HelperError:
+                logger.exception("Error stopping recording worker")
         if self._shared_media is not None:
             try:
                 self._shared_media.shutdown()

@@ -70,10 +70,9 @@ give the server its own TURN allocation. Validate the relay path from the target
 network before enabling public access.
 
 The UDP range is shared by active camera helpers. Match the configured range to
-firewall rules and Docker port mappings. Compatibility FFmpeg preview uses
-separate loopback RTP sockets, which should not be published externally. Shared
-motion and recording can run with preview disabled and do not require an
-advertised IP or an externally published WebRTC port.
+firewall rules and Docker port mappings. Shared motion and recording can run
+with preview disabled and do not require an advertised IP or an externally
+published WebRTC port.
 
 `max_viewers` limits peers for each camera, including sessions negotiating a
 connection. Authentication leases are renewed by the UI. Expired leases and
@@ -102,17 +101,12 @@ B-frames. This uses CPU and is the compatibility-first setting. `video_codec:
 copy` avoids video transcoding but requires a compatible camera H.264 profile,
 packetization, and keyframe cadence; validate new viewer joins and loss recovery
 with the actual camera and browser before using it. H.265 and H.264 with B-frames
-require transcoding for this path. H.264 with B-frames can use native transcoding;
-other input video codecs currently use the existing FFmpeg compatibility path.
+use the native H.264 transcode path.
 
-Eligible CPU H.264 RTSP sources use the shared helper's pinned FFmpeg library
-demuxer over RTSP/TCP for both preview modes, with or without audio. This path does
-not launch an FFmpeg command-line process for preview. Matching motion and recording
-URLs reuse the same input, and the same encoded video feeds every preview viewer.
-When the source cannot use shared mode, standalone native copy preview retains
-the Retina adapter. Camera credentials travel only through private
-Python-to-helper control pipes. RTSP authentication, keepalive, and teardown are
-handled by the client libraries.
+Both preview modes use the pinned media helper. Eligible cameras share a native
+RTSP/TCP input with motion and recording. Other configurations use a standalone
+native input. Every viewer of that camera receives the same encoded media.
+Camera credentials travel through private Python-to-helper control pipes.
 
 Native copy supports H.264 Baseline, Main, and High profiles through level 3.1,
 without B-frames. Negotiation checks the actual source profile and selects a
@@ -140,35 +134,19 @@ adapters and the native build recipe, without changing the source or Python IPC.
 Preview owns its decoder/filters independently of motion preparation and copied
 recording, so encoder failure cannot stall those consumers.
 
-Shared helpers advertise `native_preview` in their ready response. Older helpers
-keep the existing start payloads. On native startup or later media failure,
-HomeSec requires an acknowledged `stop_preview` before starting the compatibility
-FFmpeg input through the same shared helper. Failed or lost detach acknowledgement
-prevents replacement; compatibility selection stays pinned for that publisher's
-lifetime. Hardware/custom configurations retain the existing selector.
+Helpers advertise native preview in the ready response. After shared input
+failure, HomeSec confirms `stop_preview` before opening a separate native
+connection. It remembers the separate input for that publisher. Recording and
+motion retain their own consumers.
 
-Native media assembly and delivery queues have byte/count limits. The pinned
-Retina and FFmpeg recipes cap aggregate RTSP response headers/body at 256 KiB
-during reads, before allocating an oversized body. The FFmpeg H.264 parser and
-delivered compressed packets have a 2 MiB access-unit limit. Each shared consumer
-has its own 16-packet queue; a slow or overflowing preview consumer fails without
-blocking a healthy recording consumer. Native preview outputs use separate
-eight-unit video and 64-packet audio queues with fair draining. Each encoded
-video unit is limited to 2 MiB and each Opus packet to 4000 bytes. The FFmpeg fallback
-drains its loopback RTP sockets on an independent receiver thread, so WebRTC
-encryption or a slow viewer cannot delay receiving the rest of a fragmented
-picture. Only complete H.264 access units cross that receiver boundary: its video
-queue holds at most eight units, each limited to 2 MiB plus parameter sets, and
-its audio queue holds at most 64 Opus packets of 4000 bytes each. Both queues are
-drained fairly; overflow stops preview rather than forwarding compressed frames
-with missing dependencies. Stop, parent disconnect, source failure, and timeout
-cancel the receiver and reap FFmpeg without requiring global socket-buffer tuning.
-These limits bound individual buffers and queues, not the entire process.
-Cameras remain operator-configured sources on a trusted LAN/VPN.
-
-See the [shared Rust media architecture](shared-rust-media.md) for ingestion, recording,
-and lifecycle details. FFmpeg and ffprobe command-line tools remain required for
-preflight and compatibility recording, motion, and preview.
+Native media assembly and delivery queues have byte and count limits. The pinned
+RTSP implementations cap aggregate response headers and body at 256 KiB.
+Compressed packets and encoded video are limited to 2 MiB per access unit.
+Each preview consumer has its own bounded queue, and encoded output holds eight
+video units and 64 Opus packets. Overflow stops the preview consumer and leaves
+healthy recording active. Stop and parent disconnect retire the owned native
+worker. See the [shared Rust media architecture](shared-rust-media.md) for the
+input, recorder, and lifecycle contracts.
 
 The preview input decoder uses slice threading rather than frame threading.
 Frame threading queues future frames and can add about a second of delay at
@@ -214,24 +192,17 @@ observations rather than raw pixels in JSON and retains recording, reconnect,
 stall, and upload policy. Rust writes eligible compressed video/audio recordings
 through the linked MP4 muxer, without routing them through prepared motion pixels.
 
-Hardware decoding, custom FFmpeg input flags, unsupported camera inputs, or an
-unavailable native helper use the existing FFmpeg/OpenCV path. This compatibility
-fallback preserves the existing configuration; it does not require a second set
-of motion settings. A consumer failure must detach its camera input before fallback
-opens another one. If a recording's startup or stop reply is uncertain, HomeSec
-retains the recording owner and confirms writer closure or owned helper death
-before retrying through FFmpeg. Operational logs identify the selected path and
-stable failure reasons without exposing camera credentials or media.
+Standalone motion uses the same native grayscale pipeline. When hardware fails
+before a usable frame, HomeSec first detaches that worker and retries once in
+software. Nonempty deprecated stream flags retain separate inputs.
 
 ## Shared recording lifecycle
 
-Eligible CPU H.264 sources use native recording for canonical copied MP4 profiles
-with optional AAC-LC or AC-3 audio. Custom FFmpeg flags, wall-clock timestamp profiles,
-unsupported codecs/AAC extensions, and audio transcoding retain the selected
-compatibility FFmpeg profile. The shared helper permits two selected stream URLs
-and two recording IDs, supporting the existing overlap during clip rotation.
-Per-consumer queues and stop operations are independent; stopping preview or
-motion leaves an active recording attached.
+Eligible H.264 copy profiles with optional AAC-LC or AC-3 audio can share their
+input. The helper also handles additional audio copy formats, AAC conversion,
+HEVC copy, and wall-clock capture through independent recording inputs.
+Wall-clock recording opens a separate RTSP connection. Each recorder starts,
+rotates, and finalizes clips through the same native protocol.
 
 Each native clip starts at a real IDR, preserves copied compressed packets and
 their presentation/decode timestamps, and keeps one audio/video epoch. Native
@@ -264,8 +235,8 @@ VideoToolbox framework. Compiled adapters and successful device initialization
 do not establish camera decode support; native validation requires frames from
 the requested backend. The [hardware notice](../native/webrtc/HARDWARE-NOTICE.md)
 documents corresponding source and licenses.
-The system FFmpeg command-line tools remain in the image for compatibility
-recording, motion, and preview.
+Ticket 196 removes the system FFmpeg executables from the application image and
+verifies the deployed workflows with the executables absent.
 
 The bundled FFmpeg license and source/build notice are installed in
 `/usr/share/licenses/homesec-ffmpeg/`. The
@@ -308,8 +279,8 @@ For a source checkout on Linux or macOS, install these developer tools first:
   On macOS, use Xcode Command Line Tools (`xcode-select --install`).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), Node.js 20.19+
   or 22.12+, and pnpm 10.15.1 (the version in `ui/package.json`).
-- FFmpeg, including `ffprobe`, on `PATH` for compatibility
-  recording, motion, and preview.
+- FFmpeg, including `ffprobe`, for integration tests that generate or independently
+  verify media. The application runs using the bundled native helper.
 - `pkg-config` so the Rust build can find the privately built libraries.
 - CMake to compile the private OpenCV libraries.
 - Meson and Ninja on Linux to compile the private libdrm/libva adapters. The
@@ -318,8 +289,8 @@ For a source checkout on Linux or macOS, install these developer tools first:
 - Optional NASM on x86 hosts for FFmpeg assembly optimizations. The build disables
   x86 assembly when NASM is unavailable.
 
-On Debian/Ubuntu, install the compiler tools, FFmpeg, and libraries required by
-the existing OpenCV dependency with:
+On Debian/Ubuntu, install the compiler tools, media test tools, and libraries
+required by the existing OpenCV dependency:
 
 ```bash
 sudo apt-get update

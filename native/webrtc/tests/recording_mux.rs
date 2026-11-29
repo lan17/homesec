@@ -138,6 +138,111 @@ fn copied_audio_video_and_b_frame_timing_match_the_input() {
 }
 
 #[test]
+fn alac_copy_preserves_lossless_audio_and_timing() {
+    // Given: A local synthetic camera fixture provides the ALAC sample description.
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inspection/h264-alac.mov");
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("alac.mp4");
+    let (video, audio, packets) = media(&source);
+    // When: The recorder copies and finalizes both tracks.
+    let mut recorder = Mp4Recorder::create(&target, video, Some(audio)).unwrap();
+    for packet in &packets {
+        recorder.push(packet.borrowed()).unwrap();
+    }
+    recorder.finish().unwrap();
+    // Then: The selected track still decodes to the same lossless samples.
+    let input = ffmpeg::format::input(&target).unwrap();
+    let audio = input.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    assert_eq!(audio.parameters().id(), ffmpeg::codec::Id::ALAC);
+    assert_decode_matches(&target, &source, true);
+    assert_decode_matches(&target, &source, false);
+}
+
+#[test]
+fn alac_rtp_duration_matches_both_full_and_variable_frames() {
+    // Given: Actual ALAC frames have published durations in the file fixture.
+    ffmpeg::init().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inspection/h264-alac.mov");
+    let mut input = ffmpeg::format::input(&fixture).unwrap();
+    let audio = input.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    let (index, parameters, clock) = (audio.index(), audio.parameters().clone(), audio.time_base());
+    let mut observed = std::collections::HashSet::new();
+    // When: An RTP-style packet lacks duration, infer it from its ALAC header.
+    for (_, mut packet) in input
+        .packets()
+        .filter(|(stream, _)| stream.index() == index)
+    {
+        let expected = packet.duration();
+        packet.set_duration(0);
+        let inferred = recording::copy_packet_duration(&packet, &parameters, clock).unwrap();
+        // Then: Both a full packet and a shorter packet keep their exact length.
+        assert_eq!(inferred, expected);
+        observed.insert(inferred);
+    }
+    assert!(observed.len() >= 2);
+}
+
+#[test]
+fn other_mp4_video_copy_codecs_require_an_independently_decodable_start() {
+    // Given: Actual MPEG-4 and MJPEG streams whose first keyframe can be decoded.
+    ffmpeg::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for fixture in ["mpeg4.mov", "mjpeg.mov"] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/inspection")
+            .join(fixture);
+        let mut input = ffmpeg::format::input(&source).unwrap();
+        let video = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let parameters = video.parameters().clone();
+        let clock = video.time_base();
+        let packets = input
+            .packets()
+            .filter(|(stream, _)| stream.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|(_, packet)| packet)
+            .collect::<Vec<_>>();
+        let target = directory.path().join(fixture).with_extension("mp4");
+        // When: The recorder keeps the encoded stream in its original codec.
+        let mut recorder = Mp4Recorder::create(
+            &target,
+            StreamConfig::copy(parameters.clone(), clock).unwrap(),
+            None,
+        )
+        .unwrap();
+        for packet in &packets {
+            recorder.push_packet(Track::Video, packet.clone()).unwrap();
+        }
+        recorder.finish().unwrap();
+        // Then: The independent decoder plays the result and rejects a forged
+        // keyframe before a failing clip can be finalized.
+        assert_decode_matches(&target, &source, false);
+        let failed = directory
+            .path()
+            .join("failed")
+            .join(fixture)
+            .with_extension("mp4");
+        std::fs::create_dir_all(failed.parent().unwrap()).unwrap();
+        let mut recorder = Mp4Recorder::create(
+            &failed,
+            StreamConfig::copy(parameters, clock).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut malformed = ffmpeg::Packet::copy(&[1, 2, 3]);
+        malformed.set_pts(Some(0));
+        malformed.set_dts(Some(0));
+        malformed.set_duration(1);
+        malformed.set_flags(ffmpeg::codec::packet::Flags::KEY);
+        assert_eq!(
+            recorder.push_packet(Track::Video, malformed),
+            Err("recording_packet_invalid")
+        );
+        assert_eq!(recorder.finish(), Err("recording_packet_invalid"));
+    }
+}
+
+#[test]
 fn video_only_clips_finalize_independently_for_rotation() {
     // Given: Recording policy chooses video-only and owns two independent output paths.
     let directory = tempfile::tempdir().unwrap();

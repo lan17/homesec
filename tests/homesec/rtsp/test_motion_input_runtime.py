@@ -12,7 +12,6 @@ import pytest
 
 from homesec.models.clip import Clip
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
-from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline
 from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.preflight import (
     CameraPreflightDiagnostics,
@@ -160,8 +159,8 @@ class ScriptedObservations:
         self.calls.append(("profile", profile.input_url))
 
 
-class CallerConfiguredFrames(ScriptedFrames, FfmpegFramePipeline):
-    """An injected FFmpeg provider whose profile belongs to its caller."""
+class CallerConfiguredFrames(ScriptedFrames):
+    """An injected frame provider whose profile belongs to its caller."""
 
     def __init__(self, clock: ControlledClock, sessions: list[list[FrameStep] | None]) -> None:
         super().__init__(clock, sessions)
@@ -398,9 +397,8 @@ async def test_default_source_consumes_typed_observations_without_pixels(
         ]
     )
 
-    def select_input(
-        *, fallback: MotionInput, on_frame: Callable[[], None], **settings: object
-    ) -> MotionInput:
+    def select_input(*, on_frame: Callable[[], None], **settings: object) -> MotionInput:
+        assert "fallback" not in settings
         native.on_frame = on_frame
         return native
 

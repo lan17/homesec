@@ -146,7 +146,7 @@ FFMPEG_CONFIGURE = (
     "--enable-bsf=extract_extradata",
     "--enable-filter=buffer,buffersink,fps,scale,format,abuffer,abuffersink,aresample,anull,aformat",
     "--enable-encoder=rawvideo,libx264,libopus,aac",
-    "--enable-muxer=rawvideo,mp4",
+    "--enable-muxer=rawvideo,mp4,hls,mpegts",
 )
 # These adapters load the host's GPU driver at runtime. Building them does not
 # require a GPU and never establishes that a device can decode camera media.
@@ -602,9 +602,20 @@ FFMPEG_RTSP_STATUS_PATCH = (
     "    return ff_http_averror(status_code, default_averror);",
 )
 
+FFMPEG_RTP_QT_ALAC_PATCH = (
+    "                ff_mov_read_stsd_entries(mc, pb, 1);",
+    "                int had_extradata = st->codecpar->extradata_size != 0;\n"
+    "                ret = ff_mov_read_stsd_entries(mc, pb, 1);\n"
+    "                /* Refresh the already-initialized probe codec context. */\n"
+    "                if (ret >= 0 && !had_extradata &&\n"
+    "                    st->codecpar->codec_id == AV_CODEC_ID_ALAC &&\n"
+    "                    st->codecpar->extradata_size > 0)\n"
+    "                    ffstream(st)->need_context_update = 1;",
+)
+
 
 def patch_ffmpeg_rtsp(source: Path) -> None:
-    """Apply the narrow control-message guard to the verified pinned source."""
+    """Apply the RTSP and RTP compatibility fixes to the verified pinned source."""
     path = source / "libavformat/rtsp.c"
     text = path.read_text()
     for original, replacement in FFMPEG_RTSP_PATCH:
@@ -618,6 +629,12 @@ def patch_ffmpeg_rtsp(source: Path) -> None:
     if text.count(original) != 1:
         raise RuntimeError("Pinned FFmpeg RTSP status patch context differs from verified source")
     codes.write_text(text.replace(original, replacement))
+    quicktime = source / "libavformat/rtpdec_qt.c"
+    text = quicktime.read_text()
+    original, replacement = FFMPEG_RTP_QT_ALAC_PATCH
+    if text.count(original) != 1:
+        raise RuntimeError("Pinned FFmpeg QuickTime RTP patch context differs from verified source")
+    quicktime.write_text(text.replace(original, replacement))
     parser = source / "libavcodec/h264_parser.c"
     text = parser.read_text()
     original = "        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {"

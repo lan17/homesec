@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PROBE_PACKETS: usize = 64;
 const DROP_TIMEOUT: Duration = Duration::from_millis(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 // The bundled libav RTSP status patch reserves this FFERRTAG for response 453.
@@ -85,8 +86,33 @@ impl CameraInput {
         io_timeout: Duration,
         publish: impl FnMut(Event) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_clock(
+            url,
+            audio_enabled,
+            connect_timeout,
+            io_timeout,
+            false,
+            publish,
+        )
+    }
+
+    pub fn start_with_clock(
+        url: String,
+        audio_enabled: bool,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        wallclock_timestamps: bool,
+        publish: impl FnMut(Event) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         validate_rtsp_url(&url)?;
-        Self::spawn(url, audio_enabled, connect_timeout, io_timeout, publish)
+        Self::spawn(
+            url,
+            audio_enabled,
+            connect_timeout,
+            io_timeout,
+            wallclock_timestamps,
+            publish,
+        )
     }
 
     fn spawn(
@@ -94,6 +120,7 @@ impl CameraInput {
         audio_enabled: bool,
         connect_timeout: Duration,
         io_timeout: Duration,
+        wallclock_timestamps: bool,
         mut publish: impl FnMut(Event) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         if [connect_timeout, io_timeout]
@@ -119,6 +146,7 @@ impl CameraInput {
                 let result = ingest(
                     &url,
                     audio_enabled,
+                    wallclock_timestamps,
                     io_timeout,
                     &worker_interruption,
                     &mut publish,
@@ -165,14 +193,17 @@ impl Drop for CameraInput {
 fn ingest(
     url: &str,
     audio_enabled: bool,
+    wallclock_timestamps: bool,
     io_timeout: Duration,
     interruption: &Arc<Interruption>,
     publish: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<()> {
     let mut input =
-        open_input(url, io_timeout, interruption, false).map_err(|reason| match reason {
-            "authentication_failed" | "session_limit" => "rtsp_connection_failed",
-            other => other,
+        open_input(url, io_timeout, interruption, wallclock_timestamps).map_err(|reason| {
+            match reason {
+                "authentication_failed" | "session_limit" => "rtsp_connection_failed",
+                other => other,
+            }
         })?;
     let result = consume_input(&mut input, audio_enabled, io_timeout, interruption, publish);
     close_input(input, interruption);
@@ -202,7 +233,7 @@ fn open_input(
     options.set("rtsp_transport", "tcp");
     options.set("probesize", "262144");
     options.set("analyzeduration", "1000000");
-    options.set("max_probe_packets", "64");
+    options.set("max_probe_packets", &MAX_PROBE_PACKETS.to_string());
     options.set("reorder_queue_size", "0");
     options.set("rw_timeout", &io_timeout.as_micros().to_string());
     options.set("max_streams", "16");
@@ -241,8 +272,7 @@ fn close_input(input: format::context::Input, interruption: &Arc<Interruption>) 
     drop(input);
 }
 
-/// Lower-level demuxer for short-lived inspection. Unlike CameraInput this
-/// never applies recorder codec eligibility or waits for the first IDR.
+/// Bounded demuxer without recorder codec eligibility or a first-IDR wait.
 #[cfg_attr(test, allow(dead_code))] // Also compiled by recorder-only boundary targets.
 pub(crate) struct InspectionInput {
     pub input: Option<format::context::Input>,
@@ -279,11 +309,50 @@ impl InspectionInput {
         cancel: Arc<AtomicBool>,
         wallclock_timestamps: bool,
     ) -> Result<Self> {
+        Self::open_bounded(
+            url,
+            connect_timeout,
+            io_timeout,
+            Some(deadline),
+            cancel,
+            wallclock_timestamps,
+        )
+    }
+
+    pub fn open_runtime(
+        url: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        wallclock_timestamps: bool,
+    ) -> Result<Self> {
+        validate_rtsp_url(url)?;
+        Self::open_bounded(
+            url,
+            connect_timeout,
+            io_timeout,
+            None,
+            cancel,
+            wallclock_timestamps,
+        )
+    }
+
+    fn open_bounded(
+        url: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+        cancel: Arc<AtomicBool>,
+        wallclock_timestamps: bool,
+    ) -> Result<Self> {
+        let connect_deadline = Instant::now() + connect_timeout;
         let interruption = Arc::new(Interruption {
             cancel: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            deadline: Mutex::new((Instant::now() + connect_timeout).min(deadline)),
-            overall_deadline: Some(deadline),
+            deadline: Mutex::new(
+                overall_deadline.map_or(connect_deadline, |end| end.min(connect_deadline)),
+            ),
+            overall_deadline,
             external_cancel: Some(cancel),
         });
         if interruption.interrupted() {
@@ -351,9 +420,19 @@ fn consume_input(
         parameters: video.parameters().clone(),
         time_base: video.time_base(),
     };
-    // This checks codec, dimensions and actual SPS/PPS before any consumer can
-    // allocate a decoder or report native recording eligibility.
-    StreamConfig::copy(video.parameters.clone(), video.time_base)?;
+    if video.parameters.id() == codec::Id::H264 {
+        // Preserve H.264 validation for existing native consumers.
+        StreamConfig::copy(video.parameters.clone(), video.time_base)?;
+    } else {
+        // SAFETY: video.parameters owns the descriptor and this borrow is local.
+        let raw = unsafe { &*video.parameters.as_ptr() };
+        if !(1..=8192).contains(&raw.width)
+            || !(1..=8192).contains(&raw.height)
+            || codec::decoder::find(video.parameters.id()).is_none()
+        {
+            return Err("unsupported_codec");
+        }
+    }
     let audio = input
         .streams()
         .find(|stream| stream.parameters().medium() == media::Type::Audio);
@@ -510,6 +589,7 @@ mod tests {
             false,
             Duration::from_secs(3),
             Duration::from_secs(1),
+            false,
             move |event| {
                 capture
                     .lock()

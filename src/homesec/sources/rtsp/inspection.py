@@ -18,6 +18,8 @@ from homesec.sources.rtsp.helper_client import (
     HelperMessage,
     HelperTimeoutError,
 )
+from homesec.sources.rtsp.recording_profile import RecordingTimestampMode
+from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 
 
 def select_helper_path(preview: PreviewConfig | None) -> str:
@@ -38,7 +40,7 @@ class InspectionRole(InspectionModel):
     backend: str = "software"
     device: str | None = None
     audio_mode: Literal["copy", "aac", "none"] = "none"
-    timestamp_mode: Literal["stream", "wallclock"] = "stream"
+    timestamp_mode: RecordingTimestampMode = "stream"
     output_path: str | None = None
 
 
@@ -60,7 +62,7 @@ class InspectionRequest(InspectionModel):
     device: str | None = None
     sample_frames: int | None = Field(default=None, ge=1, le=32)
     audio_mode: Literal["copy", "aac", "none"] | None = None
-    timestamp_mode: Literal["stream", "wallclock"] | None = None
+    timestamp_mode: RecordingTimestampMode | None = None
     output_path: str | None = None
     duration_s: float | None = Field(default=None, gt=0, le=120)
     overlap_s: float | None = Field(default=None, gt=0, le=120)
@@ -217,8 +219,8 @@ class InspectionGroup:
         self._helper_path = helper_path
         self._total_timeout_s = max(0.1, total_timeout_s)
         # Zero disables the per-phase timeout. The operation deadline still applies.
-        self._connect_timeout_s = min(120.0, connect_timeout_s) if connect_timeout_s > 0 else 120.0
-        self._io_timeout_s = min(120.0, io_timeout_s) if io_timeout_s > 0 else 120.0
+        self._connect_timeout_s = bounded_rtsp_timeout(connect_timeout_s)
+        self._io_timeout_s = bounded_rtsp_timeout(io_timeout_s)
         self._deadline: float | None = None
         self._cancelled = Event()
         self._closed = False

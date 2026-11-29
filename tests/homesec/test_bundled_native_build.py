@@ -266,6 +266,9 @@ def test_parallel_builds_share_cache_and_repair_incomplete_install(
             (source / "libavformat/rtspcodes.h").write_text(
                 build_native.FFMPEG_RTSP_STATUS_PATCH[0]
             )
+            (source / "libavformat/rtpdec_qt.c").write_text(
+                build_native.FFMPEG_RTP_QT_ALAC_PATCH[0]
+            )
             (source / "libavcodec").mkdir()
             (source / "libavcodec/h264_parser.c").write_text(
                 "        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {"

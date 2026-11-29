@@ -10,7 +10,7 @@ are in [WebRTC preview](webrtc-preview.md); current qualifications are in the
 [reference limitations](reference.md#known-limitations-and-evidence-limits).
 
 ## Context
-HomeSec shares one Rust RTSP input per selected stream across eligible CPU H.264 motion, compressed H.264 recording with optional AAC-LC or AC-3 audio, and H.264 preview with optional Opus audio. The source-owned helper calls pinned FFmpeg 8.1.3 libraries for RTSP/TCP demuxing, decoding, frame preparation, encoding, and MP4 muxing. Pinned, statically linked OpenCV 4.12.0 performs the existing detector's pixel operations. Preview uses pinned static x264 and libopus encoders. Python retains recording policy and clip delivery. Hardware motion, custom profiles, unsupported media, and older helpers retain their existing compatibility paths.
+HomeSec shares one Rust RTSP input per selected stream across eligible CPU H.264 motion, compressed H.264 recording with optional AAC-LC or AC-3 audio, and H.264 preview with optional Opus audio. The source-owned helper calls pinned FFmpeg 8.1.3 libraries for RTSP/TCP demuxing, decoding, frame preparation, encoding, and MP4 muxing. Pinned, statically linked OpenCV 4.12.0 performs the existing detector's pixel operations. Preview uses pinned static x264 and libopus encoders. Python retains recording policy and clip delivery. Separate native inputs handle hardware motion and compatible recording or preview profiles that cannot share the selected stream. A helper without the required capability refuses that operation.
 Leonidas approved a shared Rust media pipeline after discussing compressed-packet sharing, Rust motion detection, optional Python frame delivery, and preserving recording reliability. Established codec libraries remain acceptable initially; an entirely pure-Rust codec stack is a separate evaluation.
 The WebRTC foundation is merged in https://github.com/lan17/homesec/pull/109, and the native motion runtime is merged in https://github.com/lan17/homesec/pull/113. Completed HLS/session-ownership tickets remain historical context.
 
@@ -35,7 +35,7 @@ flowchart TD
 - Recording overload or storage failure must be explicit. Correct GOP boundaries, SPS/PPS changes, timestamps, audio synchronization, MP4 finalization/rotation, reconnects, cancellation, and process death are required for recording correctness.
 - A shared worker introduces failure coupling. Keep preview encoding failures isolated from the recording path and retain per-camera supervision. Recording/upload must continue independently of Postgres.
 - Credentials, SDP, media frames, and tokens are not logged or persisted as diagnostics. Expose stable bounded refusal/error codes and sanitized operational metadata.
-- Codec implementations and packaging are distinct from orchestration. The shipped helper uses pinned FFmpeg, OpenCV, x264, and libopus libraries. Hardware acceleration remains subject to the existing compatibility paths.
+- Codec implementations and packaging are distinct from orchestration. The shipped helper uses pinned FFmpeg, OpenCV, x264, and libopus libraries. Hardware acceleration uses separately owned native inputs and requires the relevant platform driver.
 
 ## Delivery status
 
@@ -61,9 +61,9 @@ This checkpoint, merged in https://github.com/lan17/homesec/pull/112, validated 
 ## Native decoding and motion runtime
 The motion helper uses pinned `ffmpeg-next` bindings to bundled FFmpeg 8.1.3 decode and filter libraries, plus exact `opencv` 0.101.0 bindings to OpenCV 4.12.0. The shared native build recipe verifies both source archives and statically links private FFmpeg, OpenCV `core`/`imgproc`, and bundled zlib libraries into the helper. Native OpenCV version/checksum metadata lives in Cargo.toml; header checks and the linked-version parity test enforce the pin. It prepares the same 320x240 grayscale frames at 10 fps, then feeds the Rust-owned detector with Python's validated motion configuration. It uses the existing motion settings rather than adding another user configuration or Rust defaults. Rust reports typed observations over the private control pipe; raw frames are not included in JSON.
 
-The existing RTSP source owns and supervises the helper for its selected main/substream. Motion does not depend on preview viewers. Eligible CPU H.264 inputs prefer native motion. Hardware decoding, custom FFmpeg flags, unsupported inputs, or an unavailable helper retain the existing FFmpeg/OpenCV implementation. Native failure detaches its input before compatibility fallback. A first-frame timeout at the existing read/readiness deadline also selects compatibility input, preventing repeated native restarts before a long-GOP camera becomes decodable. Once a frame has been consumed or discarded for readiness, missing input retains the existing stall/reconnect policy. Prepared frames use the existing drop-oldest queue before detection; only Python-consumed frames advance the baseline, and reconnect readiness discards remain separate from detection. Each read carries the source-selected idle or recording threshold. Control output has a bounded write deadline so an abandoned parent cannot retain the camera session. Python continues to own recording lifecycle, sensitivity selection, reconnect/stall policy, and clip delivery to the existing pipeline.
+The existing RTSP source owns and supervises the helper for its selected main/substream. Motion does not depend on preview viewers. Eligible CPU H.264 inputs share the demuxer. Hardware decoding and nonshared profiles use a separate native input. A failed shared input detaches before opening the standalone worker. Hardware failure before the first frame stops the worker before one software retry. Once a frame has been consumed or discarded for readiness, missing input retains the existing stall/reconnect policy. Prepared frames use the existing drop-oldest queue before detection; only Python-consumed frames advance the baseline, and reconnect readiness discards remain separate from detection. Each read carries the source-selected idle or recording threshold. Control output has a bounded write deadline so an abandoned parent cannot retain the camera session. Python continues to own recording lifecycle, sensitivity selection, reconnect/stall policy, and clip delivery to the existing pipeline.
 
-The motion-only stage merged in https://github.com/lan17/homesec/pull/113 used independent inputs. Shared recording now uses the same pinned FFmpeg libraries for demuxing and muxing, as described below. Inspection uses the separate bounded native mode described below. Compatible recording, motion, WebRTC conversion, and HLS execution can still require FFmpeg CLI. Build and platform prerequisites are documented in [the operator notes](webrtc-preview.md#local-development-and-python-installations).
+The motion-only stage merged in https://github.com/lan17/homesec/pull/113 used independent inputs. Shared recording now uses the same pinned FFmpeg libraries for demuxing and muxing, as described below. Inspection uses the separate bounded native mode described below. The compatibility executors use the same pinned libraries for recording, motion, WebRTC conversion, and HLS output. Build and platform prerequisites are documented in [the operator notes](webrtc-preview.md#local-development-and-python-installations).
 
 ## Shared input and recording
 
@@ -73,7 +73,7 @@ The helper supports at most two selected stream URLs and two simultaneous record
 
 Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. A newly attached recording or preview waits for a complete keyframe rather than beginning midway through a GOP. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
 
-Native recording accepts the canonical MP4 copy profiles with H.264 and optional AAC-LC or AC-3 audio at stream timestamps. The shared input retains audio codec parameters when motion first opens the camera, so a recording can join that input and copy the original audio packets. The muxer reads AC-3 configuration from the compressed frames. Custom input/output flags, wall-clock timestamp profiles, other codecs or AAC extensions, and audio transcoding use the selected FFmpeg recording profile. Shared mode applies to eligible CPU sources. Hardware motion configurations retain a separate recording input. A native recording failure selects compatibility recording for subsequent clips with that profile. No new recording or motion settings are introduced.
+The recorder shares stream-clock H.264 copy profiles with optional AAC-LC or AC-3 audio when the camera is eligible. Separate native recorders handle the other negotiated profiles, including HEVC copy, additional audio copy formats, AAC conversion, and wall-clock timestamps. A shared writer failure selects the separate native input after ownership is resolved. The preflight-selected audio mode and clock are sent as typed settings. Wall-clock capture uses its own RTSP connection. Deprecated stream flags still select separate input ownership and have no effect on media arguments.
 
 The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packet queue, writes the MP4 trailer, flushes, and syncs the file. Only then does the worker atomically publish the final name without overwriting it and report successful finalization. Python requires that confirmation before clip callbacks on normal stop, health failure, or rotation. Lost startup/stop replies retain ownership of the uncertain recording ID; compatibility recording cannot start until the writer is confirmed closed or the owned helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
 
@@ -87,7 +87,7 @@ Eligible CPU H.264 sources share the selected native input for both existing pre
 
 Requested camera AAC, G.711 A-law/mu-law, or Opus audio becomes 48 kHz stereo Opus at 64 kbps with 20 ms frames. A video-only camera remains usable when audio is enabled. Source presentation timestamps are retained through both codecs, including Opus lookahead, and mapped to one wallclock before encoding. WebRTC sender reports therefore preserve the camera's audio/video offset rather than deriving synchronization from packet completion times.
 
-The preview worker owns its decoder, filters, and encoders independently of motion and recording. Its output queues hold eight complete video units and 64 Opus packets, drained fairly. The runtime holds at most one additional pending unit per track when media arrives ahead of its source presentation time; the existing event loop wakes at the earliest deadline and lets the other track progress independently. This preserves source offsets while keeping future timestamps out of WebRTC sender reports. Overflow fails preview instead of blocking recording. Native startup or later media failure requires an acknowledged `stop_preview` before starting the existing FFmpeg compatibility input through the same shared helper. Failed or lost detach acknowledgement prevents replacement. Compatibility selection stays pinned for that publisher's lifetime. Helpers advertise `native_preview` only in shared mode; older helpers receive the existing start payloads.
+The preview worker owns its decoder, filters, and encoders independently of motion and recording. Its output queues hold eight complete video units and 64 Opus packets, drained fairly. The runtime holds at most one additional pending unit per track when media arrives ahead of its source presentation time; the existing event loop wakes at the earliest deadline and lets the other track progress independently. This preserves source offsets while keeping future timestamps out of WebRTC sender reports. Overflow fails preview instead of blocking recording. After a shared preview failure, the helper acknowledges worker retirement before a successor opens a separate native input. The publisher remembers that selection for future viewers.
 
 Existing authorization leases, viewer budgets, recording-priority policy, and camera preflight refusal behavior apply. Preflight still conservatively probes separate camera sessions and may refuse concurrent preview even when native consumers could share one input. Unsupported video, hardware/custom settings, HLS, and push-to-talk keep their established paths, so shared ingestion does not guarantee a single session for every configuration.
 
@@ -152,16 +152,11 @@ helper. The public `ffmpeg` check key is retained and describes **inspection**
 readiness, not end-to-end execution readiness.
 
 Hardware reporting separates compiled features, usable device creation, actual
-decode through the requested backend, and requested encoder availability. A native
-hardware trial does not certify a different compatible executor. If compatible
-motion hardware fails before usable frames, it is stopped before one software
-retry; that camera worker remembers the failure. Failed software returns to the
+decode through the requested backend, and requested encoder availability. A hardware trial describes the tested operation. If native motion hardware fails before a usable frame, HomeSec stops that worker before one software retry and remembers the failure on that source. Failed software returns to the
 existing source retry policy, without cycling back to hardware. A process that
 cannot be reaped remains owned and blocks another input; cleanup failure is
 reported and a later stop can retry. Hardware readiness observes a complete-frame
-event without consuming or reordering the bounded frame queue. HLS retains its
-existing software plan fallback. Remaining media execution replacement belongs
-to ticket 195; final CLI dependency/package retirement belongs to ticket 196.
+event without consuming or reordering the bounded frame queue. HLS retains its native software fallback. Ticket 196 owns final executable and package retirement.
 
 ### Inspection compatibility evidence
 
@@ -173,25 +168,25 @@ webcam. Device and production evidence must be recorded separately.
 | Combination | Required evidence / current qualification |
 | --- | --- |
 | H.264 and HEVC MP4 video copy | Actual RTSP helper trials produce finalized nonempty media, including H.264/AAC and video-only HEVC; shared recorder eligibility remains narrower |
-| AAC, AC3, ALAC, EAC3, MP2, MP3 copy | All have linked-library media trials. Actual RTSP helper copy passed for AAC, RFC 4184 AC3, MPA payload-14 MP2/MP3, and MP2T payload-33 EAC3. MP2 layer-II headers and source-packet byte identity establish copy even when MP4 labels it MPEG/MP3. ALAC actual RTSP/RPC coverage remains pending |
+| AAC, AC3, ALAC, EAC3, MP2, MP3 copy | All have linked-library media trials. Actual RTSP helper copy passed for AAC, RFC 4184 AC3, MPA payload-14 MP2/MP3, MP2T payload-33 EAC3, and QuickTime RTP ALAC. ALAC preserved compressed packet bytes and variable frame durations. MP2 layer-II headers and packet byte identity establish copy when MP4 labels it MPEG/MP3 |
 | G.711 A-law/mu-law and Opus to AAC | Linked-library fixtures and actual RTSP helper AAC conversion passed for static payloads 8/0 and Opus at 48 kHz; missing components cannot select silence |
 | Silent/no-audio and invalid audio | Actual broken-audio → silent helper trial, header-only refusal, active writer cancellation, real write and trailer seek failure tests plus Python ordered-fallback checks |
 | Timestamp retry | Actual fake-RTSP packet-clock reset validates a successful baseline and lower-score wallclock retry; failed/no-improvement outcomes have typed-peer Python policy coverage, with real packet-fixture coverage still pending |
 | Independent overlap | Actual equal-URL three-session, successful media, late failure and empty-input checks passed. Empty input reaches PLAY, returns failed with role timeout, and disconnects before cleanup completion |
-| macOS ARM64 software and VideoToolbox | Actual linked capability exchange and five VideoToolbox-decoded webcam frames passed; local source flow below uses CPU |
+| macOS ARM64 software and VideoToolbox | Native VideoToolbox motion and HLS passed with synthetic RTSP. An earlier checkpoint decoded five webcam frames |
 | Linux VAAPI, CUDA/NVENC, QSV | GPU-free Linux arm64 static build, four hardware tests, camera-free capability exchange and missing-device refusal passed; actual GPU/device and x86_64 validation remain pending |
 | Live IPyCam | Earlier checkpoint: startup, single-candidate setup, motion, rotation, preview publisher coexistence, recovery/HLS and shutdown passed. Final source-freeze runs retained native recording/preview but used compatible motion after the existing three-second native first-observation deadline; seven children reaped per run and inspection launched no CLI. Eight final MP4s independently decoded and four stored copies matched. The final single-candidate setup attempt timed out in 9.283 s with cleanup, under its unchanged ten-second budget. No browser-viewer/audio/Linux-GPU parity claim |
 | Other camera codecs/custom execution flags | No universal codec claim; unsupported combinations remain explicit acceptance gaps |
 
-Caller wiring is implemented while these acceptance gaps remain open; the PR is
-still a draft and does not establish completed compatibility acceptance. The final
-stable `make check` passed 186 Rust, 1,705 Python and 325 UI tests, plus required
-static checks and builds. The final Linux arm64 actual-helper suite passed 16
-tests and its hardware suite passed four tests; capability exchanges with absent
-and incompatible CLI tools and static-link inspection passed. These results do
-not close the outstanding platform/device matrix. Compatible motion can still run during the local CPU
-flow when native startup misses its existing first-observation deadline; native
-inspection success does not remove that remaining execution dependency.
+Ticket 195 exercised a full application run on macOS with only the native
+helper on the application PATH. A synthetic H.264/G.711 camera triggered motion,
+produced H.264/AAC recordings during rotation and shutdown, and served rolling
+HLS concurrently. All three recordings decoded and matched their local-storage
+copies byte for byte. HLS output and camera sockets were cleaned up on shutdown.
+Chromium also decoded H.264 and received Opus over WebRTC while motion recording
+continued. Repeating the WebRTC run with a nonempty deprecated flag verified
+three separate RTSP connections for motion, recording, and preview. These runs
+completed with Postgres unavailable.
 
 ## Implementation Log
 - 2026-10-03: Leonidas authorized this architecture and staged implementation in a new PR. Inspected existing source, motion, recording, WebRTC, build, tests, and prior Notion tickets. Created branch codex/shared-rust-media from current main after verifying the WebRTC PR is merged. First milestone is native H.264 video-only preview ingestion; later milestones remain planned.

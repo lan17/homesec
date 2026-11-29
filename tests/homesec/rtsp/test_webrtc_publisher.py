@@ -23,7 +23,6 @@ from homesec.models.preview import (
     PreviewSessionRefusal,
     PreviewSessionRefusalReason,
 )
-from homesec.sources.rtsp.capabilities import RTSPTimeoutCapabilities
 from homesec.sources.rtsp.helper_client import HelperError
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
@@ -43,13 +42,13 @@ def helper(tmp_path: Path) -> tuple[Path, Path]:
     script.write_text(
         f"#!{sys.executable}\n"
         + """import json,sys,time,os
-# This executable boundary implements preview only, like an older installed helper.
+# This executable boundary implements standalone native preview.
 if "--motion" in sys.argv:
     sys.exit(2)
 peers = {}
 def reply(payload):
     print(json.dumps(payload), flush=True)
-reply({'event':'ready','video_port':20001,'audio_port':20003,'media_port':8189})
+reply({'event':'ready','media_port':8189,'native_preview':True})
 for raw in sys.stdin:
     command = json.loads(raw)
     now = time.monotonic()
@@ -108,7 +107,6 @@ def publisher(
         recording_policy="allow_during_recording" if concurrent else "stop_on_recording",
         rtsp_connect_timeout_s=0,
         rtsp_io_timeout_s=0,
-        timeout_capabilities=RTSPTimeoutCapabilities(),
     )
 
 
@@ -136,18 +134,13 @@ def test_viewers_share_one_media_reader_and_detach_independently(helper: tuple[P
         renewed = preview.renew(two.session_id, time.time() + 10)
         assert isinstance(renewed, PreviewSessionAction) and renewed.accepted
         assert preview.status().state == LivePublisherState.READY
-        args = next(command["ffmpeg_args"] for command in commands if command["command"] == "start")
-        assert args[args.index("-profile:v") + 1] == "baseline"
-        assert args[args.index("-bf") + 1] == "0"
-        # The input decoder must not queue future frames across decode threads.
-        input_args = args[: args.index("-i")]
-        assert input_args[input_args.index("-thread_type:v") + 1] == "slice"
-        assert "libopus" not in args  # No empty audio output for video-only cameras.
+        start = next(command for command in commands if command["command"] == "start")
+        assert start["preview_settings"] == {"video_codec": "h264", "audio_enabled": False}
     finally:
         preview.shutdown()
 
 
-def test_audio_rtp_transcodes_when_startup_discovered_audio(helper: tuple[Path, Path]) -> None:
+def test_native_audio_is_requested_when_startup_discovered_audio(helper: tuple[Path, Path]) -> None:
     # Given: The source's existing startup discovery identified camera audio
     preview = publisher(helper)
     preview.set_audio_available(True)
@@ -156,12 +149,10 @@ def test_audio_rtp_transcodes_when_startup_discovered_audio(helper: tuple[Path, 
         preview.ensure_active()
         commands = [json.loads(raw) for raw in helper[1].read_text().splitlines()]
 
-        # Then: One FFmpeg input sends browser-compatible H.264 and Opus loopback RTP
-        args = next(command["ffmpeg_args"] for command in commands if command["command"] == "start")
-        assert args.count("-i") == 1
-        assert "libopus" in args
-        assert "rtp://127.0.0.1:20001?pkt_size=1200" in args
-        assert "rtp://127.0.0.1:20003?pkt_size=1200" in args
+        # Then: One native camera input is configured for video and audio conversion.
+        start = next(command for command in commands if command["command"] == "start")
+        assert start["rtsp_url"] == "rtsp://user:private-password@camera/main"
+        assert start["preview_settings"] == {"video_codec": "h264", "audio_enabled": True}
     finally:
         preview.shutdown()
 
@@ -230,7 +221,7 @@ def test_native_rtsp_start_waits_for_camera_negotiation(helper: tuple[Path, Path
         ("h264", True, True),
     ],
 )
-def test_transcoding_or_enabled_audio_keeps_ffmpeg_input(
+def test_standalone_native_input_preserves_requested_media(
     helper: tuple[Path, Path],
     video_codec: Literal["h264", "copy"],
     audio_enabled: bool,
@@ -245,13 +236,13 @@ def test_transcoding_or_enabled_audio_keeps_ffmpeg_input(
         commands = [json.loads(raw) for raw in helper[1].read_text().splitlines()]
         start = next(command for command in commands if command["command"] == "start")
 
-        # Then: Existing FFmpeg video/audio selection is preserved without native ingest.
+        # Then: The native worker receives the configured mode and discovered track selection.
         assert not isinstance(result, LivePublisherStartRefusal)
-        assert "rtsp_url" not in start
-        args = start["ffmpeg_args"]
-        assert args.count("-i") == 1
-        assert args[args.index("-c:v") + 1] == ("copy" if video_codec == "copy" else "libx264")
-        assert ("libopus" in args) == (audio_enabled and audio_available)
+        assert start["rtsp_url"] == "rtsp://user:private-password@camera/main"
+        assert start["preview_settings"] == {
+            "video_codec": video_codec,
+            "audio_enabled": audio_enabled and audio_available,
+        }
     finally:
         preview.shutdown()
 
@@ -739,7 +730,7 @@ def test_frozen_helper_requests_and_shutdown_remain_bounded(tmp_path: Path) -> N
     helper.write_text(
         f"#!{sys.executable}\n"
         "import json,time\n"
-        "print(json.dumps({'event':'ready','video_port':20001,'audio_port':20003}),flush=True)\n"
+        "print(json.dumps({'event':'ready','media_port':8189,'native_preview':True}),flush=True)\n"
         "time.sleep(30)\n"
     )
     helper.chmod(0o700)

@@ -19,12 +19,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError
 from homesec.sources.rtsp.motion_input import MotionObservation
-from homesec.sources.rtsp.recorder import FfmpegRecorder, RecordingHandle
+from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import (
     RecordingProfile,
-    build_recording_profile_candidates,
+    RecordingTimestampMode,
 )
 from homesec.sources.rtsp.rust_motion import _MotionReply, _MotionSettings
+from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 from homesec.sources.rtsp.webrtc_publisher import (
     _HelperClient,
     _HelperMessage,
@@ -56,7 +57,6 @@ class _SharedRequest(BaseModel):
         "recording_status",
     ]
     rtsp_url: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
-    ffmpeg_args: list[str] | None = None
     preview_settings: _PreviewSettings | None = None
     session_id: str | None = Field(default=None, max_length=128)
     sdp: str | None = Field(default=None, max_length=48_000)
@@ -71,15 +71,13 @@ class _SharedRequest(BaseModel):
     threshold: float | None = Field(default=None, ge=0)
     recording_id: str | None = Field(default=None, min_length=1, max_length=128)
     output_path: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
-    audio_mode: Literal["copy", "none"] | None = None
+    audio_mode: Literal["copy", "aac", "none"] | None = None
+    timestamp_mode: RecordingTimestampMode | None = None
 
     @model_validator(mode="after")
     def require_fields(self) -> _SharedRequest:
-        if self.command == "start":
-            if (self.ffmpeg_args is None) == (self.rtsp_url is None):
-                raise ValueError("Preview startup requires exactly one input")
-            if self.ffmpeg_args is not None and not self.ffmpeg_args:
-                raise ValueError("Preview startup requires arguments")
+        if self.command == "start" and self.rtsp_url is None:
+            raise ValueError("Preview startup requires an RTSP input")
         if self.preview_settings is not None and (self.command != "start" or self.rtsp_url is None):
             raise ValueError("Native preview settings require an RTSP input")
         if self.command in ("start_motion", "start_recording") and not self.rtsp_url:
@@ -125,6 +123,7 @@ class _SharedReply(_HelperMessage):
     frame_available: bool = False
     recording_active: bool | None = None
     recording_finalized: bool = False
+    recording_clock_selection: bool = False
 
 
 class SharedMediaSession:
@@ -358,7 +357,7 @@ class _SharedPreviewClient:
         return self.helper.process
 
     def wait_ready(self, timeout_s: float) -> _HelperMessage:
-        if self.ready.video_port is None or self.ready.audio_port is None:
+        if self.ready.media_port is None:
             raise HelperError("Preview helper did not become ready")
         return self.ready
 
@@ -379,7 +378,7 @@ class _SharedPreviewClient:
             if self.owner._preview is not self:
                 return
             try:
-                response = self.helper.request("stop_preview", timeout_s=0.5)
+                response = self.helper.request("stop_preview", timeout_s=1.0)
             except HelperError:
                 if self.helper.process.poll() is not None:
                     self.owner._preview = None
@@ -395,11 +394,13 @@ class _SharedPreviewClient:
 class _NativeRecordingHandle:
     def __init__(
         self,
-        owner: SharedRecorder,
+        owner: NativeRecorder,
+        session: SharedMediaSession,
         helper: HelperClient[_SharedRequest, _SharedReply],
         recording_id: str,
     ) -> None:
         self.owner = owner
+        self.session = session
         self.helper = helper
         self.recording_id = recording_id
         self.exit_code: int | None = None
@@ -414,24 +415,24 @@ class _NativeRecordingHandle:
         return self.exit_code if self.exit_code is not None else self.helper.process.poll()
 
 
-class SharedRecorder:
-    """Copy eligible streams in Rust; keep negotiated FFmpeg behavior otherwise."""
+class NativeRecorder:
+    """Use the camera's shared input when eligible, or own one input per clip."""
 
     def __init__(
         self,
         *,
-        session: SharedMediaSession,
-        fallback: FfmpegRecorder,
+        session: SharedMediaSession | None,
+        helper_path: str,
         connect_timeout_s: float,
         io_timeout_s: float,
     ) -> None:
         self._session = session
-        self._fallback = fallback
-        self._connect_timeout_s = connect_timeout_s
-        self._io_timeout_s = io_timeout_s
+        self._helper_path = helper_path
+        self._connect_timeout_s = bounded_rtsp_timeout(connect_timeout_s)
+        self._io_timeout_s = bounded_rtsp_timeout(io_timeout_s)
         self._profile: RecordingProfile | None = None
-        self._eligible = False
-        self._native_failed = False
+        self._shareable = False
+        self._shared_failed = False
         self._codecs: tuple[str | None, str | None] | None = None
         self._uncertain: dict[str, _NativeRecordingHandle] = {}
 
@@ -442,146 +443,151 @@ class SharedRecorder:
         video_codec: str | None,
         audio_codec: str | None,
     ) -> None:
-        self._fallback.configure_profile(profile)
         codecs = (video_codec, audio_codec)
         if self._profile != profile or self._codecs != codecs:
-            self._native_failed = False
+            self._shared_failed = False
         self._codecs = codecs
         self._profile = profile
-        canonical_profiles = build_recording_profile_candidates(
-            input_url=profile.input_url,
-            audio_codec=audio_codec,
-        )
-        self._eligible = (
+        self._shareable = (
             video_codec == "h264"
-            and not profile.ffmpeg_input_args
+            and profile.timestamp_mode == "stream"
             and profile.audio_mode in ("copy", "none")
-            and (profile.audio_mode == "none" or audio_codec in (None, "aac", "ac3"))
-            and profile in canonical_profiles
+            and (profile.audio_mode == "none" or audio_codec in ("aac", "ac3"))
         )
 
     def start(self, output_file: Path, stderr_log: Path) -> RecordingHandle | None:
-        if not self._resolve_uncertain():
-            return None
         profile = self._profile
-        attempted_native = False
-        if self._eligible and not self._native_failed and profile is not None:
-            attempted_native = True
-            helper: HelperClient[_SharedRequest, _SharedReply] | None = None
-            recording_id = str(uuid.uuid4())
-            try:
-                helper, _ = self._session._client()
-                response = helper.request(
-                    "start_recording",
-                    timeout_s=max(2.0, self._connect_timeout_s + self._io_timeout_s + 1.0),
-                    recording_id=recording_id,
-                    rtsp_url=profile.input_url,
-                    output_path=str(output_file.absolute()),
-                    audio_mode=profile.audio_mode,
-                    connect_timeout_s=self._connect_timeout_s,
-                    io_timeout_s=self._io_timeout_s,
-                )
-                if response.ok and response.recording_active is True:
-                    return _NativeRecordingHandle(self, helper, recording_id)
-            except (OSError, HelperError):
-                pass
-            self._native_failed = True
-            if helper is not None:
-                # A lost startup reply may still have allocated a writer.
-                try:
-                    cleanup = helper.request(
-                        "stop_recording", recording_id=recording_id, timeout_s=2.0
-                    )
-                    if (
-                        cleanup.recording_active is False
-                        and cleanup.ok
-                        and cleanup.recording_finalized
-                    ):
-                        completed = _NativeRecordingHandle(self, helper, recording_id)
-                        completed.finalized = True
-                        completed.exit_code = 0
-                        return completed
-                    if cleanup.recording_active is not False:
-                        self._uncertain[recording_id] = _NativeRecordingHandle(
-                            self, helper, recording_id
-                        )
-                        self._resolve_uncertain()
-                        return None
-                except HelperError:
-                    if helper.process.poll() is None:
-                        self._uncertain[recording_id] = _NativeRecordingHandle(
-                            self, helper, recording_id
-                        )
-                        self._resolve_uncertain()
-                        return None
-        # Orderly helper teardown can publish a final clip despite a lost reply.
-        # Preserve that clip for replay, including retries after native failure.
-        if output_file.exists() or output_file.is_symlink():
+        if profile is None or not self._resolve_uncertain():
+            return None
+        if self._output_exists(output_file):
+            return None
+        if self._session is not None and self._shareable and not self._shared_failed:
+            handle, retryable = self._start_on(self._session, profile, output_file)
+            if handle is not None:
+                return handle
+            self._shared_failed = True
+            if not retryable or self._output_exists(output_file):
+                return None
+            logger.info(
+                "Using separate native recording input",
+                extra={"event_type": "recording_backend_fallback", "reason": "shared_unavailable"},
+            )
+        session = SharedMediaSession(helper_path=self._helper_path, preview_config=None)
+        handle, _ = self._start_on(session, profile, output_file)
+        return handle
+
+    @staticmethod
+    def _output_exists(output_file: Path) -> bool:
+        partial = output_file.with_name(output_file.name + ".partial")
+        if any(path.exists() or path.is_symlink() for path in (output_file, partial)):
             logger.warning(
                 "Recording output already exists; retrying requires a new path",
                 extra={"recording_id": output_file.name},
             )
-            return None
-        if attempted_native:
-            logger.info(
-                "Using compatible FFmpeg recording",
-                extra={"event_type": "recording_backend_fallback", "reason": "native_unavailable"},
+            return True
+        return False
+
+    def _start_on(
+        self, session: SharedMediaSession, profile: RecordingProfile, output_file: Path
+    ) -> tuple[_NativeRecordingHandle | None, bool]:
+        try:
+            helper, ready = session._client()
+        except (OSError, HelperError):
+            return None, True
+        handle = _NativeRecordingHandle(self, session, helper, str(uuid.uuid4()))
+        if profile.timestamp_mode == "wallclock" and not ready.recording_clock_selection:
+            self._settle(handle, False)
+            return None, False
+        try:
+            response = helper.request(
+                "start_recording",
+                timeout_s=self._connect_timeout_s + self._io_timeout_s + 1.0,
+                recording_id=handle.recording_id,
+                rtsp_url=profile.input_url,
+                output_path=str(output_file.absolute()),
+                audio_mode=profile.audio_mode,
+                timestamp_mode=profile.timestamp_mode,
+                connect_timeout_s=self._connect_timeout_s,
+                io_timeout_s=self._io_timeout_s,
             )
-        return self._fallback.start(output_file, stderr_log)
+            if response.ok and response.recording_active is True:
+                return handle, False
+        except HelperError:
+            pass
+        # A lost startup reply may still have allocated or finalized a writer.
+        closed, finalized = self._request_stop(handle, timeout_s=2.0)
+        if not closed:
+            self._uncertain[handle.recording_id] = handle
+            self._resolve_uncertain()
+            return None, False
+        self._settle(handle, finalized)
+        return (handle, False) if finalized else (None, True)
+
+    @staticmethod
+    def _request_stop(handle: _NativeRecordingHandle, *, timeout_s: float) -> tuple[bool, bool]:
+        try:
+            response = handle.helper.request(
+                "stop_recording", recording_id=handle.recording_id, timeout_s=timeout_s
+            )
+        except HelperError:
+            return handle.helper.process.poll() is not None, False
+        closed = response.recording_active is False
+        return closed, closed and response.ok and response.recording_finalized
+
+    def _settle(self, handle: _NativeRecordingHandle, finalized: bool) -> None:
+        handle.exit_code = 0 if finalized else 1
+        handle.finalized = finalized
+        if handle.session is not self._session and not handle.session._retire(handle.helper):
+            self._uncertain[handle.recording_id] = handle
 
     def _resolve_uncertain(self) -> bool:
         for recording_id, handle in tuple(self._uncertain.items()):
-            if handle.helper.process.poll() is None and not self._session._retire(handle.helper):
+            if not handle.session._retire(handle.helper):
                 return False
-            handle.exit_code = 1
-            handle.finalized = False
+            if handle.finalized is None:
+                handle.exit_code = 1
+                handle.finalized = False
             self._uncertain.pop(recording_id, None)
         return True
 
-    def stop(self, proc: RecordingHandle, output_file: Path | None) -> bool | None:
-        if not isinstance(proc, _NativeRecordingHandle):
-            self._fallback.stop(proc, output_file)
-            return None
-        if proc.owner is not self:
+    def shutdown(self) -> None:
+        if not self._resolve_uncertain():
+            raise HelperError("Recording owner teardown was not confirmed")
+
+    def _check_handle(self, handle: RecordingHandle) -> _NativeRecordingHandle:
+        if not isinstance(handle, _NativeRecordingHandle) or handle.owner is not self:
             raise TypeError("Recording handle belongs to another recorder")
-        if proc.finalized is not None:
-            return proc.finalized
-        try:
-            response = proc.helper.request(
-                "stop_recording",
-                recording_id=proc.recording_id,
-                timeout_s=5.0,
-            )
-            closed = response.recording_active is False
-            finalized = closed and response.ok and response.recording_finalized
-        except HelperError:
-            closed = proc.helper.process.poll() is not None
-            finalized = False
-        if not closed:
-            self._uncertain[proc.recording_id] = proc
-            closed = self._resolve_uncertain()
-        proc.exit_code = 0 if finalized else 1
+        return handle
+
+    def stop(self, proc: RecordingHandle, output_file: Path | None) -> bool:
+        handle = self._check_handle(proc)
+        if handle.finalized is not None:
+            return handle.finalized
+        closed, finalized = self._request_stop(handle, timeout_s=5.0)
         if closed:
-            proc.finalized = finalized
-        if not finalized:
-            self._native_failed = True
+            self._settle(handle, finalized)
+        else:
+            handle.exit_code = 1
+            self._uncertain[handle.recording_id] = handle
+            self._resolve_uncertain()
+        if not finalized and handle.session is self._session:
+            self._shared_failed = True
         return finalized
 
     def is_alive(self, proc: RecordingHandle) -> bool:
-        if not isinstance(proc, _NativeRecordingHandle):
-            return self._fallback.is_alive(proc)
-        if proc.owner is not self:
-            raise TypeError("Recording handle belongs to another recorder")
-        if proc.returncode is not None:
-            if proc.returncode != 0:
-                self._native_failed = True
-            return False
-        try:
-            response = proc.helper.request("recording_status", recording_id=proc.recording_id)
-            active = response.ok and response.recording_active is True
-        except HelperError:
+        handle = self._check_handle(proc)
+        if handle.returncode is not None:
             active = False
-        if not active:
-            proc.exit_code = 1
-            self._native_failed = True
+        else:
+            try:
+                response = handle.helper.request(
+                    "recording_status", recording_id=handle.recording_id
+                )
+                active = response.ok and response.recording_active is True
+            except HelperError:
+                active = False
+        if not active and handle.returncode != 0:
+            handle.exit_code = 1
+            if handle.session is self._session:
+                self._shared_failed = True
         return active
