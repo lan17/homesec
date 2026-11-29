@@ -49,10 +49,11 @@ class ThreadedClipSource(ClipSource, ABC):
             return
 
         self._stop_event.set()
-        self._on_stop()
-
-        if thread.is_alive():
-            thread.join(timeout=timeout or self._stop_timeout())
+        try:
+            self._on_stop()
+        finally:
+            if thread.is_alive():
+                thread.join(timeout=timeout or self._stop_timeout())
 
         if self._thread is thread:
             self._thread = None

@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from queue import Queue
+from threading import Event, Thread, current_thread
 from unittest.mock import patch
 
 import numpy as np
@@ -31,6 +33,7 @@ from homesec.sources.rtsp.core import RTSPRunState, RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
 from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig
+from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
     LivePublisherStartRefusal,
@@ -2521,6 +2524,66 @@ def test_probe_stream_info_handles_missing_helper(tmp_path: Path) -> None:
     info = source._probe_stream_info(source.rtsp_url)
     # Then: it cannot silently select another local media implementation
     assert info is None
+
+
+@pytest.mark.asyncio
+async def test_source_shutdown_joins_worker_when_inspection_cancellation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A running source with a cancellation failure at the inspection boundary.
+    source = RTSPSource(
+        _make_config(tmp_path),
+        camera_name="cam",
+        frame_pipeline=FakeFramePipeline(),
+        recorder=FakeRecorder(),
+    )
+    workers: Queue[Thread] = Queue()
+    release_worker = Event()
+    calls: list[str] = []
+    failure = InspectionFailure("cleanup_failed", terminal=True)
+
+    def run_worker() -> None:
+        workers.put(current_thread())
+        release_worker.wait(timeout=5)
+
+    def cancel_startup() -> None:
+        calls.append("cancel startup inspection")
+        raise failure
+
+    recovery = InspectionGroup(total_timeout_s=1)
+    monkeypatch.setattr(recovery, "cancel", lambda: calls.append("cancel recovery inspection"))
+    monkeypatch.setattr(source, "_recovery_inspection", recovery)
+    monkeypatch.setattr(source._preflight, "cancel", cancel_startup)
+    monkeypatch.setattr(source, "_run", run_worker)
+    await source.start()
+    worker = workers.get(timeout=2)
+    join = worker.join
+    join_timeouts: list[float | None] = []
+
+    def join_worker(timeout: float | None = None) -> None:
+        calls.append("join source worker")
+        join_timeouts.append(timeout)
+        release_worker.set()
+        join(timeout)
+
+    monkeypatch.setattr(worker, "join", join_worker)
+    try:
+        # When: The runtime shuts down the source with an explicit join budget.
+        with pytest.raises(InspectionFailure) as raised:
+            await source.shutdown(timeout=1.25)
+
+        # Then: The original error is reported after both cancellations and the bounded join.
+        assert raised.value is failure
+        assert calls == [
+            "cancel startup inspection",
+            "cancel recovery inspection",
+            "join source worker",
+        ]
+        assert join_timeouts == [1.25]
+        assert not worker.is_alive()
+    finally:
+        release_worker.set()
+        join(timeout=2)
 
 
 @pytest.mark.asyncio

@@ -845,11 +845,13 @@ class RTSPSource(ThreadedClipSource):
 
     def _on_stop(self) -> None:
         logger.info("Stopping RTSPSource...")
-        self._preflight.cancel()
-        with self._recovery_inspection_lock:
-            inspection = self._recovery_inspection
-        if inspection is not None:
-            inspection.cancel()
+        try:
+            self._preflight.cancel()
+        finally:
+            with self._recovery_inspection_lock:
+                inspection = self._recovery_inspection
+            if inspection is not None:
+                inspection.cancel()
 
     def _on_stopped(self) -> None:
         logger.info("RTSPSource stopped")
