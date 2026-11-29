@@ -31,6 +31,21 @@ Two additional actual-code characterizations checked validation-only setup throu
 
 [Maintained spec](../openspec/specs/analysis-alerts/spec.md). S rows retain the source/test-attribution limit in the legend.
 
+### Native clip preparation implementation evidence
+
+| Scenario | Executed verification |
+| --- | --- |
+| Indexed sampling, orientation, timestamps, and failed reads | Native reader and model/provider boundary tests on twelve content-hashed clips. Editable Mac ARM64, audited Linux ARM64, and emulated Linux x86-64 installations met the frozen limits on all 43 selected images. [Corpus](../tests/homesec/fixtures/clip_preparation/README.md) · [Reader tests](../tests/homesec/test_native_clip_preparation.py) |
+| YOLO decision, sampled-frame count, and early exit | Existing Python model execution with fixed weights and MPS on all twelve clips matched classes, confidence, and sampled-frame counts. Called the real model boundary and separately verified early exit with a fake model. [Detector tests](../tests/homesec/test_yolo_filter.py) · [Performance evidence](../tests/homesec/fixtures/clip_preparation/PERFORMANCE.md) |
+| OpenAI payload and skipped analysis | Spawned preparation with intercepted provider HTTP, including JPEG quality, failed-sample skips, and cancellation. Pipeline tests exercised non-trigger, `never`, filter failure, fallback, and upload overlap with local test doubles. [Provider tests](../tests/homesec/test_openai_vlm.py) · [Pipeline tests](../tests/homesec/test_pipeline.py) |
+| Cancellation and crash containment | Real spawned workers exercised waiting, queued and running cancellation, generation retirement after abrupt worker death, repeated resource cleanup, and runtime group stop. Cooperative cancellation waits for running native or inference calls to return. [Worker tests](../tests/homesec/test_clip_workers.py) · [Operational limits](clip-preparation.md) |
+| Installed native package | Audited wheels built from the sdist ran on CPython 3.10–3.14 across Mac ARM64, Linux ARM64, and emulated Linux x86-64. Both OpenCV/PyTorch import orders, H.264/HEVC decode with an empty `PATH`, native configuration, and static media linkage passed. [Package workflow](../.github/workflows/native-package.yml) |
+| Replacement FFmpeg relink | In a scratch Mac ARM64 build, rebuilt the verified FFmpeg 8.1.3 `libavutil` with a version marker and relinked the extension from the sdist with the original configure flags. The marker appeared in the loaded extension and the H.264 fixture's BGR and JPEG hashes matched. Public recipient materials still need separate verification. [Component notice](../native/clip_preparation/NOTICE.md) |
+| Local recording and upload continue under analysis faults | On the Mac, synthetic IPyCam supplied video-only H.264 to the normal RTSP source and clip pipeline with an in-memory repository and temporary local storage. Baseline and fault runs each produced three 91-frame rotations plus a playable shutdown clip. Each upload matched the source SHA-256 and adjacent decoded boundary frames matched. Native preparation ran, cancelled, and crashed during capture, then recovered in a fresh worker. A separate synthetic MediaMTX run verified strictly decoded H.264 and AAC with nonzero PCM and the same upload and boundary continuity results. |
+
+The full Mac `make check` passed strict typing, lint, lockfile validation,
+the Rust checks, 1,801 Python tests, and 325 UI tests. Database-backed tests
+used an approved disposable loopback Postgres 16 instance with tmpfs storage.
 
 ### Clip processing stage ordering
 

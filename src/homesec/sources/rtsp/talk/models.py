@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from homesec._compat import StrEnum
 from homesec.sources.rtsp.talk.rtsp_auth import RTSPCredentials
 
 

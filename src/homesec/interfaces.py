@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from homesec.models.enums import ClipStatus
 
@@ -327,6 +327,14 @@ class ObjectFilter(Shutdownable, ABC):
         raise NotImplementedError
 
 
+@runtime_checkable
+class WorkerCapacityConfigurable(Protocol):
+    """Optional capability for a plugin that owns an analysis worker pool."""
+
+    def configure_workers(self, limit: int) -> None:
+        """Set the capacity before admitting analysis jobs."""
+
+
 class VLMAnalyzer(Shutdownable, ABC):
     """Plugin interface for VLM-based clip analysis."""
 
@@ -340,7 +348,7 @@ class VLMAnalyzer(Shutdownable, ABC):
         - MUST be async (use asyncio.to_thread or run_in_executor for blocking code)
         - Local models: manage ProcessPoolExecutor internally
         - API-based: use async HTTP clients (aiohttp, httpx)
-        - If managing a worker pool, use concurrency settings from the plugin's config model
+        - An owned worker pool can opt into runtime capacity through WorkerCapacityConfigurable
         - Should use filter_result to focus analysis (e.g., detected person at timestamp X)
 
         Returns:

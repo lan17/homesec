@@ -1,0 +1,23 @@
+[package]
+name = "homesec-clip-preparation"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+name = "_native_media"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+ffmpeg-next = { version = "=9.0.0", default-features = false, features = ["codec", "format", "software-scaling", "static"] }
+jpeg-encoder = "=0.7.1"
+libc = "0.2"
+pyo3 = { version = "=0.28.2", features = ["abi3-py310"] }
+
+[build-dependencies]
+pyo3-build-config = "=0.28.2"

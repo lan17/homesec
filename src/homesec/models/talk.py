@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from homesec._compat import StrEnum
 from homesec.talk.backend_ids import sanitize_talk_backend_id, sanitize_talk_backend_reason
 
 

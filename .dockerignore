@@ -23,6 +23,7 @@ env
 dist
 build
 native/webrtc/target
+native/clip_preparation/target
 
 # IDE
 .idea

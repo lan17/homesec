@@ -7,8 +7,9 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from enum import StrEnum
+from datetime import datetime, timedelta, timezone
+
+from homesec._compat import StrEnum
 
 TOKEN_VERSION = "v1"
 TOKEN_SCOPE = "camera_preview"
@@ -47,7 +48,7 @@ def issue_camera_preview_token(
     now: datetime | None = None,
 ) -> tuple[str, datetime]:
     """Issue a signed short-lived token for camera preview playback."""
-    issued_at = now or datetime.now(UTC)
+    issued_at = now or datetime.now(timezone.utc)
     expiry_ts = int((issued_at + timedelta(seconds=ttl_s)).timestamp())
     payload = PreviewTokenPayload(
         camera_name=camera_name,
@@ -69,7 +70,7 @@ def issue_camera_preview_token(
     signing_input = _signing_input(payload_segment)
     signature = _base64url_encode(_sign(api_key, signing_input))
     token = f"{TOKEN_VERSION}.{payload_segment}.{signature}"
-    return token, datetime.fromtimestamp(expiry_ts, UTC)
+    return token, datetime.fromtimestamp(expiry_ts, timezone.utc)
 
 
 def validate_camera_preview_token(
@@ -107,7 +108,7 @@ def validate_camera_preview_token(
             "Token camera name is invalid",
         )
 
-    now_ts = int((now or datetime.now(UTC)).timestamp())
+    now_ts = int((now or datetime.now(timezone.utc)).timestamp())
     if payload.exp <= now_ts:
         raise PreviewTokenError(PreviewTokenErrorCode.EXPIRED, "Token has expired")
     return payload

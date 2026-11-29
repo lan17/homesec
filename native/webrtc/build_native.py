@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Literal, TextIO
@@ -36,6 +36,18 @@ class NativeDependency:
         return f"{self.name.lower()}-{self.version}"
 
 
+def _ffmpeg_library_artifacts(*libraries: str) -> tuple[str, ...]:
+    return tuple(
+        path
+        for library in libraries
+        for path in (
+            f"lib/lib{library}.a",
+            f"lib/pkgconfig/lib{library}.pc",
+            f"include/lib{library}/{library}.h",
+        )
+    )
+
+
 FFMPEG = NativeDependency(
     name="FFmpeg",
     version="8.1.3",
@@ -46,16 +58,44 @@ FFMPEG = NativeDependency(
         "bin/ffmpeg",
         "COPYING.LGPLv2.1",
         "COPYING.GPLv3",
-        *(
-            path
-            for library in ("avcodec", "avformat", "avfilter", "avutil", "swscale", "swresample")
-            for path in (
-                f"lib/lib{library}.a",
-                f"lib/pkgconfig/lib{library}.pc",
-                f"include/lib{library}/{library}.h",
-            )
+        *_ffmpeg_library_artifacts(
+            "avcodec", "avformat", "avfilter", "avutil", "swscale", "swresample"
         ),
     ),
+)
+FFMPEG_PREPARATION = replace(
+    FFMPEG,
+    required=(
+        "COPYING.LGPLv2.1",
+        *_ffmpeg_library_artifacts("avcodec", "avformat", "avutil", "swscale"),
+    ),
+)
+FFMPEG_PREPARATION_CONFIGURE = (
+    "--disable-everything",
+    "--disable-autodetect",
+    "--disable-network",
+    "--disable-shared",
+    "--enable-static",
+    "--enable-pic",
+    "--disable-doc",
+    "--disable-debug",
+    "--disable-programs",
+    "--disable-avdevice",
+    "--disable-avfilter",
+    "--disable-swresample",
+    "--disable-muxers",
+    "--disable-encoders",
+    "--disable-hwaccels",
+    "--disable-gpl",
+    "--disable-version3",
+    "--disable-nonfree",
+    "--pkg-config-flags=--static",
+    # Local and uploaded clips can contain more than the camera codecs. The
+    # reader owns a separate guard against demuxers opening external files.
+    "--enable-decoders",
+    "--enable-demuxers",
+    "--enable-parsers",
+    "--enable-protocol=file",
 )
 FFMPEG_CONFIGURE = (
     "--disable-everything",
@@ -384,20 +424,28 @@ def private_environment(
     opencv_version: str | None = None,
     *,
     encoders: tuple[Path, ...] = (),
+    preparation: bool = False,
 ) -> dict[str, str]:
     environment = {
         key: value
         for key, value in os.environ.items()
         if key not in ("FFMPEG_DIR", "OpenCV_DIR", "CMAKE_PREFIX_PATH", "CMAKE_MODULE_PATH")
         and "PKG_CONFIG" not in key
-        and not key.startswith(("BINDGEN_EXTRA_CLANG_ARGS", "OPENCV_", "HOMESEC_OPENCV_"))
+        and not key.startswith(
+            ("BINDGEN_EXTRA_CLANG_ARGS", "OPENCV_", "HOMESEC_OPENCV_", "HOMESEC_FFMPEG_")
+        )
     }
     search_paths = os.pathsep.join(str(prefix / "lib/pkgconfig") for prefix in (ffmpeg, *encoders))
     environment["PKG_CONFIG_PATH"] = search_paths
     environment["PKG_CONFIG_LIBDIR"] = search_paths
-    # The parity oracle needs the same FFmpeg build; recording and other
-    # fixtures retain the full system CLI through the unchanged PATH.
-    environment["HOMESEC_FFMPEG_REFERENCE"] = str(ffmpeg / "bin/ffmpeg")
+    if preparation:
+        environment["HOMESEC_FFMPEG_PROFILE"] = "preparation"
+        for key in ("C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "CPATH", "LIBRARY_PATH"):
+            environment.pop(key, None)
+    else:
+        # The camera parity oracle uses the bundled CLI; other fixtures retain
+        # the full system CLI through the unchanged PATH.
+        environment["HOMESEC_FFMPEG_REFERENCE"] = str(ffmpeg / "bin/ffmpeg")
     environment["HOMESEC_FFMPEG_PREFIX"] = str(ffmpeg)
     environment["HOMESEC_NATIVE_BUILD_ID"] = ffmpeg.name
     if opencv is not None:
@@ -428,8 +476,10 @@ def build_ffmpeg(
     log: TextIO,
     *,
     encoders: tuple[Path, ...] = (),
+    preparation: bool = False,
 ) -> None:
-    patch_ffmpeg_rtsp(source)
+    if not preparation:
+        patch_ffmpeg_rtsp(source)
     for command in (
         ["./configure", f"--prefix={prefix}", *options],
         ["make", f"-j{jobs}"],
@@ -438,13 +488,14 @@ def build_ffmpeg(
         subprocess.run(
             command,
             cwd=source,
-            env=private_environment(prefix, encoders=encoders),
+            env=private_environment(prefix, encoders=encoders, preparation=preparation),
             stdout=log,
             stderr=log,
             check=True,
         )
-    for license_name in ("COPYING.LGPLv2.1", "COPYING.GPLv3"):
-        shutil.copyfile(source / license_name, prefix / license_name)
+    shutil.copyfile(source / "COPYING.LGPLv2.1", prefix / "COPYING.LGPLv2.1")
+    if not preparation:
+        shutil.copyfile(source / "COPYING.GPLv3", prefix / "COPYING.GPLv3")
 
 
 def build_x264(
@@ -763,26 +814,47 @@ def ensure_dependency(
     return prefix
 
 
-def ensure_ffmpeg(jobs: int, encoders: tuple[Path, ...]) -> Path:
-    options = FFMPEG_CONFIGURE + (
-        FFMPEG_LINUX_CONFIGURE if platform.system() == "Linux" else FFMPEG_DARWIN_CONFIGURE
-    )
-    if platform.machine().lower() in ("x86_64", "amd64", "i386", "i686") and not shutil.which(
-        "nasm"
-    ):
+def ensure_ffmpeg(jobs: int, encoders: tuple[Path, ...] = (), *, preparation: bool = False) -> Path:
+    options: tuple[str, ...]
+    machine = platform.machine().lower()
+    if preparation:
+        if encoders:
+            raise RuntimeError("The clip preparation profile does not use external media libraries")
+        dependency = FFMPEG_PREPARATION
+        options = FFMPEG_PREPARATION_CONFIGURE
+        if machine in ("arm64", "aarch64"):
+            # ARM assembly uses different color conversion rounding from OpenCV.
+            # FFmpeg's scalar conversion preserves the existing model inputs.
+            options += ("--disable-asm",)
+    else:
+        dependency = FFMPEG
+        options = FFMPEG_CONFIGURE + (
+            FFMPEG_LINUX_CONFIGURE if platform.system() == "Linux" else FFMPEG_DARWIN_CONFIGURE
+        )
+    if machine in ("x86_64", "amd64", "i386", "i686") and not shutil.which("nasm"):
         options += ("--disable-x86asm",)
     return ensure_dependency(
-        FFMPEG,
+        dependency,
         jobs,
         options,
-        partial(build_ffmpeg, encoders=encoders),
+        partial(build_ffmpeg, encoders=encoders, preparation=preparation),
         dependencies=encoders,
     )
+
+
+def preparation_environment(jobs: int | None = None) -> dict[str, str]:
+    """Build private clip preparation libraries and return their pre-Cargo environment."""
+    jobs = available_jobs() if jobs is None else jobs
+    if jobs < 1:
+        raise ValueError("Native build jobs must be positive")
+    ffmpeg = ensure_ffmpeg(jobs, preparation=True)
+    return private_environment(ffmpeg, preparation=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=available_jobs())
+    parser.add_argument("--profile", choices=("camera", "preparation"), default="camera")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.jobs < 1:
@@ -793,6 +865,8 @@ def main() -> int:
     if not command:
         parser.error("provide a Cargo command after --")
     try:
+        if args.profile == "preparation":
+            return subprocess.call(command, env=preparation_environment(args.jobs))
         cargo = command[0] if Path(command[0]).name == "cargo" else os.environ.get("CARGO", "cargo")
         opencv_pin = native_dependency("OpenCV", cargo)
         x264_pin = native_dependency("x264", cargo)

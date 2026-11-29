@@ -82,7 +82,9 @@ class RuntimeAssembler:
                 logger.info("VLM run_mode=never; runtime will use disabled analyzer")
                 vlm_plugin = DisabledVLMAnalyzer()
             else:
-                vlm_plugin = load_analyzer(config.vlm)
+                vlm_plugin = load_analyzer(
+                    config.vlm, worker_capacity=config.concurrency.vlm_workers
+                )
             alert_policy = self._alert_policy_factory(config)
 
             sources, sources_by_camera = self._source_factory(config)

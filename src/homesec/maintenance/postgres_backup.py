@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -195,7 +195,7 @@ def _copy_ssl_query_env(query: Mapping[str, Sequence[str]], env: dict[str, str])
 
 
 def _now_utc() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 class PostgresBackupManager:
@@ -367,7 +367,7 @@ class PostgresBackupManager:
             if existing is not None:
                 if existing.status == "running":
                     stat = artifact.stat()
-                    completed_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+                    completed_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
                     existing.completed_at = completed_at
                     existing.status = "success"
                     existing.local_path = str(artifact)
@@ -378,7 +378,7 @@ class PostgresBackupManager:
                         )
                 continue
             stat = artifact.stat()
-            completed_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+            completed_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
             upload_enabled = self.enabled and self._backup_config.upload.enabled
             self._manifest.records.append(
                 _ManifestRecord(

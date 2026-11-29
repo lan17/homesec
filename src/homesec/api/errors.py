@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from enum import StrEnum
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, status
@@ -13,6 +12,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
+
+from homesec._compat import StrEnum
 
 logger = logging.getLogger(__name__)
 

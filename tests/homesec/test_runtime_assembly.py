@@ -22,6 +22,7 @@ from homesec.models.vlm import AnalysisResult, VLMConfig
 from homesec.notifiers.multiplex import NotifierEntry
 from homesec.plugins.analyzers.openai import OpenAIConfig
 from homesec.plugins.filters.yolo import YoloFilterConfig
+from homesec.plugins.registry import PluginType
 from homesec.plugins.storage.dropbox import DropboxStorageConfig
 from homesec.runtime.assembly import RuntimeAssembler
 from homesec.runtime.models import RuntimeBundle
@@ -230,7 +231,8 @@ async def test_runtime_assembly_cleans_filter_and_notifier_when_analyzer_build_f
 
     monkeypatch.setattr("homesec.runtime.assembly.load_filter", lambda _cfg: filter_plugin)
 
-    def _raise_analyzer_error(_: object) -> object:
+    def _raise_analyzer_error(_: object, *, worker_capacity: int | None = None) -> object:
+        assert worker_capacity == config.concurrency.vlm_workers
         raise RuntimeError("analyzer build failed")
 
     monkeypatch.setattr("homesec.runtime.assembly.load_analyzer", _raise_analyzer_error)
@@ -242,6 +244,47 @@ async def test_runtime_assembly_cleans_filter_and_notifier_when_analyzer_build_f
     # Then: Created components are shut down during partial-build cleanup
     assert notifier.shutdown_called is True
     assert filter_plugin.shutdown_called is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opts_in", [True, False])
+async def test_runtime_assembly_passes_capacity_through_optional_analyzer_capability(
+    monkeypatch: pytest.MonkeyPatch, opts_in: bool
+) -> None:
+    # Given: An analyzer at the registry boundary and explicit runtime VLM capacity.
+    config = _make_config()
+    config.concurrency.vlm_workers = 3
+    capacities: list[int] = []
+
+    class ConfigurableAnalyzer(_StubVLM):
+        def configure_workers(self, limit: int) -> None:
+            capacities.append(limit)
+
+    analyzer = ConfigurableAnalyzer() if opts_in else _StubVLM()
+
+    def create_analyzer(kind: PluginType, backend: str, settings: object) -> _StubVLM:
+        assert kind is PluginType.ANALYZER
+        assert backend == config.vlm.backend
+        assert settings is config.vlm.config
+        return analyzer
+
+    monkeypatch.setattr("homesec.plugins.analyzers.load_plugin", create_analyzer)
+    monkeypatch.setattr("homesec.runtime.assembly.load_filter", lambda _cfg: _StubFilter())
+    assembler = _make_assembler(_StubNotifier())
+
+    # When: Runtime assembly loads the analyzer using the normal category loader.
+    runtime = await assembler.build_bundle(config, generation=1)
+
+    # Then: Opt-in gets the capacity and both analyzers accept normal stage inputs.
+    try:
+        assert capacities == ([3] if opts_in else [])
+        clip = Path("clip.mp4")
+        result = await runtime.vlm_plugin.analyze(
+            clip, await runtime.filter_plugin.detect(clip), config.vlm
+        )
+        assert result.summary == "none"
+    finally:
+        await assembler.shutdown_bundle(runtime)
 
 
 @pytest.mark.asyncio

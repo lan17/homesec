@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
 
+from homesec._compat import StrEnum
 from homesec.models.preview import (
     PreviewAnswer,
     PreviewOffer,

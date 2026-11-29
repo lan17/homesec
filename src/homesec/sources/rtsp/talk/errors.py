@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import StrEnum
+from homesec._compat import StrEnum
 
 
 class TalkProtocolErrorCode(StrEnum):

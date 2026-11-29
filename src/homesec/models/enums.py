@@ -1,9 +1,11 @@
 """Centralized enums for type safety and IDE support."""
 
-from enum import IntEnum, StrEnum
+from enum import IntEnum
 from typing import Annotated, Any
 
 from pydantic import BeforeValidator, PlainSerializer
+
+from homesec._compat import StrEnum
 
 
 def _validate_risk_level(value: Any) -> "RiskLevel":

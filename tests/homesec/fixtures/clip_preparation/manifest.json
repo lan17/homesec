@@ -1,0 +1,7474 @@
+{
+  "generator": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "baseline": {
+    "platform": "Darwin",
+    "machine": "arm64",
+    "opencv": "4.12.0",
+    "pillow": "12.0.0",
+    "decoder": [
+      "FFMPEG:                      YES",
+      "avcodec:                   YES (61.19.101)",
+      "avformat:                  YES (61.7.100)",
+      "avutil:                    YES (59.39.100)",
+      "swscale:                   YES (8.3.100)"
+    ]
+  },
+  "fixtures": {
+    "h264-bframes.mp4": {
+      "scenario": "CFR H.264 with B-frames and a known MP4 frame count",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            }
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "9b61e15bf2682fc3825e9b4d1e1bd4df82bdf9d71e077c08a0fb0429d494fc71",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                32
+              ],
+              [
+                12,
+                56,
+                216,
+                28,
+                33
+              ],
+              [
+                84,
+                56,
+                18,
+                218,
+                217
+              ],
+              [
+                48,
+                32,
+                201,
+                223,
+                225
+              ]
+            ],
+            "bgr_sha256": "b88c0c48355565e9999e0823e631e5e9ad58a66de4c3cc0187e04b6b1661cae8",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1622,
+              "sha256": "0558bb25cbec8b85e022e00c9b0cbe76d9bcce3110c0695fef37f0d4be15fa68"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1550,
+              "sha256": "dabc1fc165d7ff9e70e5fddb8378848d5f4c1baf567bcaa4a44b1293a61c2763"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "1bc3614110c9b861055ae9df02e23c27655c91bc204b4a701ca8706597b8721a"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1495,
+              "sha256": "c5a9122ac0669a43b83a0bc74b4aa8b9aa2bce52a13ab7829c58d7fc2eb34a5b"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1481,
+              "sha256": "cc6a59b8d277d796eda24a3503e1769c66744564302d8eb2c51aa0e442d00292"
+            }
+          }
+        ]
+      }
+    },
+    "mpeg4-part2.avi": {
+      "scenario": "MPEG-4 Part 2 in AVI for configured FTP imports",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "mpeg4",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 0,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 0
+            }
+          }
+        ],
+        "format": {
+          "format_name": "avi",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1
+        ]
+      },
+      "file_sha256": "02354e58daaebe361ebe233ad89159b297728e057ce7a157d80309a7d977c465",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                25,
+                214,
+                27
+              ],
+              [
+                12,
+                56,
+                204,
+                26,
+                16
+              ],
+              [
+                84,
+                56,
+                30,
+                216,
+                217
+              ],
+              [
+                48,
+                32,
+                0,
+                34,
+                22
+              ]
+            ],
+            "bgr_sha256": "f42ede30c0099a04fccffcbb5aa30cb814f2b434cb2a75c6b1c2c573d6816d60",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                33,
+                198
+              ],
+              [
+                84,
+                8,
+                37,
+                210,
+                33
+              ],
+              [
+                12,
+                56,
+                222,
+                32,
+                26
+              ],
+              [
+                84,
+                56,
+                39,
+                212,
+                218
+              ],
+              [
+                48,
+                32,
+                3,
+                35,
+                32
+              ]
+            ],
+            "bgr_sha256": "96fa99a2248322d6f54e61845e6dfbe46470e6db8b6499f67348f0fd5411a4d7",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                26,
+                218
+              ],
+              [
+                84,
+                8,
+                22,
+                212,
+                26
+              ],
+              [
+                12,
+                56,
+                204,
+                31,
+                26
+              ],
+              [
+                84,
+                56,
+                37,
+                212,
+                219
+              ],
+              [
+                48,
+                32,
+                0,
+                56,
+                22
+              ]
+            ],
+            "bgr_sha256": "6eb532fc6b744cf8483ed97686f726c9577823db759bc2c608bf21507f04df1d",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                38,
+                25,
+                218
+              ],
+              [
+                84,
+                8,
+                28,
+                205,
+                33
+              ],
+              [
+                12,
+                56,
+                198,
+                31,
+                22
+              ],
+              [
+                84,
+                56,
+                46,
+                210,
+                217
+              ],
+              [
+                48,
+                32,
+                243,
+                212,
+                215
+              ]
+            ],
+            "bgr_sha256": "b2bdfcdba580a241fe861762a57a8a287bd6b0cfeacd55e038f4f999ff1c08ee",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                217,
+                31,
+                33
+              ],
+              [
+                84,
+                56,
+                33,
+                217,
+                218
+              ],
+              [
+                48,
+                32,
+                255,
+                214,
+                210
+              ]
+            ],
+            "bgr_sha256": "cd5056602e2c78424a8c126886c655e505863a126c1c49dee07a31313856bd33",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                24,
+                33,
+                210
+              ],
+              [
+                84,
+                8,
+                34,
+                207,
+                41
+              ],
+              [
+                12,
+                56,
+                221,
+                33,
+                31
+              ],
+              [
+                84,
+                56,
+                48,
+                216,
+                237
+              ],
+              [
+                48,
+                32,
+                219,
+                214,
+                223
+              ]
+            ],
+            "bgr_sha256": "013538294410b188b28b309f957edbcefbd9010c2140f98472bf66a35030cf4a",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                25,
+                214,
+                27
+              ],
+              [
+                12,
+                56,
+                204,
+                26,
+                16
+              ],
+              [
+                84,
+                56,
+                30,
+                216,
+                217
+              ],
+              [
+                48,
+                32,
+                0,
+                34,
+                22
+              ]
+            ],
+            "bgr_sha256": "f42ede30c0099a04fccffcbb5aa30cb814f2b434cb2a75c6b1c2c573d6816d60",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1611,
+              "sha256": "2398a57550740ca1e3a7b726b63ed3a8479bccdbfe1acf5ee7c4f7199a3aa617"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                33,
+                198
+              ],
+              [
+                84,
+                8,
+                37,
+                210,
+                33
+              ],
+              [
+                12,
+                56,
+                222,
+                32,
+                26
+              ],
+              [
+                84,
+                56,
+                39,
+                212,
+                218
+              ],
+              [
+                48,
+                32,
+                3,
+                35,
+                32
+              ]
+            ],
+            "bgr_sha256": "96fa99a2248322d6f54e61845e6dfbe46470e6db8b6499f67348f0fd5411a4d7",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1543,
+              "sha256": "97faa94514f18142f417c785a10ce308c34c8f3839b4b86dd446d6c22f1b922f"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                26,
+                218
+              ],
+              [
+                84,
+                8,
+                22,
+                212,
+                26
+              ],
+              [
+                12,
+                56,
+                204,
+                31,
+                26
+              ],
+              [
+                84,
+                56,
+                37,
+                212,
+                219
+              ],
+              [
+                48,
+                32,
+                0,
+                56,
+                22
+              ]
+            ],
+            "bgr_sha256": "6eb532fc6b744cf8483ed97686f726c9577823db759bc2c608bf21507f04df1d",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "3032bd0989e58b6eb667ecbdacb28afbf2903ac3e43c46301a9ca8c5fe317016"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                38,
+                25,
+                218
+              ],
+              [
+                84,
+                8,
+                28,
+                205,
+                33
+              ],
+              [
+                12,
+                56,
+                198,
+                31,
+                22
+              ],
+              [
+                84,
+                56,
+                46,
+                210,
+                217
+              ],
+              [
+                48,
+                32,
+                243,
+                212,
+                215
+              ]
+            ],
+            "bgr_sha256": "b2bdfcdba580a241fe861762a57a8a287bd6b0cfeacd55e038f4f999ff1c08ee",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1481,
+              "sha256": "2e8779b5d8cdd51020838b5ea52d494ad68a902229c40cd00d4399296a439620"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                217,
+                31,
+                33
+              ],
+              [
+                84,
+                56,
+                33,
+                217,
+                218
+              ],
+              [
+                48,
+                32,
+                255,
+                214,
+                210
+              ]
+            ],
+            "bgr_sha256": "cd5056602e2c78424a8c126886c655e505863a126c1c49dee07a31313856bd33",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1466,
+              "sha256": "75df6eb9fea10ac5373b17310a234f01b92e745301c06611b18961733eec0e26"
+            }
+          }
+        ]
+      }
+    },
+    "hevc-uncounted.mkv": {
+      "scenario": "HEVC in Matroska without nb_frames, with FPS and duration estimates",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "hevc",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "disposition": {
+              "default": 0
+            }
+          }
+        ],
+        "format": {
+          "format_name": "matroska,webm",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          100
+        ]
+      },
+      "file_sha256": "3886d4511cbf981c477e216bb6edf6bbf153fddc419bd37f461ab366b937a1c4",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                214
+              ],
+              [
+                84,
+                8,
+                38,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                200,
+                32,
+                33
+              ],
+              [
+                84,
+                56,
+                37,
+                217,
+                219
+              ],
+              [
+                48,
+                32,
+                17,
+                31,
+                28
+              ]
+            ],
+            "bgr_sha256": "5a83185855bce1850eec133f9c78c312fb1d8adaf6ef42f01acedd463d3ffa22",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.3,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                38,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                224,
+                30,
+                31
+              ],
+              [
+                84,
+                56,
+                39,
+                212,
+                218
+              ],
+              [
+                48,
+                32,
+                24,
+                33,
+                35
+              ]
+            ],
+            "bgr_sha256": "ca039c86f1c820d7d5f7acdf3f4f40f5d58163eb6076898e87180601a7845bd1",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                33,
+                209,
+                33
+              ],
+              [
+                12,
+                56,
+                212,
+                33,
+                34
+              ],
+              [
+                84,
+                56,
+                40,
+                214,
+                219
+              ],
+              [
+                48,
+                32,
+                23,
+                26,
+                30
+              ]
+            ],
+            "bgr_sha256": "56b651a585cdc6f80d09b71fa5bed0c82f6bbb54bd0a7cbe2dd879edb925647e",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                32,
+                207
+              ],
+              [
+                84,
+                8,
+                30,
+                209,
+                28
+              ],
+              [
+                12,
+                56,
+                216,
+                30,
+                32
+              ],
+              [
+                84,
+                56,
+                45,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                223,
+                217,
+                208
+              ]
+            ],
+            "bgr_sha256": "93baf0a0d2a588f0d278227841e8803d627aec47d2e0cf223fd11264bcb6ca77",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                208,
+                28,
+                30
+              ],
+              [
+                84,
+                56,
+                48,
+                215,
+                219
+              ],
+              [
+                48,
+                32,
+                233,
+                216,
+                216
+              ]
+            ],
+            "bgr_sha256": "86221e7c6b0f11243a56463d5e7c5d817c571b79eeefb5387fb147a47eeb47f6",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                31,
+                32,
+                204
+              ],
+              [
+                84,
+                8,
+                34,
+                205,
+                34
+              ],
+              [
+                12,
+                56,
+                207,
+                30,
+                28
+              ],
+              [
+                84,
+                56,
+                55,
+                219,
+                224
+              ],
+              [
+                48,
+                32,
+                196,
+                223,
+                225
+              ]
+            ],
+            "bgr_sha256": "48f0b145127293ffafdeb390cde3a51e998633be58e357a40f68c6e9c6592262",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                214
+              ],
+              [
+                84,
+                8,
+                38,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                200,
+                32,
+                33
+              ],
+              [
+                84,
+                56,
+                37,
+                217,
+                219
+              ],
+              [
+                48,
+                32,
+                17,
+                31,
+                28
+              ]
+            ],
+            "bgr_sha256": "5a83185855bce1850eec133f9c78c312fb1d8adaf6ef42f01acedd463d3ffa22",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1608,
+              "sha256": "f812dd60d7468de11c059a0126e95f74ae5a891a04de113ad21517aaeab89147"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.3,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                38,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                224,
+                30,
+                31
+              ],
+              [
+                84,
+                56,
+                39,
+                212,
+                218
+              ],
+              [
+                48,
+                32,
+                24,
+                33,
+                35
+              ]
+            ],
+            "bgr_sha256": "ca039c86f1c820d7d5f7acdf3f4f40f5d58163eb6076898e87180601a7845bd1",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1529,
+              "sha256": "d2193c5fa7f944523246ac6f19c5aa1a3002701b4c3a9d810bdc8874317a25ef"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                33,
+                209,
+                33
+              ],
+              [
+                12,
+                56,
+                212,
+                33,
+                34
+              ],
+              [
+                84,
+                56,
+                40,
+                214,
+                219
+              ],
+              [
+                48,
+                32,
+                23,
+                26,
+                30
+              ]
+            ],
+            "bgr_sha256": "56b651a585cdc6f80d09b71fa5bed0c82f6bbb54bd0a7cbe2dd879edb925647e",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1497,
+              "sha256": "efc51f4159988937c220c73115fd3d8bd3bc4f2c5ea44bca1f191b6cdefff722"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                34,
+                32,
+                207
+              ],
+              [
+                84,
+                8,
+                30,
+                209,
+                28
+              ],
+              [
+                12,
+                56,
+                216,
+                30,
+                32
+              ],
+              [
+                84,
+                56,
+                45,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                223,
+                217,
+                208
+              ]
+            ],
+            "bgr_sha256": "93baf0a0d2a588f0d278227841e8803d627aec47d2e0cf223fd11264bcb6ca77",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1463,
+              "sha256": "2ffe8d70186be125c8c1b51a4900921393c8e0dbb70f9ad206f6e03922d5528a"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                208,
+                28,
+                30
+              ],
+              [
+                84,
+                56,
+                48,
+                215,
+                219
+              ],
+              [
+                48,
+                32,
+                233,
+                216,
+                216
+              ]
+            ],
+            "bgr_sha256": "86221e7c6b0f11243a56463d5e7c5d817c571b79eeefb5387fb147a47eeb47f6",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1449,
+              "sha256": "be1c0b45c30946d2e7da38e29120378ab70a8e0e08f7712c19f98cdfe9971511"
+            }
+          }
+        ]
+      }
+    },
+    "variable-rate.mov": {
+      "scenario": "Uneven frame timestamps and time-based indexed seeking",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "25/1",
+            "avg_frame_rate": "2400/227",
+            "start_time": "0.000000",
+            "duration": "4.540000",
+            "nb_frames": "48",
+            "disposition": {
+              "default": 1
+            }
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "4.540000"
+        },
+        "packet_count": 48,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          640,
+          1280,
+          2560
+        ]
+      },
+      "file_sha256": "c2bdfa7a046b669f71340dffa189c19bf2aa41fef9338ba876b6b3cf9b6dd786",
+      "metadata": {
+        "opened": true,
+        "frame_count": 48,
+        "fps": 10.572687224669604,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                30,
+                208,
+                38
+              ],
+              [
+                12,
+                56,
+                208,
+                33,
+                26
+              ],
+              [
+                84,
+                56,
+                28,
+                216,
+                222
+              ],
+              [
+                48,
+                32,
+                17,
+                39,
+                33
+              ]
+            ],
+            "bgr_sha256": "2d0e660296f04b42016568b6529943a6ed4bea0a7b7f88a2eb48c18dc19bb7a8",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.12,
+            "label": "00:00:00.12",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                32,
+                207
+              ],
+              [
+                84,
+                8,
+                32,
+                212,
+                30
+              ],
+              [
+                12,
+                56,
+                212,
+                35,
+                22
+              ],
+              [
+                84,
+                56,
+                34,
+                221,
+                224
+              ],
+              [
+                48,
+                32,
+                24,
+                23,
+                31
+              ]
+            ],
+            "bgr_sha256": "f8d4e20ba76637402a0264ee8945b591a2122f905c4d5720f26ef3f8af775b1f",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.24,
+            "label": "00:00:00.24",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                31,
+                34,
+                210
+              ],
+              [
+                84,
+                8,
+                31,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                214,
+                27,
+                32
+              ],
+              [
+                84,
+                56,
+                38,
+                218,
+                223
+              ],
+              [
+                48,
+                32,
+                18,
+                40,
+                24
+              ]
+            ],
+            "bgr_sha256": "9bdb3d0681d6b6fefcaf8c6f04c74fd7f10d87ae75f9297075491a254fc48fd5",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.36,
+            "label": "00:00:00.36",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                34,
+                212
+              ],
+              [
+                84,
+                8,
+                30,
+                209,
+                28
+              ],
+              [
+                12,
+                56,
+                214,
+                32,
+                33
+              ],
+              [
+                84,
+                56,
+                45,
+                214,
+                226
+              ],
+              [
+                48,
+                32,
+                218,
+                217,
+                215
+              ]
+            ],
+            "bgr_sha256": "2c3c2fc02851b9b0bf615191c2480b9084cdd7211636b87fc16bd40f781a18c8",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 0.48,
+            "label": "00:00:00.48",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                28,
+                33,
+                216
+              ],
+              [
+                84,
+                8,
+                28,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                26,
+                37
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                232
+              ],
+              [
+                48,
+                32,
+                216,
+                205,
+                211
+              ]
+            ],
+            "bgr_sha256": "45f73e2c60d3d427448dd628de73b40663e63a5710d08a705b09038fc1544e27",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 0.6,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                35,
+                207
+              ],
+              [
+                84,
+                8,
+                37,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                208,
+                30,
+                33
+              ],
+              [
+                84,
+                56,
+                33,
+                214,
+                246
+              ],
+              [
+                48,
+                32,
+                200,
+                223,
+                223
+              ]
+            ],
+            "bgr_sha256": "5fb4b7250c31124b597be20622072d3ae87050bf86de61999e1a4bbdd8b17c77",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 18,
+            "ok": true,
+            "timestamp_s": 0.72,
+            "label": "00:00:00.72",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                28,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                39,
+                211,
+                37
+              ],
+              [
+                12,
+                56,
+                211,
+                32,
+                31
+              ],
+              [
+                84,
+                56,
+                42,
+                217,
+                218
+              ],
+              [
+                48,
+                32,
+                28,
+                26,
+                39
+              ]
+            ],
+            "bgr_sha256": "5bdbe5cc0d07cd62d21accfd6fa0535b71bacf66cd49a3784e75977815b3205e",
+            "synthetic_identity": {
+              "frame_number": 18,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 21,
+            "ok": true,
+            "timestamp_s": 1.32,
+            "label": "00:00:01.32",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                26,
+                28,
+                210
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                215,
+                28,
+                31
+              ],
+              [
+                84,
+                56,
+                40,
+                216,
+                223
+              ],
+              [
+                48,
+                32,
+                231,
+                221,
+                219
+              ]
+            ],
+            "bgr_sha256": "cb94eb5a97b01e381e98241035cafa458fbf853ab1706a56e3334d2c59ab5b10",
+            "synthetic_identity": {
+              "frame_number": 26,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 24,
+            "ok": true,
+            "timestamp_s": 2.44,
+            "label": "00:00:02.44",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                33,
+                210
+              ],
+              [
+                84,
+                8,
+                34,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                202,
+                32,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                215,
+                226
+              ],
+              [
+                48,
+                32,
+                11,
+                44,
+                6
+              ]
+            ],
+            "bgr_sha256": "3bfc54177a314a53ff618c210f721d9a7e552538ea4ef75e94ff011ad9be76ad",
+            "synthetic_identity": {
+              "frame_number": 33,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 27,
+            "ok": true,
+            "timestamp_s": 3.56,
+            "label": "00:00:03.56",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                31,
+                33,
+                211
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                210,
+                31,
+                30
+              ],
+              [
+                84,
+                56,
+                44,
+                212,
+                223
+              ],
+              [
+                48,
+                32,
+                230,
+                212,
+                231
+              ]
+            ],
+            "bgr_sha256": "30b085a8df7098bff26afbb10d9624567a11ecc0ec9eb57829cd722c99fbcf2e",
+            "synthetic_identity": {
+              "frame_number": 40,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 30,
+            "ok": true,
+            "timestamp_s": 4.04,
+            "label": "00:00:04.04",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                32,
+                211
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                216,
+                28,
+                33
+              ],
+              [
+                84,
+                56,
+                37,
+                214,
+                225
+              ],
+              [
+                48,
+                32,
+                202,
+                222,
+                211
+              ]
+            ],
+            "bgr_sha256": "bda78ed0b9d343163666ba549135af981cb0e1960352b87c5716318662711de0",
+            "synthetic_identity": {
+              "frame_number": 43,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 33,
+            "ok": true,
+            "timestamp_s": 4.520000000000001,
+            "label": "00:00:04.52",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                33,
+                209,
+                33
+              ],
+              [
+                12,
+                56,
+                210,
+                33,
+                25
+              ],
+              [
+                84,
+                56,
+                41,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                203,
+                218,
+                214
+              ]
+            ],
+            "bgr_sha256": "da308f2515967b615e444a88d612d9042a507b8720d42d94eb0a64bce757a83c",
+            "synthetic_identity": {
+              "frame_number": 46,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 36,
+            "ok": false
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                30,
+                208,
+                38
+              ],
+              [
+                12,
+                56,
+                208,
+                33,
+                26
+              ],
+              [
+                84,
+                56,
+                28,
+                216,
+                222
+              ],
+              [
+                48,
+                32,
+                17,
+                39,
+                33
+              ]
+            ],
+            "bgr_sha256": "2d0e660296f04b42016568b6529943a6ed4bea0a7b7f88a2eb48c18dc19bb7a8",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1607,
+              "sha256": "e0fe4e62afc17b4d731eabed6f7a55331e1f760812d10d7b8a06fd248a817fbd"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.36,
+            "label": "00:00:00.36",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                34,
+                212
+              ],
+              [
+                84,
+                8,
+                30,
+                209,
+                28
+              ],
+              [
+                12,
+                56,
+                214,
+                32,
+                33
+              ],
+              [
+                84,
+                56,
+                45,
+                214,
+                226
+              ],
+              [
+                48,
+                32,
+                218,
+                217,
+                215
+              ]
+            ],
+            "bgr_sha256": "2c3c2fc02851b9b0bf615191c2480b9084cdd7211636b87fc16bd40f781a18c8",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1497,
+              "sha256": "c45a1b5e219092ba17d919256434054247f894402cc395614d70120d3937964d"
+            }
+          },
+          {
+            "index": 19,
+            "ok": true,
+            "timestamp_s": 0.76,
+            "label": "00:00:00.76",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                38,
+                210,
+                31
+              ],
+              [
+                12,
+                56,
+                212,
+                33,
+                34
+              ],
+              [
+                84,
+                56,
+                42,
+                214,
+                224
+              ],
+              [
+                48,
+                32,
+                27,
+                25,
+                38
+              ]
+            ],
+            "bgr_sha256": "4392923af42fd1adfc30019522f6739eeab7d0c8cfc35d1c404c35d714c3b130",
+            "synthetic_identity": {
+              "frame_number": 19,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1572,
+              "sha256": "844213b9ba410a1fcf91c2ce306d1abb7cb263d21e491cc65ca24ca767bfa461"
+            }
+          },
+          {
+            "index": 28,
+            "ok": true,
+            "timestamp_s": 3.72,
+            "label": "00:00:03.72",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                28,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                32,
+                211,
+                33
+              ],
+              [
+                12,
+                56,
+                212,
+                31,
+                32
+              ],
+              [
+                84,
+                56,
+                41,
+                212,
+                223
+              ],
+              [
+                48,
+                32,
+                230,
+                211,
+                225
+              ]
+            ],
+            "bgr_sha256": "0acd9d10beaca455debdeb24359ffe4eb4410b8e53b7f915fc78d1e86c949b0e",
+            "synthetic_identity": {
+              "frame_number": 41,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1537,
+              "sha256": "71df0bf30662ab283ae4edaa2cfacaf609c8b30ef8d38de14f64a5e73d81576a"
+            }
+          },
+          {
+            "index": 38,
+            "ok": true,
+            "timestamp_s": 4.520000000000001,
+            "label": "00:00:04.52",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                31,
+                210
+              ],
+              [
+                84,
+                8,
+                33,
+                209,
+                33
+              ],
+              [
+                12,
+                56,
+                210,
+                33,
+                25
+              ],
+              [
+                84,
+                56,
+                41,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                203,
+                218,
+                214
+              ]
+            ],
+            "bgr_sha256": "da308f2515967b615e444a88d612d9042a507b8720d42d94eb0a64bce757a83c",
+            "synthetic_identity": {
+              "frame_number": 46,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1560,
+              "sha256": "ceff25dfbc573f69b5bf26e75e36db2a1a713d5d92c4403946b27b0c7836a2d7"
+            }
+          }
+        ]
+      }
+    },
+    "nonzero-start.mp4": {
+      "scenario": "MP4 with a nonzero stream start and clip-relative labels",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "2.500000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            }
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "2.500000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "736af1151b41a696eb056518fb62a2b4782767cd22a70f291c9b2f8e007fb2b6",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                32
+              ],
+              [
+                12,
+                56,
+                216,
+                28,
+                33
+              ],
+              [
+                84,
+                56,
+                18,
+                218,
+                217
+              ],
+              [
+                48,
+                32,
+                201,
+                223,
+                225
+              ]
+            ],
+            "bgr_sha256": "b88c0c48355565e9999e0823e631e5e9ad58a66de4c3cc0187e04b6b1661cae8",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1622,
+              "sha256": "0558bb25cbec8b85e022e00c9b0cbe76d9bcce3110c0695fef37f0d4be15fa68"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1550,
+              "sha256": "dabc1fc165d7ff9e70e5fddb8378848d5f4c1baf567bcaa4a44b1293a61c2763"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "1bc3614110c9b861055ae9df02e23c27655c91bc204b4a701ca8706597b8721a"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1495,
+              "sha256": "c5a9122ac0669a43b83a0bc74b4aa8b9aa2bce52a13ab7829c58d7fc2eb34a5b"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1481,
+              "sha256": "cc6a59b8d277d796eda24a3503e1769c66744564302d8eb2c51aa0e442d00292"
+            }
+          }
+        ]
+      }
+    },
+    "untimed.h264": {
+      "scenario": "Elementary stream packets without timestamps or container duration",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "20/1",
+            "avg_frame_rate": "25/1",
+            "disposition": {
+              "default": 0
+            }
+          }
+        ],
+        "format": {
+          "format_name": "h264"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 16,
+        "distinct_pts_steps": []
+      },
+      "file_sha256": "7937e205b21723971f86b90483694df88598fd2f389aefad11995ea248c8ce97",
+      "metadata": {
+        "opened": true,
+        "frame_count": -192153584101141,
+        "fps": 25.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": []
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": []
+      }
+    },
+    "two-video-streams.mp4": {
+      "scenario": "Two video streams, with default disposition on the second",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 0
+            }
+          },
+          {
+            "codec_name": "h264",
+            "width": 80,
+            "height": 48,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            }
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 32,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "55030121c3fd39de5dd4ddf93cf49acd47246a1542b45ca7b6c35bb626c85a96",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                32
+              ],
+              [
+                12,
+                56,
+                216,
+                28,
+                33
+              ],
+              [
+                84,
+                56,
+                18,
+                218,
+                217
+              ],
+              [
+                48,
+                32,
+                201,
+                223,
+                225
+              ]
+            ],
+            "bgr_sha256": "b88c0c48355565e9999e0823e631e5e9ad58a66de4c3cc0187e04b6b1661cae8",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1622,
+              "sha256": "0558bb25cbec8b85e022e00c9b0cbe76d9bcce3110c0695fef37f0d4be15fa68"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1550,
+              "sha256": "dabc1fc165d7ff9e70e5fddb8378848d5f4c1baf567bcaa4a44b1293a61c2763"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "1bc3614110c9b861055ae9df02e23c27655c91bc204b4a701ca8706597b8721a"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                32,
+                30,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                30
+              ],
+              [
+                12,
+                56,
+                215,
+                30,
+                30
+              ],
+              [
+                84,
+                56,
+                40,
+                211,
+                222
+              ],
+              [
+                48,
+                32,
+                229,
+                218,
+                217
+              ]
+            ],
+            "bgr_sha256": "9db982c4c4be2417c2aaab9ff8e299caf4145feccc79d8be9ad9f2d28add87eb",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1495,
+              "sha256": "c5a9122ac0669a43b83a0bc74b4aa8b9aa2bce52a13ab7829c58d7fc2eb34a5b"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                31,
+                212
+              ],
+              [
+                84,
+                8,
+                27,
+                211,
+                32
+              ],
+              [
+                12,
+                56,
+                209,
+                33,
+                30
+              ],
+              [
+                84,
+                56,
+                35,
+                212,
+                224
+              ],
+              [
+                48,
+                32,
+                232,
+                215,
+                219
+              ]
+            ],
+            "bgr_sha256": "5a51d2614530cc17c9d8a0d7e65f951c85f9f522dffd7e5e6c9e921d780cbe3d",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1481,
+              "sha256": "cc6a59b8d277d796eda24a3503e1769c66744564302d8eb2c51aa0e442d00292"
+            }
+          }
+        ]
+      }
+    },
+    "truncated.mp4": {
+      "scenario": "Fast-start MP4 whose advertised samples extend beyond the available payload",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            }
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 9,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "c45fd78f76019c61f0fad287e0cc4b2f4051a120373f618744a0440658ac7abd",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": false
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                33,
+                209
+              ],
+              [
+                84,
+                8,
+                33,
+                212,
+                32
+              ],
+              [
+                12,
+                56,
+                211,
+                30,
+                35
+              ],
+              [
+                84,
+                56,
+                45,
+                211,
+                226
+              ],
+              [
+                48,
+                32,
+                23,
+                35,
+                31
+              ]
+            ],
+            "bgr_sha256": "8d67c031b3541a6d3c78e7980ed3dac43a8e3fc0f72ed927bf54fd2d89b64800",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1622,
+              "sha256": "0558bb25cbec8b85e022e00c9b0cbe76d9bcce3110c0695fef37f0d4be15fa68"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                33,
+                31,
+                208
+              ],
+              [
+                84,
+                8,
+                33,
+                210,
+                30
+              ],
+              [
+                12,
+                56,
+                211,
+                33,
+                37
+              ],
+              [
+                84,
+                56,
+                44,
+                215,
+                221
+              ],
+              [
+                48,
+                32,
+                23,
+                33,
+                33
+              ]
+            ],
+            "bgr_sha256": "4b423fb25632634f61ed912a0f1b6268d92706d2fb9d1773268559db648f7eba",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1550,
+              "sha256": "dabc1fc165d7ff9e70e5fddb8378848d5f4c1baf567bcaa4a44b1293a61c2763"
+            }
+          },
+          {
+            "index": 6,
+            "ok": false
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "1bc3614110c9b861055ae9df02e23c27655c91bc204b4a701ca8706597b8721a"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                30,
+                32,
+                210
+              ],
+              [
+                84,
+                8,
+                35,
+                209,
+                32
+              ],
+              [
+                12,
+                56,
+                207,
+                33,
+                28
+              ],
+              [
+                84,
+                56,
+                47,
+                211,
+                223
+              ],
+              [
+                48,
+                32,
+                22,
+                35,
+                26
+              ]
+            ],
+            "bgr_sha256": "0e49a64a4c37205fd77ec8afce97a4f1d72ed0adbfa60076af032de3f770be53",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                4,
+                2,
+                1,
+                6
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1519,
+              "sha256": "1bc3614110c9b861055ae9df02e23c27655c91bc204b4a701ca8706597b8721a"
+            }
+          }
+        ]
+      }
+    },
+    "rotate-90.mp4": {
+      "scenario": "Non-square source with a 90 degree display matrix",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            },
+            "side_data_list": [
+              {
+                "rotation": 90
+              }
+            ]
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "b6b4d438b971b16ad997832d55c29b82d8ed935f38083af749cebfb876dac59f",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 64,
+        "height": 96,
+        "orientation_deg": 270
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                33,
+                212,
+                32
+              ],
+              [
+                56,
+                12,
+                41,
+                211,
+                226
+              ],
+              [
+                8,
+                84,
+                30,
+                33,
+                209
+              ],
+              [
+                56,
+                84,
+                208,
+                31,
+                35
+              ],
+              [
+                32,
+                48,
+                49,
+                168,
+                153
+              ]
+            ],
+            "bgr_sha256": "df69a974651117d1efe36582ca4e0fa116a6ab53f370f8a8638df1e1c292ced0",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                31,
+                210,
+                30
+              ],
+              [
+                56,
+                12,
+                44,
+                215,
+                218
+              ],
+              [
+                8,
+                84,
+                33,
+                31,
+                208
+              ],
+              [
+                56,
+                84,
+                222,
+                31,
+                38
+              ],
+              [
+                32,
+                48,
+                81,
+                189,
+                178
+              ]
+            ],
+            "bgr_sha256": "76702e1e58866dbf3d29e5687ed131b83c07ae83d5d8e06a7410f7e661e038cd",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                35,
+                209,
+                32
+              ],
+              [
+                56,
+                12,
+                47,
+                214,
+                221
+              ],
+              [
+                8,
+                84,
+                30,
+                32,
+                210
+              ],
+              [
+                56,
+                84,
+                214,
+                33,
+                30
+              ],
+              [
+                32,
+                48,
+                117,
+                202,
+                186
+              ]
+            ],
+            "bgr_sha256": "6977ec06756b09040acbcbcdcf36da27e37ccde73b1a15b6e4cc63c211fbf2f5",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                27,
+                211,
+                32
+              ],
+              [
+                56,
+                12,
+                40,
+                212,
+                221
+              ],
+              [
+                8,
+                84,
+                32,
+                30,
+                212
+              ],
+              [
+                56,
+                84,
+                215,
+                30,
+                30
+              ],
+              [
+                32,
+                48,
+                150,
+                39,
+                49
+              ]
+            ],
+            "bgr_sha256": "5ddbefb68403eb7ce011ccb30eccc9a25ab3ab1dfd3cd39e37aa4f0687c58111",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                27,
+                211,
+                32
+              ],
+              [
+                56,
+                12,
+                46,
+                210,
+                222
+              ],
+              [
+                8,
+                84,
+                30,
+                31,
+                212
+              ],
+              [
+                56,
+                84,
+                209,
+                33,
+                30
+              ],
+              [
+                32,
+                48,
+                180,
+                65,
+                83
+              ]
+            ],
+            "bgr_sha256": "8c10c446ae01766055919e07b919e4d3f83ba2b1a5198be42359a4788d65beb6",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                37,
+                209,
+                32
+              ],
+              [
+                56,
+                12,
+                26,
+                215,
+                222
+              ],
+              [
+                8,
+                84,
+                30,
+                33,
+                209
+              ],
+              [
+                56,
+                84,
+                216,
+                28,
+                33
+              ],
+              [
+                32,
+                48,
+                74,
+                87,
+                116
+              ]
+            ],
+            "bgr_sha256": "456f357085a6d5fbfe0cbdebf8deb2970089992904a3cf03ecabf2ecb29b96b6",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                33,
+                212,
+                32
+              ],
+              [
+                56,
+                12,
+                41,
+                211,
+                226
+              ],
+              [
+                8,
+                84,
+                30,
+                33,
+                209
+              ],
+              [
+                56,
+                84,
+                208,
+                31,
+                35
+              ],
+              [
+                32,
+                48,
+                49,
+                168,
+                153
+              ]
+            ],
+            "bgr_sha256": "df69a974651117d1efe36582ca4e0fa116a6ab53f370f8a8638df1e1c292ced0",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1595,
+              "sha256": "0b750197f6b2ecbb7cb52bd02ab8373ac70b71d26e0964590825899c5a86a073"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                31,
+                210,
+                30
+              ],
+              [
+                56,
+                12,
+                44,
+                215,
+                218
+              ],
+              [
+                8,
+                84,
+                33,
+                31,
+                208
+              ],
+              [
+                56,
+                84,
+                222,
+                31,
+                38
+              ],
+              [
+                32,
+                48,
+                81,
+                189,
+                178
+              ]
+            ],
+            "bgr_sha256": "76702e1e58866dbf3d29e5687ed131b83c07ae83d5d8e06a7410f7e661e038cd",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1553,
+              "sha256": "1ab8e9f817333c174cb4c5f478ad7d6cebe09ec48c805e834c137fd5401c7203"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                35,
+                209,
+                32
+              ],
+              [
+                56,
+                12,
+                47,
+                214,
+                221
+              ],
+              [
+                8,
+                84,
+                30,
+                32,
+                210
+              ],
+              [
+                56,
+                84,
+                214,
+                33,
+                30
+              ],
+              [
+                32,
+                48,
+                117,
+                202,
+                186
+              ]
+            ],
+            "bgr_sha256": "6977ec06756b09040acbcbcdcf36da27e37ccde73b1a15b6e4cc63c211fbf2f5",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1535,
+              "sha256": "8cae66a287e6856dc253f2e97bbba57bc07e0af81a0865781efaad50f28c8440"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                27,
+                211,
+                32
+              ],
+              [
+                56,
+                12,
+                40,
+                212,
+                221
+              ],
+              [
+                8,
+                84,
+                32,
+                30,
+                212
+              ],
+              [
+                56,
+                84,
+                215,
+                30,
+                30
+              ],
+              [
+                32,
+                48,
+                150,
+                39,
+                49
+              ]
+            ],
+            "bgr_sha256": "5ddbefb68403eb7ce011ccb30eccc9a25ab3ab1dfd3cd39e37aa4f0687c58111",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1508,
+              "sha256": "0415b72f36a73a30aaa42a8784cddde5192448f852a863a1739a9db758c24f93"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                27,
+                211,
+                32
+              ],
+              [
+                56,
+                12,
+                46,
+                210,
+                222
+              ],
+              [
+                8,
+                84,
+                30,
+                31,
+                212
+              ],
+              [
+                56,
+                84,
+                209,
+                33,
+                30
+              ],
+              [
+                32,
+                48,
+                180,
+                65,
+                83
+              ]
+            ],
+            "bgr_sha256": "8c10c446ae01766055919e07b919e4d3f83ba2b1a5198be42359a4788d65beb6",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                2,
+                6,
+                4,
+                1
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1494,
+              "sha256": "b486d437282b6c05dcec9a5e25328604a62a9e9934264561eaade8cac0186409"
+            }
+          }
+        ]
+      }
+    },
+    "rotate-180.mp4": {
+      "scenario": "Non-square source with a 180 degree display matrix",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            },
+            "side_data_list": [
+              {
+                "rotation": -180
+              }
+            ]
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "3adaf82cc131ef31c2da8f88369f65d4b28a2e6f7dd63ac4816868f34e4361dc",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 96,
+        "height": 64,
+        "orientation_deg": 180
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                41,
+                215,
+                218
+              ],
+              [
+                84,
+                8,
+                208,
+                34,
+                30
+              ],
+              [
+                12,
+                56,
+                33,
+                211,
+                35
+              ],
+              [
+                84,
+                56,
+                30,
+                31,
+                212
+              ],
+              [
+                48,
+                32,
+                35,
+                160,
+                141
+              ]
+            ],
+            "bgr_sha256": "39a855478636f9de49853854baed8176eed592d665f641348eb448009c598515",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                41,
+                215,
+                221
+              ],
+              [
+                84,
+                8,
+                211,
+                32,
+                38
+              ],
+              [
+                12,
+                56,
+                31,
+                214,
+                24
+              ],
+              [
+                84,
+                56,
+                27,
+                30,
+                211
+              ],
+              [
+                48,
+                32,
+                74,
+                181,
+                172
+              ]
+            ],
+            "bgr_sha256": "0f6ad974d765663930df33a47a77a350a5dfd4865dab743871b3b275d459c140",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                47,
+                212,
+                222
+              ],
+              [
+                84,
+                8,
+                214,
+                32,
+                33
+              ],
+              [
+                12,
+                56,
+                28,
+                212,
+                25
+              ],
+              [
+                84,
+                56,
+                30,
+                32,
+                210
+              ],
+              [
+                48,
+                32,
+                117,
+                202,
+                212
+              ]
+            ],
+            "bgr_sha256": "1723516c101de9ad55fcb43cfd1755f1edd8adc1358b65ecc535d44951ff532d",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                44,
+                214,
+                219
+              ],
+              [
+                84,
+                8,
+                212,
+                31,
+                32
+              ],
+              [
+                12,
+                56,
+                22,
+                212,
+                32
+              ],
+              [
+                84,
+                56,
+                26,
+                31,
+                212
+              ],
+              [
+                48,
+                32,
+                145,
+                24,
+                47
+              ]
+            ],
+            "bgr_sha256": "57b22edc1974af359eb861e15df4fc0d547db136aaddadf80bb140f12cd1b752",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                46,
+                212,
+                219
+              ],
+              [
+                84,
+                8,
+                210,
+                33,
+                34
+              ],
+              [
+                12,
+                56,
+                28,
+                209,
+                33
+              ],
+              [
+                84,
+                56,
+                40,
+                31,
+                209
+              ],
+              [
+                48,
+                32,
+                205,
+                54,
+                79
+              ]
+            ],
+            "bgr_sha256": "371fa862bf581c9e203dad4ebebeb29fa3c681f2965d20845e3a5cbb8f5f5eb8",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                44,
+                214,
+                219
+              ],
+              [
+                84,
+                8,
+                210,
+                31,
+                30
+              ],
+              [
+                12,
+                56,
+                22,
+                214,
+                28
+              ],
+              [
+                84,
+                56,
+                30,
+                32,
+                210
+              ],
+              [
+                48,
+                32,
+                59,
+                88,
+                117
+              ]
+            ],
+            "bgr_sha256": "3aa9d7167cf28a162427dd379b4f3fa84e7d8ed4bacf859ce729e762b3d82cec",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                41,
+                215,
+                218
+              ],
+              [
+                84,
+                8,
+                208,
+                34,
+                30
+              ],
+              [
+                12,
+                56,
+                33,
+                211,
+                35
+              ],
+              [
+                84,
+                56,
+                30,
+                31,
+                212
+              ],
+              [
+                48,
+                32,
+                35,
+                160,
+                141
+              ]
+            ],
+            "bgr_sha256": "39a855478636f9de49853854baed8176eed592d665f641348eb448009c598515",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1576,
+              "sha256": "568c0bf37a899f34d44dced8bd22d5c0f3f33fed0ed692fc5f41046b5c60bcdf"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                41,
+                215,
+                221
+              ],
+              [
+                84,
+                8,
+                211,
+                32,
+                38
+              ],
+              [
+                12,
+                56,
+                31,
+                214,
+                24
+              ],
+              [
+                84,
+                56,
+                27,
+                30,
+                211
+              ],
+              [
+                48,
+                32,
+                74,
+                181,
+                172
+              ]
+            ],
+            "bgr_sha256": "0f6ad974d765663930df33a47a77a350a5dfd4865dab743871b3b275d459c140",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1542,
+              "sha256": "00e8b086c4ef9d1434fd0b2ba66f12535ae2dd9bf73e0c9a5d644e5ea496244f"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                47,
+                212,
+                222
+              ],
+              [
+                84,
+                8,
+                214,
+                32,
+                33
+              ],
+              [
+                12,
+                56,
+                28,
+                212,
+                25
+              ],
+              [
+                84,
+                56,
+                30,
+                32,
+                210
+              ],
+              [
+                48,
+                32,
+                117,
+                202,
+                212
+              ]
+            ],
+            "bgr_sha256": "1723516c101de9ad55fcb43cfd1755f1edd8adc1358b65ecc535d44951ff532d",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1515,
+              "sha256": "0383fe7fc82d6c02ce7357f3fc9a93feeffa760cbf4b6e8f76f3c2cd8e2eb58d"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                44,
+                214,
+                219
+              ],
+              [
+                84,
+                8,
+                212,
+                31,
+                32
+              ],
+              [
+                12,
+                56,
+                22,
+                212,
+                32
+              ],
+              [
+                84,
+                56,
+                26,
+                31,
+                212
+              ],
+              [
+                48,
+                32,
+                145,
+                24,
+                47
+              ]
+            ],
+            "bgr_sha256": "57b22edc1974af359eb861e15df4fc0d547db136aaddadf80bb140f12cd1b752",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1493,
+              "sha256": "51d82e221665e34c50521e59cd8e6e98f6aaf0ca0cdb094a18bb4410f1164013"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 96,
+            "height": 64,
+            "pixel_probes": [
+              [
+                12,
+                8,
+                46,
+                212,
+                219
+              ],
+              [
+                84,
+                8,
+                210,
+                33,
+                34
+              ],
+              [
+                12,
+                56,
+                28,
+                209,
+                33
+              ],
+              [
+                84,
+                56,
+                40,
+                31,
+                209
+              ],
+              [
+                48,
+                32,
+                205,
+                54,
+                79
+              ]
+            ],
+            "bgr_sha256": "371fa862bf581c9e203dad4ebebeb29fa3c681f2965d20845e3a5cbb8f5f5eb8",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                6,
+                1,
+                2,
+                4
+              ]
+            },
+            "jpeg": {
+              "width": 59,
+              "height": 39,
+              "bytes": 1479,
+              "sha256": "b694434ee111ae46dc15c2a8a08dd3ec2705ba290e9b64a4c86680a39b904da8"
+            }
+          }
+        ]
+      }
+    },
+    "rotate-270.mp4": {
+      "scenario": "Non-square source with a 270 degree display matrix",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 96,
+            "height": 64,
+            "has_b_frames": 2,
+            "r_frame_rate": "10/1",
+            "avg_frame_rate": "10/1",
+            "start_time": "0.000000",
+            "duration": "1.600000",
+            "nb_frames": "16",
+            "disposition": {
+              "default": 1
+            },
+            "side_data_list": [
+              {
+                "rotation": -90
+              }
+            ]
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.600000"
+        },
+        "packet_count": 16,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          1024
+        ]
+      },
+      "file_sha256": "ad35c2630bd3ea4c96227fa2acb2e87e2f90a948d024668cd904ecd732d3fbb3",
+      "metadata": {
+        "opened": true,
+        "frame_count": 16,
+        "fps": 10.0,
+        "width": 64,
+        "height": 96,
+        "orientation_deg": 90
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                211,
+                33,
+                30
+              ],
+              [
+                56,
+                12,
+                30,
+                31,
+                212
+              ],
+              [
+                8,
+                84,
+                41,
+                215,
+                218
+              ],
+              [
+                56,
+                84,
+                33,
+                211,
+                35
+              ],
+              [
+                32,
+                48,
+                33,
+                31,
+                31
+              ]
+            ],
+            "bgr_sha256": "434002c9766614526426529906c0b1d4005897afae91d9fc695ae59f12741fc7",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                216,
+                33,
+                37
+              ],
+              [
+                56,
+                12,
+                27,
+                30,
+                211
+              ],
+              [
+                8,
+                84,
+                41,
+                215,
+                221
+              ],
+              [
+                56,
+                84,
+                25,
+                205,
+                41
+              ],
+              [
+                32,
+                48,
+                32,
+                28,
+                31
+              ]
+            ],
+            "bgr_sha256": "3b2ee062552038eaf7f1731876b23d814c5cb58b026adedc48d014b536dc3011",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                210,
+                30,
+                33
+              ],
+              [
+                56,
+                12,
+                28,
+                31,
+                209
+              ],
+              [
+                8,
+                84,
+                47,
+                214,
+                221
+              ],
+              [
+                56,
+                84,
+                28,
+                212,
+                25
+              ],
+              [
+                32,
+                48,
+                31,
+                30,
+                32
+              ]
+            ],
+            "bgr_sha256": "d2d4503279bdeddedf5503cff2101f30eef11052f98f214425ab45e0236dd37e",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                212,
+                31,
+                32
+              ],
+              [
+                56,
+                12,
+                26,
+                31,
+                212
+              ],
+              [
+                8,
+                84,
+                44,
+                212,
+                221
+              ],
+              [
+                56,
+                84,
+                23,
+                211,
+                32
+              ],
+              [
+                32,
+                48,
+                222,
+                218,
+                221
+              ]
+            ],
+            "bgr_sha256": "2e3e32319b2a5810821934f650269e02e0d741175aff45391bab3c443f50a55e",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                210,
+                33,
+                34
+              ],
+              [
+                56,
+                12,
+                34,
+                32,
+                209
+              ],
+              [
+                8,
+                84,
+                46,
+                211,
+                221
+              ],
+              [
+                56,
+                84,
+                28,
+                209,
+                33
+              ],
+              [
+                32,
+                48,
+                217,
+                216,
+                218
+              ]
+            ],
+            "bgr_sha256": "2776c82b747f1c59907e1c5c04a41d6433ec5878f5026137be00b108a4cb157a",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          },
+          {
+            "index": 15,
+            "ok": true,
+            "timestamp_s": 1.5,
+            "label": "00:00:01.50",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                210,
+                31,
+                30
+              ],
+              [
+                56,
+                12,
+                30,
+                32,
+                210
+              ],
+              [
+                8,
+                84,
+                44,
+                212,
+                221
+              ],
+              [
+                56,
+                84,
+                27,
+                211,
+                32
+              ],
+              [
+                32,
+                48,
+                207,
+                219,
+                222
+              ]
+            ],
+            "bgr_sha256": "241b99bafab7a3ef1b7a60a110a640761f5171d1c7105e24886189c1fbb02b13",
+            "synthetic_identity": {
+              "frame_number": 15,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            }
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                211,
+                33,
+                30
+              ],
+              [
+                56,
+                12,
+                30,
+                31,
+                212
+              ],
+              [
+                8,
+                84,
+                41,
+                215,
+                218
+              ],
+              [
+                56,
+                84,
+                33,
+                211,
+                35
+              ],
+              [
+                32,
+                48,
+                33,
+                31,
+                31
+              ]
+            ],
+            "bgr_sha256": "434002c9766614526426529906c0b1d4005897afae91d9fc695ae59f12741fc7",
+            "synthetic_identity": {
+              "frame_number": 0,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1618,
+              "sha256": "bf6ce19cafd2882323b0a57774c1bd5989904faecfadc9eb13ff9ddc615bb978"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.30000000000000004,
+            "label": "00:00:00.30",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                216,
+                33,
+                37
+              ],
+              [
+                56,
+                12,
+                27,
+                30,
+                211
+              ],
+              [
+                8,
+                84,
+                41,
+                215,
+                221
+              ],
+              [
+                56,
+                84,
+                25,
+                205,
+                41
+              ],
+              [
+                32,
+                48,
+                32,
+                28,
+                31
+              ]
+            ],
+            "bgr_sha256": "3b2ee062552038eaf7f1731876b23d814c5cb58b026adedc48d014b536dc3011",
+            "synthetic_identity": {
+              "frame_number": 3,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1555,
+              "sha256": "5e55dddaa51f8d0be3db885c8719f51b3da3c063905577382b083af37a37cf40"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.6000000000000001,
+            "label": "00:00:00.60",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                210,
+                30,
+                33
+              ],
+              [
+                56,
+                12,
+                28,
+                31,
+                209
+              ],
+              [
+                8,
+                84,
+                47,
+                214,
+                221
+              ],
+              [
+                56,
+                84,
+                28,
+                212,
+                25
+              ],
+              [
+                32,
+                48,
+                31,
+                30,
+                32
+              ]
+            ],
+            "bgr_sha256": "d2d4503279bdeddedf5503cff2101f30eef11052f98f214425ab45e0236dd37e",
+            "synthetic_identity": {
+              "frame_number": 6,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1523,
+              "sha256": "809d136e0cce9e2231dfbed073250fad2ea84bb2dfa43e2ae9899e9e609ff04b"
+            }
+          },
+          {
+            "index": 9,
+            "ok": true,
+            "timestamp_s": 0.9,
+            "label": "00:00:00.90",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                212,
+                31,
+                32
+              ],
+              [
+                56,
+                12,
+                26,
+                31,
+                212
+              ],
+              [
+                8,
+                84,
+                44,
+                212,
+                221
+              ],
+              [
+                56,
+                84,
+                23,
+                211,
+                32
+              ],
+              [
+                32,
+                48,
+                222,
+                218,
+                221
+              ]
+            ],
+            "bgr_sha256": "2e3e32319b2a5810821934f650269e02e0d741175aff45391bab3c443f50a55e",
+            "synthetic_identity": {
+              "frame_number": 9,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1499,
+              "sha256": "2657398df92df225dc67517f02f318d97112afab6e62d174e66310c9feed0a47"
+            }
+          },
+          {
+            "index": 12,
+            "ok": true,
+            "timestamp_s": 1.2000000000000002,
+            "label": "00:00:01.20",
+            "width": 64,
+            "height": 96,
+            "pixel_probes": [
+              [
+                8,
+                12,
+                210,
+                33,
+                34
+              ],
+              [
+                56,
+                12,
+                34,
+                32,
+                209
+              ],
+              [
+                8,
+                84,
+                46,
+                211,
+                221
+              ],
+              [
+                56,
+                84,
+                28,
+                209,
+                33
+              ],
+              [
+                32,
+                48,
+                217,
+                216,
+                218
+              ]
+            ],
+            "bgr_sha256": "2776c82b747f1c59907e1c5c04a41d6433ec5878f5026137be00b108a4cb157a",
+            "synthetic_identity": {
+              "frame_number": 12,
+              "corner_colors": [
+                1,
+                4,
+                6,
+                2
+              ]
+            },
+            "jpeg": {
+              "width": 39,
+              "height": 59,
+              "bytes": 1489,
+              "sha256": "413d93d11934e0ab95b0a9cf2c2d42d898531f3554462b43d1e51d7f1fd61704"
+            }
+          }
+        ]
+      }
+    },
+    "astronaut-person.mp4": {
+      "scenario": "Public domain portrait with a positive fixed-model person detection",
+      "container": {
+        "streams": [
+          {
+            "codec_name": "h264",
+            "width": 320,
+            "height": 320,
+            "has_b_frames": 2,
+            "r_frame_rate": "8/1",
+            "avg_frame_rate": "8/1",
+            "start_time": "0.000000",
+            "duration": "1.000000",
+            "nb_frames": "8",
+            "disposition": {
+              "default": 1
+            },
+            "side_data_list": [
+              {}
+            ]
+          }
+        ],
+        "format": {
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "start_time": "0.000000",
+          "duration": "1.000000"
+        },
+        "packet_count": 8,
+        "packets_without_pts": 0,
+        "distinct_pts_steps": [
+          2048
+        ]
+      },
+      "file_sha256": "5522dbe556c53bf7c35e754ff2d4153c91764e248198df129123aae4952b3cc0",
+      "metadata": {
+        "opened": true,
+        "frame_count": 8,
+        "fps": 8.0,
+        "width": 320,
+        "height": 320,
+        "orientation_deg": 0
+      },
+      "yolo": {
+        "stride": 3,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "fdd2694b029bef74ab6a3a260e06581a617f10d87184cbbfda6620cbf90a2cff"
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.375,
+            "label": "00:00:00.38",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "ba2d8286ccf20c21beb64a32925892e448fa1d3aef3db4aff8773c188358960e"
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.75,
+            "label": "00:00:00.75",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "7264b5d4c7f31f60600679365d3e437cb638c6972bd79397dfa9b3239f2e09ca"
+          }
+        ]
+      },
+      "vlm": {
+        "max_frames": 5,
+        "max_size": 59,
+        "quality": 80,
+        "samples": [
+          {
+            "index": 0,
+            "ok": true,
+            "timestamp_s": 0.0,
+            "label": "00:00:00.00",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "fdd2694b029bef74ab6a3a260e06581a617f10d87184cbbfda6620cbf90a2cff",
+            "jpeg": {
+              "width": 59,
+              "height": 59,
+              "bytes": 2328,
+              "sha256": "4b019f76504a183d8bca5c79896a8c95182beee5dca2bee1f9d2df906c859d4a"
+            }
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "timestamp_s": 0.125,
+            "label": "00:00:00.12",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "0cfd5b06dd6fecdb6ed41e3aa89582a2ef19c74d3076f4eb6d15f90156abd278",
+            "jpeg": {
+              "width": 59,
+              "height": 59,
+              "bytes": 2324,
+              "sha256": "55eac68fbd6e1fdf728af562d2c49bbf1e4a6a427f621e347c387205fee8ee62"
+            }
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "timestamp_s": 0.375,
+            "label": "00:00:00.38",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "ba2d8286ccf20c21beb64a32925892e448fa1d3aef3db4aff8773c188358960e",
+            "jpeg": {
+              "width": 59,
+              "height": 59,
+              "bytes": 2326,
+              "sha256": "5ae55b00f6dbced67becef11e3d3fd7af841f71b84eeda9b3d7170a5ff7a1b73"
+            }
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "timestamp_s": 0.5,
+            "label": "00:00:00.50",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "289f2b060c849f83e96f1259d68802ac7239a90f32b59d0bff2e825baa376e24",
+            "jpeg": {
+              "width": 59,
+              "height": 59,
+              "bytes": 2326,
+              "sha256": "8472afeb3a8fa85d732b01b356192c945ac2d2f203881328e344cff5deecc1c2"
+            }
+          },
+          {
+            "index": 6,
+            "ok": true,
+            "timestamp_s": 0.75,
+            "label": "00:00:00.75",
+            "width": 320,
+            "height": 320,
+            "pixel_probes": [
+              [
+                40,
+                40,
+                165,
+                175,
+                185
+              ],
+              [
+                280,
+                40,
+                174,
+                175,
+                176
+              ],
+              [
+                40,
+                280,
+                68,
+                102,
+                209
+              ],
+              [
+                280,
+                280,
+                54,
+                53,
+                58
+              ],
+              [
+                160,
+                160,
+                17,
+                18,
+                22
+              ]
+            ],
+            "bgr_sha256": "7264b5d4c7f31f60600679365d3e437cb638c6972bd79397dfa9b3239f2e09ca",
+            "jpeg": {
+              "width": 59,
+              "height": 59,
+              "bytes": 2327,
+              "sha256": "8d4c8a8f0e2b8d4d1523a51b8bcf2218d531ec034dfed638e0f86161bb73c434"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -12,7 +12,7 @@ Completed clips still reach YOLO and the OpenAI-compatible analyzer through Pyth
 - Package one HomeSec distribution with Maturin, a pre-Cargo native bootstrap and the existing verified FFmpeg source pin. Installations must not select system media libraries or retain an OpenCV-wheel decoder bypass.
 - Verify correctness, worker failure/recovery, packaging and paired baseline performance before enabling the new path; retain provider calls, inference, retries, alerts and repository ownership in Python.
 
-Leonidas confirmed cooperative cancellation/pool recovery, equivalent-image parity and one-package Maturin packaging on 2026-10-18. This PR contains planning artifacts only.
+Leonidas confirmed cooperative cancellation/pool recovery, equivalent-image parity and one-package Maturin packaging on 2026-10-18. [Implementation status](tasks.md) records the evidence for each completed task.
 
 ## Capabilities
 

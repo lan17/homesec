@@ -1,0 +1,158 @@
+name: Native package
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/check_native_package.py'
+      - '.github/workflows/native-package.yml'
+      - '.github/workflows/release.yaml'
+      - 'build_backend.py'
+      - 'native/clip_preparation/**'
+      - 'native/webrtc/Cargo.toml'
+      - 'native/webrtc/build_native.py'
+      - 'native/webrtc/tests/fixtures/**'
+      - 'pyproject.toml'
+      - 'rust-toolchain.toml'
+      - 'src/homesec/**'
+      - 'tests/homesec/bench_clip_preparation.py'
+      - 'tests/homesec/fixtures/clip_preparation/**'
+      - 'uv.lock'
+  workflow_call:
+    inputs:
+      source-ref:
+        description: Exact base revision for the source checkout.
+        type: string
+        required: true
+      release-tag:
+        description: Optional locally prepared release tag from the caller's bundle.
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        if: inputs.release-tag != ''
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}
+      - name: Check out the exact release candidate
+        if: inputs.release-tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          git fetch "$RUNNER_TEMP/release.bundle" "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          git switch --detach "$RELEASE_TAG"
+      - uses: astral-sh/setup-uv@v3
+      - name: Build source distribution
+        run: |
+          rustup show active-toolchain
+          uv build --sdist --out-dir sdist
+          uvx twine==7.0.0 check --strict sdist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-sdist
+          path: sdist/*.tar.gz
+          if-no-files-found: error
+
+  wheel:
+    needs: sdist
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            identifier: cp310-manylinux_x86_64
+          - runner: ubuntu-24.04-arm
+            identifier: cp310-manylinux_aarch64
+          - runner: macos-15
+            identifier: cp310-macosx_arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - uses: astral-sh/setup-uv@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-sdist
+          path: sdist
+      - name: Set up macOS build prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          brew install pkgconf
+          clang_lib="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$clang_lib/libclang.dylib"
+          printf 'LIBCLANG_PATH=%s\n' "$clang_lib" >> "$GITHUB_ENV"
+          rustup show active-toolchain
+      - name: Build and repair wheel from the source distribution
+        env:
+          BUILD_IDENTIFIER: ${{ matrix.identifier }}
+          CIBW_BUILD_FRONTEND: build
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_BEFORE_ALL_LINUX: >-
+            dnf install -y clang-devel pkgconf-pkg-config nasm &&
+            curl -fsSL https://sh.rustup.rs -o /tmp/homesec-rustup.sh &&
+            sh /tmp/homesec-rustup.sh -y --profile minimal --default-toolchain none
+          # Let cibuildwheel run auditwheel after Maturin emits the native Linux wheel.
+          CIBW_ENVIRONMENT_LINUX: >-
+            PATH="/root/.cargo/bin:$PATH" MATURIN_PEP517_ARGS="--auditwheel skip"
+        run: |
+          uvx --from cibuildwheel==4.3.2 cibuildwheel --only "$BUILD_IDENTIFIER" sdist/*.tar.gz
+      # cibuildwheel checks the advertised stable ABI as part of wheel repair.
+      - name: Inspect wheel portability and metadata
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            uvx auditwheel==6.8.2 show wheelhouse/*.whl
+          fi
+          uvx twine==7.0.0 check --strict wheelhouse/*.whl
+      - name: Set up Linux OpenCV runtime prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64
+      - name: Install and decode with every supported CPython
+        shell: bash
+        env:
+          BUILD_IDENTIFIER: ${{ matrix.identifier }}
+        run: |
+          for version in 3.10 3.11 3.12 3.13 3.14; do
+            test_dir=$(mktemp -d "$RUNNER_TEMP/homesec-package-$version-XXXXXX")
+            trap 'rm -rf -- "$test_dir"' EXIT
+            venv="$test_dir/venv"
+            export UV_CACHE_DIR="$test_dir/cache"
+            uv venv --python "$version" "$venv"
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              uv pip install --python "$venv/bin/python" --index https://download.pytorch.org/whl/cpu torch torchvision
+            fi
+            uv pip install --python "$venv/bin/python" wheelhouse/*.whl
+            "$venv/bin/python" .github/scripts/check_native_package.py "$BUILD_IDENTIFIER" wheelhouse/*.whl
+            rm -rf -- "$test_dir"
+            trap - EXIT
+          done
+      - name: Compare the installed wheel with the frozen image reference
+        shell: bash
+        run: |
+          test_dir=$(mktemp -d "$RUNNER_TEMP/homesec-image-parity-XXXXXX")
+          trap 'rm -rf -- "$test_dir"' EXIT
+          export UV_CACHE_DIR="$test_dir/cache"
+          python="$test_dir/venv/bin/python"
+          uv venv --python 3.13 "$test_dir/venv"
+          uv export --locked --no-dev --no-emit-project --no-hashes --format requirements.txt \
+            | grep -E '^(numpy|opencv-python|pillow|psutil|pydantic)==' > "$test_dir/reference.txt"
+          uv pip install --python "$python" --requirements "$test_dir/reference.txt"
+          uv pip install --python "$python" --no-deps wheelhouse/*.whl
+          "$python" -m tests.homesec.bench_clip_preparation --native-images --output "$test_dir/image-parity.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-wheel-${{ matrix.identifier }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
