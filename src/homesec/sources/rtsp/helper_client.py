@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable
 from queue import Empty, Queue
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Generic, TypeVar
 
 from pydantic import BaseModel
@@ -31,6 +31,10 @@ class HelperError(RuntimeError):
 
 class HelperTimeoutError(HelperError):
     """The typed transport could not complete before its caller deadline."""
+
+
+class HelperCancelledError(HelperError):
+    """The caller stopped waiting for a request reply."""
 
 
 RequestT = TypeVar("RequestT", bound=BaseModel)
@@ -79,7 +83,24 @@ class HelperClient(Generic[RequestT, ReplyT]):
         return result
 
     def request(self, command: str, *, timeout_s: float = 2.0, **fields: object) -> ReplyT:
+        return self._request(command, timeout_s, fields, None)
+
+    def request_cancellable(
+        self,
+        command: str,
+        *,
+        timeout_s: float,
+        cancel_event: Event,
+        **fields: object,
+    ) -> ReplyT:
+        return self._request(command, timeout_s, fields, cancel_event)
+
+    def _request(
+        self, command: str, timeout_s: float, fields: dict[str, object], cancel_event: Event | None
+    ) -> ReplyT:
         deadline = time.monotonic() + timeout_s
+        if cancel_event is not None and cancel_event.is_set():
+            raise HelperCancelledError(f"{self._context} helper command cancelled")
         request_id = str(uuid.uuid4())
         waiter: Queue[ReplyT | None] = Queue(maxsize=1)
         with self._pending_lock:
@@ -99,17 +120,33 @@ class HelperClient(Generic[RequestT, ReplyT]):
             payload = request.model_dump_json(exclude_none=True).encode() + b"\n"
             if len(payload) > _MAX_MESSAGE_BYTES:
                 raise HelperError(f"{self._context} helper request exceeds limit")
-            self._write(payload, deadline)
-            try:
-                result = waiter.get(timeout=max(0.0, deadline - time.monotonic()))
-            except Empty as exc:
-                raise HelperTimeoutError(f"{self._context} helper command timed out") from exc
+            # Finish writing each command intact so a cancelled reply wait
+            # cannot leave part of a request on the shared control stream.
+            write_deadline = (
+                deadline if cancel_event is None else min(deadline, time.monotonic() + 2)
+            )
+            self._write(payload, write_deadline)
+            result = self._wait_reply(waiter, deadline, cancel_event)
             if result is None:
                 raise HelperError(f"{self._context} helper disconnected")
             return result
         finally:
             with self._pending_lock:
                 self._pending.pop(request_id, None)
+
+    def _wait_reply(
+        self, waiter: Queue[ReplyT | None], deadline: float, cancel_event: Event | None
+    ) -> ReplyT | None:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise HelperCancelledError(f"{self._context} helper command cancelled")
+            remaining = max(0.0, deadline - time.monotonic())
+            wait = remaining if cancel_event is None else min(remaining, 0.05)
+            try:
+                return waiter.get(timeout=wait)
+            except Empty as exc:
+                if remaining <= wait:
+                    raise HelperTimeoutError(f"{self._context} helper command timed out") from exc
 
     def _write(self, payload: bytes, deadline: float) -> None:
         if not self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):

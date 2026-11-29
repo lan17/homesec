@@ -551,6 +551,37 @@ fn recording_start_acknowledges_an_idr_before_rotation_can_stop_the_old_clip() {
 }
 
 #[test]
+fn independent_recording_allows_a_keyframe_after_the_connection_deadline() {
+    // Given: An RTSP camera responds promptly and sends video continuously, but
+    // its first complete IDR comes after the default transport timeout.
+    let camera = RtspCamera::start("DELAYED_IDR");
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("delayed.mp4");
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+
+    // When: A separate recorder opens the stream with two-second transport deadlines.
+    let started = Instant::now();
+    helper.success(json!({
+        "command": "start_recording",
+        "recording_id": "delayed",
+        "rtsp_url": camera.url,
+        "output_path": clip,
+        "audio_mode": "none",
+        "repair_small_stream_dts": true,
+        "connect_timeout_s": 2.0,
+        "io_timeout_s": 2.0
+    }));
+    assert!(started.elapsed() > Duration::from_secs(2));
+    helper.stop_recording("delayed");
+
+    // Then: The late keyframe still starts a playable clip on this one connection.
+    assert_decode(&clip, false);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn forced_helper_abort_leaves_only_an_unpublished_partial_clip() {
     // Given: An active recording writes only its private temporary filename.
     let camera = RtspCamera::start("H264");

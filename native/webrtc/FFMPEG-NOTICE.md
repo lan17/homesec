@@ -32,10 +32,12 @@ SHA-256: `7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3`
 `native/webrtc/build_native.py` in the corresponding
 [HomeSec source revision](https://github.com/lan17/homesec) contains the complete
 configure/build recipe and the narrow HomeSec changes to
-`libavformat/rtsp.c`, `libavformat/rtspcodes.h`, `libavformat/rtpdec_qt.c`, and
+`libavformat/rtsp.c`, `libavformat/rtsp.h`, `libavformat/rtspdec.c`,
+`libavformat/rtspcodes.h`, `libavformat/rtpdec_qt.c`, and
 `libavcodec/h264_parser.c`. The patches bound RTSP control messages and incomplete
 H.264 access units, map explicit RTSP session limits to a private error tag, and
-preserve ALAC codec metadata from QuickTime RTP during stream probing.
+preserve ALAC codec metadata from QuickTime RTP during stream probing. The
+RTSP demuxer also supports separate TCP handshake and media I/O deadlines.
 
 From that checkout, run `make rust-build` to verify the source archives,
 reapply the source changes, build the private static libraries and rebuild the

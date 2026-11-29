@@ -263,6 +263,12 @@ def test_parallel_builds_share_cache_and_repair_incomplete_install(
             (source / "libavformat/rtsp.c").write_text(
                 "\n".join(original for original, _ in build_native.FFMPEG_RTSP_PATCH)
             )
+            (source / "libavformat/rtsp.h").write_text(
+                build_native.FFMPEG_RTSP_TIMEOUT_STATE_PATCH[0]
+            )
+            (source / "libavformat/rtspdec.c").write_text(
+                build_native.FFMPEG_RTSP_TIMEOUT_PLAY_PATCH[0]
+            )
             (source / "libavformat/rtspcodes.h").write_text(
                 build_native.FFMPEG_RTSP_STATUS_PATCH[0]
             )

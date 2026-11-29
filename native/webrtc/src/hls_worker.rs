@@ -1,6 +1,6 @@
 //! One native HLS publisher. Python owns authorization and the output directory.
 
-use crate::camera_input::InspectionInput;
+use crate::camera_input::{InspectionInput, VideoStart};
 use crate::preview::{HlsVideoMode, HlsVideoOptions, VIDEO_CLOCK, VideoTranscoder};
 use crate::protocol::{self, Control, Reply};
 use crate::recording_audio::AudioConverter;
@@ -181,72 +181,6 @@ impl Track {
             parameters: stream.parameters().clone(),
             clock: stream.time_base(),
         }
-    }
-}
-
-struct VideoStart {
-    can_recover_clock: bool,
-    keyframe: Option<ffmpeg::Packet>,
-    ready: bool,
-}
-
-impl VideoStart {
-    fn new(parameters: &codec::Parameters) -> Self {
-        // SAFETY: The owned stream parameters outlive this read.
-        let can_recover_clock = unsafe { (*parameters.as_ptr()).video_delay == 0 };
-        Self {
-            can_recover_clock,
-            keyframe: None,
-            ready: false,
-        }
-    }
-
-    fn accept(&mut self, packet: ffmpeg::Packet) -> [Option<ffmpeg::Packet>; 2] {
-        if self.ready {
-            return [Some(packet), None];
-        }
-        // The demuxer can leave the first RTP access unit untimed. Retain at
-        // most one complete keyframe until its immediate successor establishes
-        // the clock. Never guess presentation order for streams with B-frames.
-        if let Some(mut keyframe) = self.keyframe.take()
-            && Self::recover_clock(&mut keyframe, &packet)
-        {
-            self.ready = true;
-            return [Some(keyframe), Some(packet)];
-        }
-        if packet.is_key() {
-            if packet.pts().is_some() && packet.dts().is_some() {
-                self.ready = true;
-                return [Some(packet), None];
-            }
-            if self.can_recover_clock {
-                self.keyframe = Some(packet);
-            }
-        }
-        [None, None]
-    }
-
-    fn recover_clock(keyframe: &mut ffmpeg::Packet, next: &ffmpeg::Packet) -> bool {
-        let duration = if keyframe.duration() > 0 {
-            keyframe.duration()
-        } else {
-            next.duration()
-        };
-        let Some(next_pts) = next.pts().filter(|pts| Some(*pts) == next.dts()) else {
-            return false;
-        };
-        let Some(first_pts) = next_pts.checked_sub(duration).filter(|_| duration > 0) else {
-            return false;
-        };
-        if keyframe.pts().is_some_and(|pts| pts != first_pts)
-            || keyframe.dts().is_some_and(|dts| dts != first_pts)
-        {
-            return false;
-        }
-        keyframe.set_pts(Some(first_pts));
-        keyframe.set_dts(Some(first_pts));
-        keyframe.set_duration(duration);
-        true
     }
 }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -49,6 +50,7 @@ if trace.exists() and mode in (
 ):
     mode = 'normal'
 recordings = {}
+pending_recordings = set()
 peers = {}
 preview = False
 native_preview = False
@@ -110,7 +112,9 @@ for line in sys.stdin:
                 pending = None
     elif command == 'start_recording':
         if mode == 'reject_start':
-            reply.update(ok=False, error_code='unsupported_codec')
+            reply.update(ok=False, error_code='rtsp_keyframe_timeout')
+        elif mode == 'unsafe_recording_error':
+            reply.update(ok=False, error_code='rtsp://private-user:private-password@camera/main')
         else:
             path = Path(request['output_path'])
             if path.exists() or path.is_symlink():
@@ -119,6 +123,11 @@ for line in sys.stdin:
             path.with_name(path.name + '.partial').write_bytes(b'container pending finish')
             recordings[request['recording_id']] = path
             reply['recording_active'] = True
+            if mode == 'pending_recording_start' or (
+                mode == 'pending_recording_rotation' and len(recordings) > 1
+            ):
+                pending_recordings.add(request['recording_id'])
+                continue
             if mode == 'publish_then_exit':
                 path.with_name(path.name + '.partial').replace(path)
                 sys.exit(0)
@@ -131,7 +140,10 @@ for line in sys.stdin:
             emit({'request_id': request['request_id'], 'ok': False, 'error_code': 'recording_failed'})
             continue
         path = recordings.pop(request['recording_id'], None)
-        if path is not None and mode != 'finish_failure':
+        if request['recording_id'] in pending_recordings:
+            pending_recordings.remove(request['recording_id'])
+            reply['recording_finalized'] = False
+        elif path is not None and mode != 'finish_failure':
             path.with_name(path.name + '.partial').replace(path)
             reply['recording_finalized'] = True
             if mode == 'publish_during_teardown':
@@ -675,6 +687,148 @@ def test_source_hands_off_only_finalized_native_files(
             "audio_enabled": True,
         }
         assert "ffmpeg_args" not in preview_start
+    finally:
+        source.cleanup()
+
+
+def _source_with_compatible_recording(helper: Path, output_dir: Path) -> RTSPSource:
+    url = "rtsp://camera/main"
+    config = RTSPSourceConfig.model_validate(
+        {
+            "rtsp_url": url,
+            "output_dir": str(output_dir),
+            "stream": {"disable_hwaccel": True, "connect_timeout_s": 2.0, "io_timeout_s": 2.0},
+            "__runtime_preview__": {"enabled": False, "config": {"helper_path": str(helper)}},
+        }
+    )
+    source = RTSPSource(config, camera_name="front")
+    source._apply_preflight_outcome(
+        CameraPreflightOutcome(
+            camera_key="synthetic-camera",
+            motion_profile=MotionProfile(input_url=url),
+            recording_profile=profile("pcm_mulaw", "aac"),
+            diagnostics=CameraPreflightDiagnostics(attempted_urls=[url], probes=[]),
+        )
+    )
+    return source
+
+
+@pytest.mark.asyncio
+async def test_source_shutdown_cancels_unacknowledged_recording_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A source whose independent helper accepts a writer but awaits the first keyframe.
+    helper = helper_script(tmp_path, "pending_recording_start")
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    cleaned_up = Event()
+
+    def recording_worker() -> None:
+        try:
+            source.start_recording()
+        finally:
+            source.cleanup()
+            cleaned_up.set()
+
+    monkeypatch.setattr(source, "_run", recording_worker)
+    await source.start()
+    try:
+        async with asyncio.timeout(2.0):
+            while commands(helper).count("start_recording") != 1:
+                await asyncio.sleep(0.01)
+
+        # When: The source shuts down before the recorder acknowledges playable media.
+        await source.shutdown(timeout=1.0)
+
+        # Then: Cleanup stopped its exact pending writer and reaped the helper before returning.
+        assert cleaned_up.is_set()
+        calls = [entry["request"] for entry in requests(helper)]
+        assert [entry["command"] for entry in calls] == [
+            "start_recording",
+            "stop_recording",
+            "stop",
+        ]
+        assert calls[0]["recording_id"] == calls[1]["recording_id"]
+        assert not list((tmp_path / "recordings").glob("*.mp4"))
+        with pytest.raises(ProcessLookupError):
+            os.kill(requests(helper)[0]["pid"], 0)
+    finally:
+        await asyncio.to_thread(cleaned_up.wait, 12)
+
+
+def test_cancelled_rotation_detaches_only_the_pending_writer(tmp_path: Path) -> None:
+    # Given: A confirmed clip and a new writer awaiting its first keyframe on the same helper.
+    helper = helper_script(tmp_path, "pending_recording_rotation")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    stop = Event()
+    recording = NativeRecorder(
+        session=session,
+        helper_path=str(helper),
+        connect_timeout_s=2.0,
+        io_timeout_s=2.0,
+        stop_event=stop,
+    )
+    recording.configure_profile(profile(), video_codec="h264", audio_codec="aac")
+    first = tmp_path / "old.mp4"
+    next_clip = tmp_path / "next.mp4"
+    try:
+        handle = recording.start(first, tmp_path / "old.log")
+        assert handle is not None
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(recording.start, next_clip, tmp_path / "next.log")
+            try:
+                deadline = time.monotonic() + 2.0
+                while commands(helper).count("start_recording") != 2:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+            finally:
+                # When: The source cancels the pending start.
+                stop.set()
+            assert pending.result(timeout=1) is None
+
+        # Then: Only the new writer is detached; ordinary cleanup can still finalize the old clip.
+        calls = [entry["request"] for entry in requests(helper)]
+        assert [entry["command"] for entry in calls] == [
+            "start_recording",
+            "start_recording",
+            "stop_recording",
+        ]
+        assert calls[1]["recording_id"] == calls[2]["recording_id"] != calls[0]["recording_id"]
+        assert recording.is_alive(handle)
+        assert recording.stop(handle, first)
+        assert first.exists()
+        assert not next_clip.exists()
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("reject_start", "rtsp_keyframe_timeout"),
+        ("unsafe_recording_error", "recording_start_failed"),
+    ],
+)
+def test_native_recording_logs_typed_reason_without_a_fake_stderr_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: str, reason: str
+) -> None:
+    # Given: A native recorder refuses a requested profile over its typed control channel.
+    helper = helper_script(tmp_path, mode)
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    try:
+        # When: Starting the selected recording fails.
+        source.start_recording()
+
+        # Then: Telemetry carries a safe reason and no nonexistent FFmpeg log or camera credentials.
+        failures = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_type", None) == "recording_start_error"
+        ]
+        assert len(failures) == 1
+        assert failures[0].__dict__["reason"] == reason
+        assert "stderr_log" not in failures[0].__dict__
+        assert "private-password" not in caplog.text
+        assert not list((tmp_path / "recordings").glob("*.log"))
     finally:
         source.cleanup()
 

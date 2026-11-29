@@ -603,6 +603,7 @@ class RTSPSource(ThreadedClipSource):
             helper_path=helper_path,
             connect_timeout_s=self.rtsp_connect_timeout_s,
             io_timeout_s=self.rtsp_io_timeout_s,
+            stop_event=self._stop_event,
         )
         self._run_state = RTSPRunState.IDLE
         self._motion_rtsp_url = self.detect_rtsp_url
@@ -1083,7 +1084,7 @@ class RTSPSource(ThreadedClipSource):
     ) -> None:
         self.recording_process = proc
         self.output_file = output_file
-        self._stderr_log = stderr_log
+        self._stderr_log = None if isinstance(self._recorder, NativeRecorder) else stderr_log
         self.recording_start_time = start_mono
         self.recording_start_wall = start_wall
         self._recording_id = output_file.name
@@ -1399,6 +1400,11 @@ class RTSPSource(ThreadedClipSource):
         """Return True if motion detected in frame."""
         return self._motion_detector.detect(frame, threshold=threshold)
 
+    def _recording_failure_fields(self) -> dict[str, object]:
+        if isinstance(self._recorder, NativeRecorder) and self._recorder.failure_reason is not None:
+            return {"reason": self._recorder.failure_reason}
+        return {}
+
     def check_recording_health(self) -> bool:
         """Check if recording process is still alive."""
         if self.recording_process and not self._recorder.is_alive(self.recording_process):
@@ -1415,13 +1421,14 @@ class RTSPSource(ThreadedClipSource):
                         recording_path=str(output_file),
                         exit_code=exit_code,
                         pid=proc.pid,
+                        **self._recording_failure_fields(),
                     ),
                 )
 
             log_file: Path | None = None
             if self._stderr_log and self._stderr_log.exists():
                 log_file = self._stderr_log
-            elif output_file:
+            elif output_file and not isinstance(self._recorder, NativeRecorder):
                 stem = output_file.stem
                 if "motion_" in stem:
                     prefix_part, timestamp = stem.split("motion_", 1)
@@ -1448,7 +1455,7 @@ class RTSPSource(ThreadedClipSource):
 
     def start_recording(self) -> None:
         """Start a recording with the selected audio profile."""
-        if self.recording_process:
+        if self.recording_process or self._stop_event.is_set():
             return
         now = self._clock.now()
         if not self._recording_backoff_ready(now):
@@ -1457,9 +1464,14 @@ class RTSPSource(ThreadedClipSource):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         output_file, stderr_log = self._make_recording_paths(timestamp)
+        log_fields = (
+            {} if isinstance(self._recorder, NativeRecorder) else {"stderr_log": str(stderr_log)}
+        )
 
         proc = self._recorder.start(output_file, stderr_log)
         if not proc:
+            if self._stop_event.is_set():
+                return
             self._bump_recording_backoff(now)
             logger.error(
                 "Recording failed to start",
@@ -1467,7 +1479,8 @@ class RTSPSource(ThreadedClipSource):
                     "recording_start_error",
                     recording_id=output_file.name,
                     recording_path=str(output_file),
-                    stderr_log=str(stderr_log),
+                    **log_fields,
+                    **self._recording_failure_fields(),
                 ),
             )
             return
@@ -1482,17 +1495,18 @@ class RTSPSource(ThreadedClipSource):
         self._reset_recording_backoff()
 
         logger.info("Started recording: %s (PID: %s)", output_file, proc.pid)
-        logger.debug("Recording logs: %s", stderr_log)
+        if log_fields:
+            logger.debug("Recording logs: %s", stderr_log)
         logger.info(
             "Recording started",
             extra=self._event_extra(
                 "recording_start",
                 recording_id=output_file.name,
                 recording_path=str(output_file),
-                stderr_log=str(stderr_log),
                 pid=proc.pid,
                 detect_stream_source=getattr(self, "_detect_rtsp_url_source", None),
                 detect_stream_is_same=(self.detect_rtsp_url == self.rtsp_url),
+                **log_fields,
             ),
         )
 
@@ -1529,7 +1543,10 @@ class RTSPSource(ThreadedClipSource):
             logger.warning(
                 "Skipping clip handoff because recording was not finalized: %s",
                 output_file,
-                extra={"recording_id": output_file.name if output_file else None},
+                extra={
+                    "recording_id": output_file.name if output_file else None,
+                    **self._recording_failure_fields(),
+                },
             )
             return False
         return True
@@ -1589,7 +1606,12 @@ class RTSPSource(ThreadedClipSource):
                 self._finalize_clip(old_output, old_started_wall, old_started_mono)
             return
 
-        logger.warning("Rotation start failed; stopping current recording and retrying")
+        if self._stop_event.is_set():
+            return  # Normal source cleanup still owns the previous clip.
+        logger.warning(
+            "Rotation start failed; stopping current recording and retrying",
+            extra=self._recording_failure_fields(),
+        )
         proc, output_file, started_mono, started_wall = self._clear_recording_state()
         if proc is not None and self._stop_recording_process(proc, output_file):
             self._finalize_clip(output_file, started_wall, started_mono)

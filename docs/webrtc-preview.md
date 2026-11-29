@@ -142,8 +142,9 @@ motion retain their own consumers.
 Native media assembly and delivery queues have byte and count limits. The pinned
 RTSP implementations cap aggregate response headers and body at 256 KiB.
 Compressed packets and encoded video are limited to 2 MiB per access unit.
-Each preview consumer has its own bounded queue, and encoded output holds eight
-video units and 64 Opus packets. Overflow stops the preview consumer and leaves
+Each preview consumer has its own bounded queue, and encoded output holds 72
+video units and 128 Opus packets, including room for the bounded discovery burst.
+Overflow stops the preview consumer and leaves
 healthy recording active. Stop and parent disconnect retire the owned native
 worker. See the [shared Rust media architecture](shared-rust-media.md) for the
 input, recorder, and lifecycle contracts.

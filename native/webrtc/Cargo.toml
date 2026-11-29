@@ -53,6 +53,9 @@ str0m = { version = "0.24", default-features = false, features = ["rust-crypto"]
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 url = "2"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [dev-dependencies]
 socket2 = "=0.6.5"
 tempfile = "3"

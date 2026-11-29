@@ -243,14 +243,19 @@ class RustWebRTCLivePublisher:
                     if not self._isolation_supported:
                         # An older shared helper rejects the new nested request field.
                         self._isolated_input = False
-                if not ready.native_preview:
+                if ready.native_preview:
+                    try:
+                        response = self._start_media(helper)
+                    except HelperError:
+                        response = _HelperMessage(ok=False)
+                    if not response.ok and self._can_isolate(helper):
+                        response = self._restart_isolated(helper, generation)
+                elif self._config.video_codec == "copy" and not self._config.audio_enabled:
+                    # Older standalone helpers support native video-only RTSP
+                    # copy through start without preview settings.
+                    response = helper.request("start", rtsp_url=self._rtsp_url, timeout_s=10.0)
+                else:
                     raise HelperError("Preview helper lacks native media support")
-                try:
-                    response = self._start_media(helper)
-                except HelperError:
-                    response = _HelperMessage(ok=False)
-                if not response.ok and self._can_isolate(helper):
-                    response = self._restart_isolated(helper, generation)
                 if not response.ok:
                     raise HelperError("Preview media startup failed")
                 with self._lock:

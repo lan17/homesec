@@ -29,8 +29,13 @@ const PACKETS: usize = 16;
 const MAX_STREAMS: usize = 2;
 pub(crate) const RETIREMENT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_RECORDINGS: usize = 2; // Old and new clip overlap at policy-controlled rotation.
+const RECORDING_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 type Failure = Arc<Mutex<Option<&'static str>>>;
 type Result<T> = std::result::Result<T, &'static str>;
+
+fn recording_startup_timeout(connect: Duration, io: Duration) -> Duration {
+    (connect + io).max(RECORDING_STARTUP_TIMEOUT)
+}
 
 struct Consumer {
     sender: mpsc::SyncSender<Packet>,
@@ -263,12 +268,23 @@ impl SharedRuntime {
                 let _ = waker.wake();
                 Ok(())
             };
-            let source = if input.mode == InputMode::Wallclock {
-                CameraInput::start_with_clock(input.url.clone(), false, connect, io, true, deliver)?
-            } else if input.mode == InputMode::Preview {
-                CameraInput::start_preview(input.url.clone(), connect, io, deliver)?
-            } else {
-                CameraInput::start(input.url.clone(), false, connect, io, deliver)?
+            let source = match input.mode {
+                InputMode::CompatibleRecording | InputMode::Wallclock => {
+                    CameraInput::start_recording(
+                        input.url.clone(),
+                        connect,
+                        io,
+                        input.mode == InputMode::Wallclock,
+                        recording_startup_timeout(connect, io),
+                        deliver,
+                    )?
+                }
+                InputMode::Preview => {
+                    CameraInput::start_preview(input.url.clone(), connect, io, deliver)?
+                }
+                InputMode::Shared => {
+                    CameraInput::start(input.url.clone(), false, connect, io, deliver)?
+                }
             };
             self.inputs.insert(input.clone(), Input { source, hub });
         }
@@ -727,6 +743,12 @@ impl SharedRuntime {
             }
             (RecordingTimestampMode::Stream, false) => (InputMode::Shared, DtsPolicy::Strict),
         };
+        let startup_timeout = if mode == InputMode::Shared {
+            connect + io
+        } else {
+            recording_startup_timeout(connect, io)
+        };
+        let startup_deadline = Instant::now() + startup_timeout;
         let input = InputKey { url, mode };
         // Libavformat releases its buffered discovery packets as a burst.
         // A recorder preserves those packets without stalling the shared input.
@@ -753,8 +775,7 @@ impl SharedRuntime {
                     &path,
                     audio,
                     dts_policy,
-                    connect,
-                    io,
+                    startup_deadline,
                     &thread_state,
                     &thread_failure,
                     &thread_stop,
@@ -783,7 +804,7 @@ impl SharedRuntime {
                 thread: Some(worker),
                 start_request: Some(request),
                 stop_request: None,
-                deadline: Instant::now() + connect + io,
+                deadline: startup_deadline,
             },
         );
         Ok(())
@@ -1161,8 +1182,7 @@ fn record(
     path: &Path,
     audio: RecordingAudioMode,
     dts_policy: DtsPolicy,
-    connect: Duration,
-    io: Duration,
+    startup_deadline: Instant,
     state: &Mutex<RecordingState>,
     failure: &Failure,
     stop: &AtomicBool,
@@ -1171,7 +1191,12 @@ fn record(
     if path.symlink_metadata().is_ok() {
         return Err("recording_path_invalid");
     }
-    let metadata = wait_metadata(&hub, stop, failure, connect + io)?;
+    let metadata = wait_metadata(
+        &hub,
+        stop,
+        failure,
+        startup_deadline.saturating_duration_since(Instant::now()),
+    )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
     let mut converter = None;
     let audio_config = match audio {
@@ -1201,13 +1226,15 @@ fn record(
         converted_audio |= result == crate::recording::WriteOutcome::Written;
         Ok(())
     };
-    let deadline = Instant::now() + io;
     let mut epoch = None;
     let mut audio_started = false;
     let mut count = 0_u64;
     loop {
         if let Some(code) = failure_code(failure) {
             return Err(code);
+        }
+        if epoch.is_none() && Instant::now() >= startup_deadline {
+            return Err("recording_keyframe_timeout");
         }
         let mut packet = if stop.load(Ordering::Acquire) {
             match packets.try_recv() {
@@ -1216,9 +1243,6 @@ fn record(
             }
         } else {
             let Some(packet) = receive(&packets, stop)? else {
-                if epoch.is_none() && Instant::now() >= deadline {
-                    return Err("recording_keyframe_timeout");
-                }
                 continue;
             };
             packet
@@ -1301,10 +1325,29 @@ fn record(
     if let Some(code) = failure_code(failure) {
         return Err(code);
     }
-    // Atomic publication without replacing a concurrently created final file.
-    // The temporary and final path share a directory/filesystem by construction.
-    std::fs::hard_link(&partial, path).map_err(|_| "recording_publish_failed")?;
-    let _ = std::fs::remove_file(&partial);
+    publish_recording(&partial, path)
+}
+
+fn publish_recording(partial: &Path, path: &Path) -> Result<()> {
+    // The temporary and final paths share one directory. Both operations
+    // publish atomically and refuse to replace an existing destination.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+
+        match renameat_with(CWD, partial, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Some kernels and filesystems do not support no-replace rename.
+            Err(error)
+                if matches!(error, Errno::NOSYS | Errno::INVAL | Errno::NOTSUP)
+                    || error == Errno::OPNOTSUPP => {}
+            Err(_) => return Err("recording_publish_failed"),
+        }
+    }
+
+    std::fs::hard_link(partial, path).map_err(|_| "recording_publish_failed")?;
+    let _ = std::fs::remove_file(partial);
     Ok(())
 }
 
@@ -1651,6 +1694,43 @@ fn annex_nals(bytes: &[u8]) -> Vec<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishing_moves_the_completed_recording_to_its_final_name() {
+        // Given: The writer has closed a complete clip under its partial name.
+        let directory = tempfile::tempdir().unwrap();
+        let partial = directory.path().join("clip.mp4.partial");
+        let output = directory.path().join("clip.mp4");
+        std::fs::write(&partial, b"complete clip").unwrap();
+
+        // When: The worker publishes the clip.
+        publish_recording(&partial, &output).unwrap();
+
+        // Then: The completed bytes exist under the final name only.
+        assert_eq!(std::fs::read(output).unwrap(), b"complete clip");
+        assert!(!partial.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_preserves_a_dangling_symlink_at_the_final_name() {
+        // Given: The final name has been claimed by a dangling symlink.
+        let directory = tempfile::tempdir().unwrap();
+        let partial = directory.path().join("clip.mp4.partial");
+        let output = directory.path().join("clip.mp4");
+        let other = directory.path().join("other.mp4");
+        std::fs::write(&partial, b"complete clip").unwrap();
+        std::os::unix::fs::symlink(&other, &output).unwrap();
+
+        // When: The worker tries to publish the clip.
+        let result = publish_recording(&partial, &output);
+
+        // Then: Neither the symlink nor the unpublished recording was replaced.
+        assert_eq!(result, Err("recording_publish_failed"));
+        assert_eq!(std::fs::read_link(output).unwrap(), other);
+        assert_eq!(std::fs::read(partial).unwrap(), b"complete clip");
+        assert!(!other.exists());
+    }
 
     fn attach(hub: &mut Hub, id: &str, audio: bool) -> (mpsc::Receiver<Packet>, Failure) {
         let (sender, receiver) = mpsc::sync_channel(1);

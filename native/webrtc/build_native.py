@@ -541,6 +541,12 @@ def build_x264(
 
 FFMPEG_RTSP_PATCH: tuple[tuple[str, str], ...] = (
     (
+        '    { "initial_pause",',
+        '    { "homesec_media_timeout", "interleaved media I/O timeout in microseconds", '
+        "OFFSET(homesec_media_timeout), AV_OPT_TYPE_INT64, {.i64 = 0}, 0, INT64_MAX, DEC },\n"
+        '    { "initial_pause",',
+    ),
+    (
         "                av_strlcpy(reply->reason, p, sizeof(reply->reason));",
         "                av_strlcpy(reply->reason, p, sizeof(reply->reason));\n"
         "                /* HomeSec preserves bounded explicit camera capacity reasons. */\n"
@@ -615,27 +621,38 @@ FFMPEG_RTP_QT_ALAC_PATCH = (
 )
 
 
+FFMPEG_RTSP_TIMEOUT_STATE_PATCH = (
+    "    int64_t stimeout;",
+    "    int64_t stimeout;\n    int64_t homesec_media_timeout;",
+)
+
+FFMPEG_RTSP_TIMEOUT_PLAY_PATCH = (
+    "    return 0;\n\nfail:\n    rtsp_read_close(s);",
+    "    /* The connection timeout was used through PLAY. Probe and read media\n"
+    "     * with the separate I/O timeout on the existing TCP transport. */\n"
+    "    if (rt->homesec_media_timeout > 0 && rt->rtsp_hd &&\n"
+    "        rt->lower_transport == RTSP_LOWER_TRANSPORT_TCP)\n"
+    "        rt->rtsp_hd->rw_timeout = rt->homesec_media_timeout;\n\n"
+    "    return 0;\n\nfail:\n    rtsp_read_close(s);",
+)
+
+
 def patch_ffmpeg_rtsp(source: Path) -> None:
     """Apply the RTSP and RTP compatibility fixes to the verified pinned source."""
-    path = source / "libavformat/rtsp.c"
-    text = path.read_text()
-    for original, replacement in FFMPEG_RTSP_PATCH:
-        if text.count(original) != 1:
-            raise RuntimeError("Pinned FFmpeg RTSP patch context differs from verified source")
-        text = text.replace(original, replacement)
-    path.write_text(text)
-    codes = source / "libavformat/rtspcodes.h"
-    text = codes.read_text()
-    original, replacement = FFMPEG_RTSP_STATUS_PATCH
-    if text.count(original) != 1:
-        raise RuntimeError("Pinned FFmpeg RTSP status patch context differs from verified source")
-    codes.write_text(text.replace(original, replacement))
-    quicktime = source / "libavformat/rtpdec_qt.c"
-    text = quicktime.read_text()
-    original, replacement = FFMPEG_RTP_QT_ALAC_PATCH
-    if text.count(original) != 1:
-        raise RuntimeError("Pinned FFmpeg QuickTime RTP patch context differs from verified source")
-    quicktime.write_text(text.replace(original, replacement))
+    for filename, patches in (
+        ("rtsp.c", FFMPEG_RTSP_PATCH),
+        ("rtsp.h", (FFMPEG_RTSP_TIMEOUT_STATE_PATCH,)),
+        ("rtspdec.c", (FFMPEG_RTSP_TIMEOUT_PLAY_PATCH,)),
+        ("rtspcodes.h", (FFMPEG_RTSP_STATUS_PATCH,)),
+        ("rtpdec_qt.c", (FFMPEG_RTP_QT_ALAC_PATCH,)),
+    ):
+        path = source / "libavformat" / filename
+        text = path.read_text()
+        for original, replacement in patches:
+            if text.count(original) != 1:
+                raise RuntimeError(f"Pinned FFmpeg patch context differs in {filename}")
+            text = text.replace(original, replacement)
+        path.write_text(text)
     parser = source / "libavcodec/h264_parser.c"
     text = parser.read_text()
     original = "        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {"

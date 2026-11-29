@@ -340,6 +340,9 @@ fn serve_rtsp_camera(
             let _ = writer.lock().unwrap().write_all(response.as_bytes());
             continue;
         }
+        if codec == "SLOW_DESCRIBE" && method == "DESCRIBE" {
+            thread::sleep(Duration::from_millis(800));
+        }
         if codec == "STALL" && method == "DESCRIBE" {
             continue;
         }
@@ -353,9 +356,12 @@ fn serve_rtsp_camera(
             }
             "SETUP" => headers.push_str(&format!("Session: fixture;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved={channel}-{}\r\n", channel + 1)),
             "PLAY" => {
-                headers.push_str(&format!("Session: fixture\r\nRange: npt=0.000-\r\nRTP-Info: url={url}/trackID=0;seq=1;rtptime=0"));
-                if audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
-                headers.push_str("\r\n");
+                headers.push_str("Session: fixture\r\nRange: npt=0.000-\r\n");
+                if codec != "UNTIMED_INITIAL_IDR" {
+                    headers.push_str(&format!("RTP-Info: url={url}/trackID=0;seq=1;rtptime=0"));
+                    if audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
+                    headers.push_str("\r\n");
+                }
             },
             "TEARDOWN" | "GET_PARAMETER" => headers.push_str("Session: fixture\r\n"),
             _ => panic!("Unexpected RTSP method: {method}"),
@@ -426,7 +432,7 @@ fn serve_rtsp_camera(
                         video_channel,
                         nals,
                         partial_idr,
-                        stale_pps || changing_preview,
+                        stale_pps || changing_preview || codec == "UNTIMED_INITIAL_IDR",
                         &codec,
                     );
                 }
@@ -479,9 +485,12 @@ fn stream_h264(
         }
     }
     let mut sequence = if partial_idr { 2_u16 } else { 1_u16 };
-    let mut timestamp = 0_u32;
+    let single_gop = mode == "UNTIMED_INITIAL_IDR";
+    let mut timestamp = if single_gop { 360_000_u32 } else { 0 };
     for (frame_index, frame) in frames.iter().cycle().enumerate() {
-        if stop.load(std::sync::atomic::Ordering::Acquire) {
+        if stop.load(std::sync::atomic::Ordering::Acquire)
+            || (single_gop && frame_index == frames.len())
+        {
             return;
         }
         if mode == "LATE_CLOSE" && frame_index == 30 {

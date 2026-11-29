@@ -186,6 +186,50 @@ def test_video_only_copy_starts_native_rtsp_over_helper_stdin(helper: tuple[Path
         preview.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("video_codec", "audio_enabled", "accepts_preview"),
+    [("copy", False, True), ("copy", True, False), ("h264", False, False)],
+)
+def test_previous_standalone_helper_retains_video_only_copy(
+    helper: tuple[Path, Path],
+    video_codec: Literal["h264", "copy"],
+    audio_enabled: bool,
+    accepts_preview: bool,
+) -> None:
+    # Given: An older helper only accepts bare video-only RTSP starts.
+    helper[0].write_text(
+        helper[0]
+        .read_text()
+        .replace("'native_preview':True", "'native_preview':False", 1)
+        .replace(
+            "    if command['command'] == 'offer':",
+            "    if command['command'] == 'start':\n"
+            "        assert 'preview_settings' not in command and 'ffmpeg_args' not in command\n"
+            "    elif command['command'] == 'offer':",
+            1,
+        )
+    )
+    preview = publisher(helper, video_codec=video_codec, audio_enabled=audio_enabled)
+    try:
+        # When: The publisher receives a viewer offer.
+        result = preview.negotiate(PreviewOffer(sdp="v=0"), time.time() + 10)
+
+        # Then: Only the video-only copy profile can use the old native entry point.
+        if accepts_preview:
+            assert isinstance(result, PreviewAnswer)
+            commands = [json.loads(raw) for raw in helper[1].read_text().splitlines()]
+            start = next(command for command in commands if command["command"] == "start")
+            assert start["rtsp_url"] == "rtsp://user:private-password@camera/main"
+            assert "preview_settings" not in start
+        else:
+            assert isinstance(result, PreviewSessionRefusal)
+            assert result.reason == PreviewSessionRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
+            commands = [json.loads(raw) for raw in helper[1].read_text().splitlines()]
+            assert all(command["command"] != "start" for command in commands)
+    finally:
+        preview.shutdown()
+
+
 def test_native_rtsp_start_waits_for_camera_negotiation(helper: tuple[Path, Path]) -> None:
     # Given: Native camera startup needs longer than the ordinary control request deadline.
     helper[0].write_text(

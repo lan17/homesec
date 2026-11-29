@@ -414,6 +414,23 @@ fn standalone_native_preview_allows_a_keyframe_after_connection_deadline() {
     helper.successful_request(json!({"command": "stop"}));
 }
 
+#[test]
+fn standalone_native_preview_recovers_the_first_untimed_keyframe() {
+    // Given: A camera provides one intact GOP and no initial RTP-Info timestamp.
+    let camera = RtspCamera::start("UNTIMED_INITIAL_IDR");
+    let (mut helper, _) = Helper::start();
+
+    // When: Transcoding starts before the camera's only IDR.
+    helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":2.0, "io_timeout_s":2.0,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+
+    // Then: The following frame supplies the initial clock, so startup never needs another IDR.
+    wait_until(|| helper.successful_request(json!({"command": "status"}))["media_active"] == true);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.successful_request(json!({"command": "stop"}));
+}
+
 fn progress_until(viewers: &mut [&mut Viewer], complete: impl Fn(&[&mut Viewer]) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {

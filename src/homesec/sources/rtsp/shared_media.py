@@ -7,17 +7,23 @@ Consumer teardown detaches that consumer; the source owns process teardown.
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from homesec.models.config import WebRTCPreviewConfig
-from homesec.sources.rtsp.helper_client import HelperClient, HelperError
+from homesec.sources.rtsp.helper_client import (
+    HelperCancelledError,
+    HelperClient,
+    HelperError,
+    HelperTimeoutError,
+)
 from homesec.sources.rtsp.motion_input import MotionObservation
 from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import (
@@ -34,6 +40,12 @@ from homesec.sources.rtsp.webrtc_publisher import (
 )
 
 logger = logging.getLogger(__name__)
+_RECORDING_STARTUP_TIMEOUT_S = 10.0
+_RECORDING_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _recording_reason(code: str | None, fallback: str) -> str:
+    return code if code is not None and _RECORDING_ERROR_CODE.fullmatch(code) else fallback
 
 
 class _SharedRequest(BaseModel):
@@ -426,9 +438,11 @@ class NativeRecorder:
         helper_path: str,
         connect_timeout_s: float,
         io_timeout_s: float,
+        stop_event: Event | None = None,
     ) -> None:
         self._session = session
         self._helper_path = helper_path
+        self._stop_event = stop_event if stop_event is not None else Event()
         self._connect_timeout_s = bounded_rtsp_timeout(connect_timeout_s)
         self._io_timeout_s = bounded_rtsp_timeout(io_timeout_s)
         self._profile: RecordingProfile | None = None
@@ -436,6 +450,7 @@ class NativeRecorder:
         self._shared_failed = False
         self._codecs: tuple[str | None, str | None] | None = None
         self._uncertain: dict[str, _NativeRecordingHandle] = {}
+        self.failure_reason: str | None = None
 
     def configure_profile(
         self,
@@ -457,15 +472,25 @@ class NativeRecorder:
         )
 
     def start(self, output_file: Path, stderr_log: Path) -> RecordingHandle | None:
+        self.failure_reason = None
         profile = self._profile
-        if profile is None or not self._resolve_uncertain():
+        if self._stop_event.is_set():
+            return None
+        if profile is None:
+            self.failure_reason = "recording_profile_unavailable"
+            return None
+        if not self._resolve_uncertain():
+            self.failure_reason = "recording_owner_unconfirmed"
             return None
         if self._output_exists(output_file):
+            self.failure_reason = "recording_path_exists"
             return None
         if self._session is not None and self._shareable and not self._shared_failed:
             handle, retryable = self._start_on(self._session, profile, output_file)
             if handle is not None:
                 return handle
+            if self._stop_event.is_set():
+                return None
             self._shared_failed = True
             if not retryable or self._output_exists(output_file):
                 return None
@@ -494,18 +519,23 @@ class NativeRecorder:
         try:
             helper, ready = session._client()
         except (OSError, HelperError):
+            self.failure_reason = "recording_worker_unavailable"
             return None, True
         handle = _NativeRecordingHandle(self, session, helper, str(uuid.uuid4()))
         if profile.timestamp_mode == "wallclock" and not ready.recording_clock_selection:
             self._settle(handle, False)
+            self.failure_reason = "recording_clock_unavailable"
             return None, False
-        repair_small_stream_dts = (
-            session is not self._session and profile.timestamp_mode == "stream"
-        )
+        independent = session is not self._session
+        repair_small_stream_dts = independent and profile.timestamp_mode == "stream"
+        startup_timeout_s = self._connect_timeout_s + self._io_timeout_s
+        if independent:
+            startup_timeout_s = max(startup_timeout_s, _RECORDING_STARTUP_TIMEOUT_S)
         try:
-            response = helper.request(
+            response = helper.request_cancellable(
                 "start_recording",
-                timeout_s=self._connect_timeout_s + self._io_timeout_s + 1.0,
+                timeout_s=startup_timeout_s + 1.0,
+                cancel_event=self._stop_event,
                 recording_id=handle.recording_id,
                 rtsp_url=profile.input_url,
                 output_path=str(output_file.absolute()),
@@ -516,28 +546,47 @@ class NativeRecorder:
                 io_timeout_s=self._io_timeout_s,
             )
             if response.ok and response.recording_active is True:
+                self.failure_reason = None
                 return handle, False
+            self.failure_reason = _recording_reason(response.error_code, "recording_start_failed")
+        except HelperCancelledError:
+            self.failure_reason = None
+        except HelperTimeoutError:
+            self.failure_reason = "recording_start_timeout"
         except HelperError:
-            pass
-        # A lost startup reply may still have allocated or finalized a writer.
-        closed, finalized = self._request_stop(handle, timeout_s=2.0)
+            self.failure_reason = "recording_worker_unavailable"
+        # A lost or cancelled startup reply may still have allocated a writer.
+        closed, finalized, _ = self._request_stop(handle, timeout_s=2.0)
         if not closed:
             self._uncertain[handle.recording_id] = handle
             self._resolve_uncertain()
             return None, False
         self._settle(handle, finalized)
-        return (handle, False) if finalized else (None, True)
+        if finalized:
+            self.failure_reason = None
+            return handle, False
+        return None, True
 
     @staticmethod
-    def _request_stop(handle: _NativeRecordingHandle, *, timeout_s: float) -> tuple[bool, bool]:
+    def _request_stop(
+        handle: _NativeRecordingHandle, *, timeout_s: float
+    ) -> tuple[bool, bool, str | None]:
         try:
             response = handle.helper.request(
                 "stop_recording", recording_id=handle.recording_id, timeout_s=timeout_s
             )
+        except HelperTimeoutError:
+            return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
         except HelperError:
-            return handle.helper.process.poll() is not None, False
+            return handle.helper.process.poll() is not None, False, "recording_worker_unavailable"
         closed = response.recording_active is False
-        return closed, closed and response.ok and response.recording_finalized
+        finalized = closed and response.ok and response.recording_finalized
+        reason = (
+            None
+            if finalized
+            else _recording_reason(response.error_code, "recording_finalize_failed")
+        )
+        return closed, finalized, reason
 
     def _settle(self, handle: _NativeRecordingHandle, finalized: bool) -> None:
         handle.exit_code = 0 if finalized else 1
@@ -568,7 +617,7 @@ class NativeRecorder:
         handle = self._check_handle(proc)
         if handle.finalized is not None:
             return handle.finalized
-        closed, finalized = self._request_stop(handle, timeout_s=5.0)
+        closed, finalized, self.failure_reason = self._request_stop(handle, timeout_s=5.0)
         if closed:
             self._settle(handle, finalized)
         else:
@@ -581,16 +630,27 @@ class NativeRecorder:
 
     def is_alive(self, proc: RecordingHandle) -> bool:
         handle = self._check_handle(proc)
+        self.failure_reason = None
         if handle.returncode is not None:
             active = False
+            if handle.returncode != 0:
+                self.failure_reason = "recording_worker_exited"
         else:
             try:
                 response = handle.helper.request(
                     "recording_status", recording_id=handle.recording_id
                 )
                 active = response.ok and response.recording_active is True
+                if not active:
+                    self.failure_reason = _recording_reason(
+                        response.error_code, "recording_inactive"
+                    )
+            except HelperTimeoutError:
+                active = False
+                self.failure_reason = "recording_status_timeout"
             except HelperError:
                 active = False
+                self.failure_reason = "recording_worker_unavailable"
         if not active and handle.returncode != 0:
             handle.exit_code = 1
             if handle.session is self._session:
