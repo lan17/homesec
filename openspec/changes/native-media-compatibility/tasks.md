@@ -8,4 +8,5 @@
 - [x] Audit production launch paths and verify the application on macOS and native helper on Linux ARM64 with media executables absent.
 - [x] Run the no-CLI software checks in emulated Linux x86-64.
 - [ ] Validate physical Linux hardware and representative real camera configurations in the coverage matrix.
-- [ ] Run strict OpenSpec and full repository validation, then repeat independent review rounds until clean.
+- [x] Pass strict OpenSpec and full repository validation and complete a clean independent review round.
+- [ ] Confirm whether macOS exFAT clip output needs a separate storage design under the no-overwrite publication guarantee.
