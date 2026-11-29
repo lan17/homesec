@@ -106,8 +106,36 @@ class CIContracts(unittest.TestCase):
             commands(JOBS["native-build"]),
         )
 
+    def test_clip_preparation_has_rust_checks_and_a_mixed_package_smoke(self) -> None:
+        # Given: The clip crate is built for both Rust testing and Python installation.
+        self.assertIn(
+            "cargo fmt --manifest-path native/clip_preparation/Cargo.toml --all -- --check",
+            commands(JOBS["rust-format"]),
+        )
+        self.assertIn("make rust-clip-check", commands(JOBS["rust-tests"]))
+        # When: The runtime job installs the Python project.
+        backend = JOBS["python-tests"]
+        setup = [step["uses"] for step in backend["steps"] if "uses" in step]
+        self.assertLess(
+            setup.index("./.github/actions/setup-native"),
+            setup.index("./.github/actions/setup-python"),
+        )
+        self.assertEqual(PYTHON["inputs"]["install-project"]["default"], "true")
+        # Then: Import order and dynamic linkage are checked before the suite.
+        script = commands(backend)
+        self.assertIn("from homesec import _native_media; import cv2, torch", script)
+        self.assertIn("import cv2, torch; from homesec import _native_media", script)
+        self.assertLess(script.rindex("from homesec import _native_media"), script.index("ldd"))
+        self.assertLess(script.index("ldd"), script.index("make coverage"))
+
     def test_native_cache_is_saved_before_tests_and_is_not_required_for_correctness(self) -> None:
-        # Given: Cold native dependency preparation is shared by two build lanes.
+        # Given: The Rust and Python jobs reuse both private native dependency profiles.
+        self.assertTrue(
+            any(
+                step.get("uses", "").startswith("astral-sh/setup-uv@")
+                for step in NATIVE["runs"]["steps"]
+            )
+        )
         steps = JOBS["native-deps"]["steps"]
         prepare = next(i for i, step in enumerate(steps) if step.get("id") == "prepare")
         save = next(
@@ -116,8 +144,12 @@ class CIContracts(unittest.TestCase):
         # When: The existing wrapper checks/builds the pinned native installations.
         self.assertNotIn("if", steps[prepare])
         self.assertEqual(
-            steps[prepare]["run"],
-            "python3 native/webrtc/build_native.py -- cargo --version",
+            steps[prepare]["run"].splitlines(),
+            [
+                "python3 native/webrtc/build_native.py -- cargo --version",
+                "uv run --locked --isolated --only-group native-build -- python3 "
+                "native/webrtc/build_native.py --profile preparation -- cargo --version",
+            ],
         )
         # Then: Saving happens immediately, independent of later build/test results.
         self.assertGreater(save, prepare)
@@ -156,17 +188,26 @@ class CIContracts(unittest.TestCase):
         self.assertIn("Postgres did not become ready", script)
 
     def test_contract_lane_has_python_and_nested_uv_is_locked(self) -> None:
-        # Given: API generation invokes uv rather than a live backend.
+        # Given: API generation invokes uv to import the current backend source.
         steps = JOBS["ui"]["steps"]
         python = next(
             step for step in steps if step.get("uses") == "./.github/actions/setup-python"
         )
         # When: The four UI checks run independently.
         self.assertEqual(python["if"], "matrix.check == 'api:check'")
-        # Then: Only the contract lane installs Python, with locked dependencies.
+        # Then: The contract and static lanes use source with locked dependencies.
+        self.assertEqual(python["with"]["install-project"], "false")
+        static_python = next(
+            step
+            for step in JOBS["python-static"]["steps"]
+            if step.get("uses") == "./.github/actions/setup-python"
+        )
+        self.assertEqual(static_python["with"]["install-project"], "false")
         self.assertEqual(WORKFLOW["env"]["UV_LOCKED"], "1")
         self.assertIn("uv lock --check", commands(PYTHON["runs"]))
-        self.assertIn("uv sync --group dev --locked", commands(PYTHON["runs"]))
+        self.assertIn("uv sync --group dev --locked --no-install-project", commands(PYTHON["runs"]))
+        self.assertIn("UV_NO_SYNC=1", commands(PYTHON["runs"]))
+        self.assertIn("$GITHUB_WORKSPACE/src", commands(PYTHON["runs"]))
 
     def test_triggers_platform_and_local_actions_remain_valid(self) -> None:
         # Given: Every PR and default-branch push must still run the full workflow.

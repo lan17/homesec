@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
-.PHONY: help up down docker-build docker-push dev-setup run db test coverage typecheck lint lock-check check rust-check rust-build db-migrate db-migration publish ui-% fake-camera
+.PHONY: help up down docker-build docker-push dev-setup run db test coverage typecheck lint lock-check check rust-check rust-clip-check rust-build db-migrate db-migration publish ui-% fake-camera
 
 help:
 	@echo "Targets:"
@@ -13,7 +13,7 @@ help:
 	@echo "    make docker-push   Push to DockerHub"
 	@echo ""
 	@echo "  Local dev:"
-	@echo "    make dev-setup     Check tools, install locked dependencies, build helper + UI"
+	@echo "    make dev-setup     Install locked dependencies, build clip preparation, camera helper and UI"
 	@echo "    make run           Run HomeSec locally (requires Postgres)"
 	@echo "    make db            Start just Postgres"
 	@echo "    make test          Run tests with coverage"
@@ -48,7 +48,9 @@ PYTHON ?= python3
 FFMPEG_JOBS ?=
 PNPM ?= pnpm
 WEBRTC_MANIFEST := native/webrtc/Cargo.toml
+CLIP_PREPARATION_MANIFEST := native/clip_preparation/Cargo.toml
 NATIVE_BUILD := $(PYTHON) native/webrtc/build_native.py $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
+PREPARATION_BUILD := $(UV_RUN) --isolated --only-group native-build -- $(PYTHON) native/webrtc/build_native.py --profile preparation $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
 WEBRTC_RELEASE_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(CURDIR)/native/webrtc/target)/release
 
 # Docker
@@ -97,6 +99,7 @@ dev-setup:
 	}
 	@$(PYTHON) --version >/dev/null || { echo "Python 3 is required to build bundled native libraries."; exit 1; }
 	uv sync --locked
+	$(UV_RUN) python -c 'from homesec import _native_media'
 ifeq ($(shell uname -s),Linux)
 	$(MAKE) rust-build NATIVE_BUILD="$(UV_RUN) --isolated --only-group native-build -- $(NATIVE_BUILD)"
 else
@@ -126,12 +129,12 @@ typecheck:
 	$(UV_RUN) mypy native/webrtc/build_native.py --strict
 
 lint:
-	$(UV_RUN) ruff check src tests native/webrtc/build_native.py
-	$(UV_RUN) ruff format --check src tests native/webrtc/build_native.py
+	$(UV_RUN) ruff check src tests build_backend.py native/webrtc/build_native.py
+	$(UV_RUN) ruff format --check src tests build_backend.py native/webrtc/build_native.py
 
 lint-fix:
-	$(UV_RUN) ruff check --fix src tests native/webrtc/build_native.py
-	$(UV_RUN) ruff format src tests native/webrtc/build_native.py
+	$(UV_RUN) ruff check --fix src tests build_backend.py native/webrtc/build_native.py
+	$(UV_RUN) ruff format src tests build_backend.py native/webrtc/build_native.py
 
 lock-check:
 	uv lock --check
@@ -139,10 +142,15 @@ lock-check:
 rust-build:
 	$(NATIVE_BUILD) $(CARGO) build --manifest-path $(WEBRTC_MANIFEST) --release --locked
 
-rust-check:
+rust-check: rust-clip-check
 	$(CARGO) fmt --manifest-path $(WEBRTC_MANIFEST) --all -- --check
 	$(NATIVE_BUILD) $(CARGO) clippy --manifest-path $(WEBRTC_MANIFEST) --all-targets --locked -- -D warnings
 	$(NATIVE_BUILD) $(CARGO) test --manifest-path $(WEBRTC_MANIFEST) --locked
+
+rust-clip-check:
+	$(CARGO) fmt --manifest-path $(CLIP_PREPARATION_MANIFEST) --all -- --check
+	$(PREPARATION_BUILD) $(CARGO) clippy --manifest-path $(CLIP_PREPARATION_MANIFEST) --all-targets --locked -- -D warnings
+	$(PREPARATION_BUILD) $(CARGO) test --manifest-path $(CLIP_PREPARATION_MANIFEST) --locked
 
 check: lock-check rust-check lint typecheck test ui-check
 

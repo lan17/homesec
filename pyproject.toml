@@ -19,11 +19,15 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
     "Topic :: Home Automation",
     "Topic :: Multimedia :: Video",
     "Topic :: Security",
     "Framework :: AsyncIO",
-    "Operating System :: OS Independent",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
 ]
 dependencies = [
     "fastapi>=0.111.0",
@@ -57,11 +61,24 @@ Source = "https://github.com/lan17/homesec"
 Issues = "https://github.com/lan17/homesec/issues"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin==1.13.0", "meson==1.3.2", "ninja==1.11.1.1"]
+build-backend = "build_backend"
+backend-path = [".", "native/webrtc"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/homesec"]
+[tool.maturin]
+manifest-path = "native/clip_preparation/Cargo.toml"
+python-source = "src"
+module-name = "homesec._native_media"
+features = ["extension-module"]
+locked = true
+include = [
+    { path = "build_backend.py", format = "sdist" },
+    { path = "rust-toolchain.toml", format = "sdist" },
+    { path = "native/clip_preparation/NOTICE.md", format = ["sdist", "wheel"] },
+    { path = "native/clip_preparation/licenses/*", format = ["sdist", "wheel"] },
+    { path = "native/webrtc/build_native.py", format = "sdist" },
+    { path = "native/webrtc/Cargo.toml", format = "sdist" },
+]
 
 # External plugins should use this entry point group:
 # [project.entry-points."homesec.plugins"]
@@ -87,8 +104,8 @@ dev = [
     "types-pyyaml>=6.0.12.20250915",
 ]
 native-build = [
-    "meson==1.3.2; sys_platform == 'linux'",
-    "ninja==1.11.1.1; sys_platform == 'linux'",
+    "meson==1.3.2",
+    "ninja==1.11.1.1",
 ]
 
 [tool.pytest.ini_options]

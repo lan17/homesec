@@ -5,11 +5,11 @@ import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from threading import Event, RLock, Thread, current_thread
 from typing import Literal, Protocol, TextIO
 
+from homesec._compat import StrEnum
 from homesec.preview_paths import (
     preview_camera_dir,
     preview_ffmpeg_log_path,

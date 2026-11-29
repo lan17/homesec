@@ -11,6 +11,8 @@ ftp_incoming
 config/config.yaml
 .coverage
 native/webrtc/target/
+native/clip_preparation/target/
+src/homesec/_native_media.*.so
 
 # Generated Graphify artifacts
 /graphify-out/

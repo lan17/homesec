@@ -30,6 +30,7 @@ jobs:
           rustup show active-toolchain
           rustup component add rustfmt
           cargo fmt --manifest-path native/webrtc/Cargo.toml --all -- --check
+          cargo fmt --manifest-path native/clip_preparation/Cargo.toml --all -- --check
 
   python-static:
     runs-on: ubuntu-24.04
@@ -40,6 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-python
+        with:
+          install-project: "false"
       - name: Python static checks
         env:
           CHECK: ${{ matrix.check }}
@@ -76,6 +79,8 @@ jobs:
       # Only the contract exporter needs Python; no running app or Postgres.
       - uses: ./.github/actions/setup-python
         if: matrix.check == 'api:check'
+        with:
+          install-project: "false"
       - name: Install contract import prerequisites
         if: matrix.check == 'api:check'
         run: |
@@ -94,9 +99,10 @@ jobs:
         id: native
       - name: Prepare native libraries
         id: prepare
-        # The existing wrapper validates/builds every native dependency before
-        # executing this cheap Cargo command. Do not skip it on a cache hit.
-        run: python3 native/webrtc/build_native.py -- cargo --version
+        # Validate or build both profiles even when a cache was restored.
+        run: |
+          python3 native/webrtc/build_native.py -- cargo --version
+          uv run --locked --isolated --only-group native-build -- python3 native/webrtc/build_native.py --profile preparation -- cargo --version
       - name: Save completed native libraries
         if: steps.prepare.outcome == 'success' && steps.native.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -118,13 +124,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             native/webrtc/target
-          key: cargo-check-${{ steps.native.outputs.cache-key }}-${{ hashFiles('native/webrtc/src/**', 'native/webrtc/tests/**', 'native/webrtc/build.rs', 'native/webrtc/vendor/**') }}
+            native/clip_preparation/target
+          key: cargo-check-${{ steps.native.outputs.cache-key }}-${{ hashFiles('native/webrtc/src/**', 'native/webrtc/tests/**', 'native/webrtc/build.rs', 'native/webrtc/vendor/**', 'native/clip_preparation/Cargo.*', 'native/clip_preparation/src/**', 'native/clip_preparation/tests/**', 'native/clip_preparation/build.rs') }}
           restore-keys: |
             cargo-check-${{ steps.native.outputs.cache-key }}-
       - name: Clippy
         run: python3 native/webrtc/build_native.py -- cargo clippy --manifest-path native/webrtc/Cargo.toml --all-targets --locked -- -D warnings
       - name: Rust tests
         run: python3 native/webrtc/build_native.py -- cargo test --manifest-path native/webrtc/Cargo.toml --locked
+      - name: Clip preparation checks
+        run: make rust-clip-check
 
   native-build:
     needs: native-deps
@@ -178,11 +187,19 @@ jobs:
       DB_DSN: postgresql+asyncpg://homesec:homesec@localhost:5432/homesec
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-native
       - uses: ./.github/actions/setup-python
       - name: Install test prerequisites
+        run: sudo apt-get install -y --no-install-recommends libgl1 postgresql-client
+      - name: Verify installed clip preparation extension
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libgl1 postgresql-client
+          extension="$(uv run --locked python -c 'from homesec import _native_media; import cv2, torch; print(_native_media.__file__)')"
+          uv run --locked python -c 'import cv2, torch; from homesec import _native_media'
+          dependencies="$(ldd "$extension")"
+          if printf '%s\n' "$dependencies" | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|dav1d)\.so'; then
+            echo "The clip preparation extension must use its bundled static media libraries." >&2
+            exit 1
+          fi
       - name: Download this run's helper
         uses: actions/download-artifact@v4
         with:
@@ -194,7 +211,7 @@ jobs:
           echo "$GITHUB_WORKSPACE/native/webrtc/target/release" >> "$GITHUB_PATH"
       - name: Wait for Postgres
         run: |
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if pg_isready -h localhost -p 5432 -U homesec; then
               exit 0
             fi

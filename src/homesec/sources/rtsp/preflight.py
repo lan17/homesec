@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from enum import StrEnum
 from threading import Event, Lock
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from homesec._compat import StrEnum
 from homesec.sources.rtsp.discovery import (
     CameraProbeResult,
     NativeStreamDiscovery,

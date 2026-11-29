@@ -1,5 +1,9 @@
 name: Setup Python checks
-description: Install the existing locked Python development environment.
+description: Install the locked Python development environment.
+inputs:
+  install-project:
+    description: Install the mixed Python/Rust package. The caller must first set up the native toolchain.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -12,10 +16,18 @@ runs:
       shell: bash
       run: uv lock --check
     - name: Restore Python environment
+      if: inputs.install-project == 'false'
       uses: actions/cache@v4
       with:
         path: .venv
-        key: venv-v2-${{ runner.os }}-${{ runner.arch }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-    - name: Sync Python dependencies
+        key: venv-source-v1-${{ runner.os }}-${{ runner.arch }}-py3.14-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+    - name: Sync source-only Python environment
+      if: inputs.install-project == 'false'
+      shell: bash
+      run: |
+        uv sync --group dev --locked --no-install-project
+        printf 'UV_NO_SYNC=1\nPYTHONPATH=%s\n' "$GITHUB_WORKSPACE/src${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+    - name: Install Python package and native extension
+      if: inputs.install-project == 'true'
       shell: bash
       run: uv sync --group dev --locked

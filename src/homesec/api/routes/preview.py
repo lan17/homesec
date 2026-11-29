@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
 from urllib.parse import quote, urlencode
@@ -376,7 +376,7 @@ async def ensure_preview_active(
         token=token,
         token_expires_at=expires_at,
         lease_expires_at=(
-            expires_at or datetime.now(UTC) + timedelta(seconds=preview_config.token_ttl_s)
+            expires_at or datetime.now(timezone.utc) + timedelta(seconds=preview_config.token_ttl_s)
             if preview_config.backend == "webrtc"
             else None
         ),
@@ -419,7 +419,7 @@ def _lease_expires_at(app: Application, camera_name: str, token: str | None) -> 
     """Bound a peer lease by the authorization that admitted this request."""
     ttl_s = float(app.config.preview.token_ttl_s)
     if token is None:
-        return datetime.now(UTC).timestamp() + ttl_s
+        return datetime.now(timezone.utc).timestamp() + ttl_s
     api_key = app.server_config.get_api_key()
     if api_key is None:
         raise APIError(
@@ -437,14 +437,14 @@ def _lease_expires_at(app: Application, camera_name: str, token: str | None) -> 
             status_code=status.HTTP_401_UNAUTHORIZED,
             error_code=APIErrorCode.PREVIEW_TOKEN_REJECTED,
         ) from exc
-    remaining_s = payload.exp - datetime.now(UTC).timestamp()
+    remaining_s = payload.exp - datetime.now(timezone.utc).timestamp()
     if remaining_s <= 0:
         raise APIError(
             "Preview token expired",
             status_code=status.HTTP_401_UNAUTHORIZED,
             error_code=APIErrorCode.PREVIEW_TOKEN_REJECTED,
         )
-    return min(datetime.now(UTC).timestamp() + ttl_s, float(payload.exp))
+    return min(datetime.now(timezone.utc).timestamp() + ttl_s, float(payload.exp))
 
 
 def _raise_session_refusal(refusal: PreviewSessionRefusal) -> NoReturn:

@@ -2,36 +2,33 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import shutil
 import threading
-from concurrent.futures import ProcessPoolExecutor
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
 
-cv2: Any
-torch: Any
-YOLO_CLASS: Any
-
-try:
-    import cv2 as _cv2
-    import torch as _torch
-    from ultralytics import YOLO as _YOLO  # type: ignore[attr-defined]
-except Exception:
-    cv2 = None
-    torch = None
-    YOLO_CLASS = None
-else:
-    cv2 = _cv2
-    torch = _torch
-    YOLO_CLASS = _YOLO
-
+import numpy as np
 from pydantic import BaseModel, Field
 
 from homesec.interfaces import ObjectFilter
 from homesec.models.filter import FilterOverrides, FilterResult
+from homesec.plugins._clip_workers import ClipWorkerPool, check_cancelled
 from homesec.plugins.registry import PluginType, plugin
+
+torch: Any
+YOLO_CLASS: Any
+
+try:
+    import torch as _torch
+    from ultralytics import YOLO as _YOLO  # type: ignore[attr-defined]
+except Exception:
+    torch = None
+    YOLO_CLASS = None
+else:
+    torch = _torch
+    YOLO_CLASS = _YOLO
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +72,9 @@ _YOLO_CACHE_DIR = Path.cwd() / "yolo_cache"
 
 def _ensure_yolo_dependencies() -> None:
     """Fail fast with a clear error if YOLO dependencies are missing."""
-    if cv2 is None or torch is None or YOLO_CLASS is None:
+    if torch is None or YOLO_CLASS is None:
         raise RuntimeError(
-            "Missing dependency for YOLO filter. "
-            "Install with: uv pip install ultralytics opencv-python"
+            "Missing dependency for YOLO filter. Install with: uv pip install ultralytics"
         )
 
 
@@ -174,7 +170,7 @@ def _get_model(model_path: str, device: str) -> Any:
 class YOLOFilter(ObjectFilter):
     """YOLO-based object detection filter.
 
-    Uses ProcessPoolExecutor internally for CPU/GPU-bound inference.
+    Uses spawned processes for CPU/GPU-bound inference.
     Supports frame sampling and early exit on detection.
     Bare model filenames resolve under ./yolo_cache and auto-download if missing.
     """
@@ -200,9 +196,7 @@ class YOLOFilter(ObjectFilter):
 
         self._class_id_cache: dict[tuple[str, ...], list[int]] = {}
 
-        # Initialize executor
-        self._executor = ProcessPoolExecutor(max_workers=settings.max_workers)
-        self._shutdown_called = False
+        self._workers = ClipWorkerPool(settings.max_workers)
 
         logger.info(
             "YOLOv8Filter initialized: model=%s, classes=%s, confidence=%.2f",
@@ -218,50 +212,34 @@ class YOLOFilter(ObjectFilter):
     ) -> FilterResult:
         """Detect objects in video clip.
 
-        Runs inference in ProcessPoolExecutor to avoid blocking event loop.
-        Samples frames at configured rate and exits early on first detection.
+        Samples frames at the configured stride until enough distinct classes are detected.
         """
-        if self._shutdown_called:
+        if self._workers.closed:
             raise RuntimeError("Filter has been shut down")
 
-        # Run blocking work in executor
-        loop = asyncio.get_running_loop()
         effective = self._apply_overrides(overrides)
         target_class_ids = self._class_ids_for(effective.classes)
 
-        result = await loop.run_in_executor(
-            self._executor,
+        return await self._workers.run(
             _detect_worker,
             str(video_path),
             str(self.model_path),
             target_class_ids,
-            float(effective.min_confidence),
-            int(effective.sample_fps),
-            float(effective.min_box_h_ratio),
-            int(effective.min_hits),
+            effective.min_confidence,
+            effective.sample_fps,
+            effective.min_box_h_ratio,
+            effective.min_hits,
         )
 
-        return result
-
     async def shutdown(self, timeout: float | None = None) -> None:
-        """Cleanup resources - shutdown executor."""
-        _ = timeout
-        if self._shutdown_called:
-            return
-
-        self._shutdown_called = True
+        """Stop admission and drain workers within the supplied time budget."""
         logger.info("Shutting down YOLOv8Filter...")
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        await self._workers.shutdown(timeout)
         logger.info("YOLOv8Filter shutdown complete")
 
     async def ping(self) -> bool:
-        """Health check - verify executor is alive and model path exists."""
-        if self._shutdown_called:
-            return False
-        if not self.model_path.exists():
-            return False
-        # Executor is considered healthy if not shut down
-        return True
+        """Check that the filter accepts work and its weights exist."""
+        return not self._workers.closed and self.model_path.exists()
 
     def _apply_overrides(self, overrides: FilterOverrides | None) -> YoloFilterConfig:
         if overrides is None:
@@ -282,6 +260,7 @@ class YOLOFilter(ObjectFilter):
 
 
 def _detect_worker(
+    cancellation: Connection,
     video_path: str,
     model_path: str,
     target_class_ids: list[int],
@@ -290,12 +269,12 @@ def _detect_worker(
     min_box_h_ratio: float,
     min_hits: int,
 ) -> FilterResult:
-    """Worker function for video analysis (must be at module level for pickling).
+    """Decode and classify frames in the process that owns the cached model."""
+    # Load native media only in the worker, when a clip requires decoding.
+    from homesec import _native_media
 
-    This runs in a separate process, so it needs to load the model fresh.
-    """
-    if cv2 is None or torch is None:
-        raise RuntimeError("YOLO dependencies are not available")
+    check_cancelled(cancellation)
+    _ensure_yolo_dependencies()
 
     # Determine device
     device = (
@@ -306,67 +285,67 @@ def _detect_worker(
         else "cpu"
     )
 
-    # Load model (cached per process)
     model = _get_model(model_path, device)
-
-    # Open video
-    cap = cv2.VideoCapture(video_path)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    min_box_h = frame_h * min_box_h_ratio
+    model_name = Path(model_path).name
+    check_cancelled(cancellation)
+    try:
+        reader = _native_media.ClipReader(video_path)
+    except _native_media.ClipOpenError:
+        check_cancelled(cancellation)
+        return FilterResult(detected_classes=[], confidence=0.0, model=model_name, sampled_frames=0)
 
     detected_classes: list[str] = []
     max_confidence = 0.0
     sampled_frames = 0
 
-    frame_idx = 0
-    while frame_idx < total_frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        ret, frame = cap.read()
-        if not ret:
-            break
+    with reader:
+        metadata = reader.metadata()
+        min_box_h = metadata.height * min_box_h_ratio
+        for frame_idx in range(0, metadata.frame_count, sample_fps):
+            check_cancelled(cancellation)
+            sample = reader.read_bgr(frame_idx)
+            check_cancelled(cancellation)
+            if sample is None:
+                break
 
-        sampled_frames += 1
+            # Reshaping checks the packed byte count. Copy for writable YOLO input.
+            frame = (
+                np.frombuffer(sample.data, dtype=np.uint8)
+                .reshape(sample.height, sample.width, 3)
+                .copy()
+            )
+            sampled_frames += 1
+            results = model(frame, verbose=False, conf=min_confidence, classes=target_class_ids)
+            check_cancelled(cancellation)
 
-        # Run inference
-        results = model(frame, verbose=False, conf=min_confidence, classes=target_class_ids)
+            for result in results:
+                for box in result.boxes:
+                    cls = int(box.cls[0])
+                    class_name = HUMAN_ANIMAL_CLASSES.get(cls)
+                    if not class_name:
+                        continue
 
-        for result in results:
-            for box in result.boxes:
-                cls = int(box.cls[0])
-                class_name = HUMAN_ANIMAL_CLASSES.get(cls)
-                if not class_name:
-                    continue
+                    xyxy = box.xyxy[0].tolist()
+                    box_h = xyxy[3] - xyxy[1]
+                    if box_h < min_box_h:
+                        continue
 
-                # Check box height
-                xyxy = box.xyxy[0].tolist()
-                box_h = xyxy[3] - xyxy[1]
-                if box_h < min_box_h:
-                    continue
+                    confidence = float(box.conf[0])
+                    if class_name not in detected_classes:
+                        detected_classes.append(class_name)
+                    max_confidence = max(max_confidence, confidence)
 
-                # Track detection
-                confidence = float(box.conf[0])
-                if class_name not in detected_classes:
-                    detected_classes.append(class_name)
-                max_confidence = max(max_confidence, confidence)
-
-                # Early exit if we have enough hits
-                if len(detected_classes) >= min_hits:
-                    cap.release()
-                    return FilterResult(
-                        detected_classes=detected_classes,
-                        confidence=max_confidence,
-                        model=Path(model_path).name,
-                        sampled_frames=sampled_frames,
-                    )
-
-        frame_idx += sample_fps
-
-    cap.release()
+                    if len(detected_classes) >= min_hits:
+                        return FilterResult(
+                            detected_classes=detected_classes,
+                            confidence=max_confidence,
+                            model=model_name,
+                            sampled_frames=sampled_frames,
+                        )
 
     return FilterResult(
         detected_classes=detected_classes,
-        confidence=max_confidence if detected_classes else 0.0,
-        model=Path(model_path).name,
+        confidence=max_confidence,
+        model=model_name,
         sampled_frames=sampled_frames,
     )

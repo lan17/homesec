@@ -7,8 +7,9 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from enum import StrEnum
+from datetime import datetime, timedelta, timezone
+
+from homesec._compat import StrEnum
 
 TOKEN_VERSION = "v1"
 TOKEN_SCOPE = "camera_talk_stream"
@@ -52,7 +53,7 @@ def issue_camera_talk_token(
     now: datetime | None = None,
 ) -> tuple[str, datetime]:
     """Issue a signed short-lived token for a camera talk WebSocket stream."""
-    issued_at = now or datetime.now(UTC)
+    issued_at = now or datetime.now(timezone.utc)
     expiry_ts = int((issued_at + timedelta(seconds=ttl_s)).timestamp())
     payload = TalkTokenPayload(
         camera_name=camera_name,
@@ -76,7 +77,7 @@ def issue_camera_talk_token(
     signing_input = _signing_input(payload_segment)
     signature = _base64url_encode(_sign(api_key, signing_input))
     token = f"{TOKEN_VERSION}.{payload_segment}.{signature}"
-    return token, datetime.fromtimestamp(expiry_ts, UTC)
+    return token, datetime.fromtimestamp(expiry_ts, timezone.utc)
 
 
 def validate_camera_talk_token(
@@ -120,7 +121,7 @@ def validate_camera_talk_token(
             "Token session id is invalid",
         )
 
-    now_ts = int((now or datetime.now(UTC)).timestamp())
+    now_ts = int((now or datetime.now(timezone.utc)).timestamp())
     if payload.exp <= now_ts:
         raise TalkTokenError(TalkTokenErrorCode.EXPIRED, "Token has expired")
     return payload

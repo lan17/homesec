@@ -7,8 +7,9 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from enum import StrEnum
+from datetime import datetime, timedelta, timezone
+
+from homesec._compat import StrEnum
 
 TOKEN_VERSION = "v1"
 TOKEN_SCOPE = "clip_media"
@@ -47,7 +48,7 @@ def issue_clip_media_token(
     now: datetime | None = None,
 ) -> tuple[str, datetime]:
     """Issue a signed short-lived token for clip media playback."""
-    issued_at = now or datetime.now(UTC)
+    issued_at = now or datetime.now(timezone.utc)
     expiry_dt = issued_at + timedelta(seconds=ttl_s)
     payload = MediaTokenPayload(
         clip_id=clip_id,
@@ -101,7 +102,7 @@ def validate_clip_media_token(
     if payload.clip_id != clip_id:
         raise MediaTokenError(MediaTokenErrorCode.CLIP_MISMATCH, "Token clip ID is invalid")
 
-    now_ts = int((now or datetime.now(UTC)).timestamp())
+    now_ts = int((now or datetime.now(timezone.utc)).timestamp())
     if payload.exp <= now_ts:
         raise MediaTokenError(MediaTokenErrorCode.EXPIRED, "Token has expired")
     return payload

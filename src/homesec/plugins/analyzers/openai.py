@@ -7,31 +7,26 @@ import base64
 import json
 import logging
 import os
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any, Literal
 
 aiohttp: Any
-cv2: Any
-Image: Any
 
 try:
     import aiohttp as _aiohttp
-    import cv2 as _cv2
-    from PIL import Image as _Image
 except Exception:
     aiohttp = None
-    cv2 = None
-    Image = None
 else:
     aiohttp = _aiohttp
-    cv2 = _cv2
-    Image = _Image
 
 from pydantic import BaseModel
 
-from homesec.interfaces import VLMAnalyzer
+from homesec.interfaces import VLMAnalyzer, WorkerCapacityConfigurable
 from homesec.models.filter import FilterResult
 from homesec.models.vlm import AnalysisResult, SequenceAnalysis, VLMConfig, VLMPreprocessConfig
+from homesec.plugins._clip_workers import ClipWorkerPool
+from homesec.plugins.analyzers._openai_preparation import _prepare_frames, _PreparedFrame
 from homesec.plugins.registry import PluginType, plugin
 
 logger = logging.getLogger(__name__)
@@ -71,11 +66,17 @@ class OpenAIConfig(BaseModel):
 
 def _ensure_openai_dependencies() -> None:
     """Fail fast with a clear error if OpenAI VLM dependencies are missing."""
-    if aiohttp is None or cv2 is None or Image is None:
+    if aiohttp is None:
         raise RuntimeError(
-            "Missing dependency for OpenAI VLM. "
-            "Install with: uv pip install aiohttp opencv-python pillow"
+            "Missing dependency for OpenAI VLM. Install with: uv pip install aiohttp"
         )
+
+
+def _format_timestamp(timestamp_ms: float) -> str:
+    total_seconds = max(0.0, timestamp_ms / 1000.0)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{int(hours):02d}:{int(minutes):02d}:{seconds:05.2f}"
 
 
 def _create_json_schema_format(
@@ -93,7 +94,7 @@ def _create_json_schema_format(
 
 
 @plugin(plugin_type=PluginType.ANALYZER, name="openai")
-class OpenAIVLM(VLMAnalyzer):
+class OpenAIVLM(VLMAnalyzer, WorkerCapacityConfigurable):
     """OpenAI-compatible VLM analyzer plugin.
 
     Uses aiohttp for async HTTP calls to OpenAI API.
@@ -131,6 +132,8 @@ class OpenAIVLM(VLMAnalyzer):
 
         # Create HTTP session
         self._session: aiohttp.ClientSession | None = None
+        self._worker_capacity = 1
+        self._pool: ClipWorkerPool | None = None
         self._shutdown_called = False
 
         logger.info(
@@ -139,6 +142,14 @@ class OpenAIVLM(VLMAnalyzer):
             self.token_param,
             self.temperature if self.temperature is not None else "default",
         )
+
+    def configure_workers(self, limit: int) -> None:
+        """Set preparation capacity during runtime assembly."""
+        if self._pool is not None or self._shutdown_called:
+            raise RuntimeError("OpenAI preparation workers have already been initialized")
+        if limit < 1:
+            raise ValueError("OpenAI preparation worker capacity must be positive")
+        self._worker_capacity = limit
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         """Lazy-create aiohttp session with timeout."""
@@ -167,11 +178,16 @@ class OpenAIVLM(VLMAnalyzer):
 
         # Extract frames
         frames = await self._extract_frames_async(video_path, config.preprocessing)
+        if self._shutdown_called:
+            raise RuntimeError("VLM has been shut down")
 
         if not frames:
             raise ValueError(f"No frames extracted from {video_path}")
 
-        messages = self._build_messages(frames, filter_result)
+        messages = await asyncio.to_thread(self._build_messages, frames, filter_result)
+        del frames
+        if self._shutdown_called:
+            raise RuntimeError("VLM has been shut down")
         payload = self._build_payload(messages)
         headers = self._build_headers()
 
@@ -199,9 +215,11 @@ class OpenAIVLM(VLMAnalyzer):
 
     async def _extract_frames_async(
         self, video_path: Path, preprocessing: VLMPreprocessConfig
-    ) -> list[tuple[str, str]]:
-        return await asyncio.to_thread(
-            self._extract_frames,
+    ) -> list[_PreparedFrame]:
+        if self._pool is None:
+            self._pool = ClipWorkerPool(self._worker_capacity)
+        return await self._pool.run(
+            _prepare_frames,
             video_path,
             preprocessing.max_frames,
             preprocessing.max_size,
@@ -210,12 +228,12 @@ class OpenAIVLM(VLMAnalyzer):
 
     def _build_messages(
         self,
-        frames: list[tuple[str, str]],
+        frames: list[_PreparedFrame],
         filter_result: FilterResult,
     ) -> list[dict[str, object]]:
         frame_count = len(frames)
-        start_ts = frames[0][1]
-        end_ts = frames[-1][1]
+        start_ts = _format_timestamp(frames[0].timestamp_ms)
+        end_ts = _format_timestamp(frames[-1].timestamp_ms)
         detected = ", ".join(filter_result.detected_classes) or "none"
         user_content: list[dict[str, object]] = [
             {
@@ -234,7 +252,9 @@ class OpenAIVLM(VLMAnalyzer):
                 ),
             },
         ]
-        for idx, (frame_b64, timestamp) in enumerate(frames, start=1):
+        for idx, frame in enumerate(frames, start=1):
+            timestamp = _format_timestamp(frame.timestamp_ms)
+            frame_b64 = base64.b64encode(frame.jpeg).decode("ascii")
             user_content.append(
                 {
                     "type": "text",
@@ -349,102 +369,17 @@ class OpenAIVLM(VLMAnalyzer):
             value = llm.max_tokens or llm.max_completion_tokens or 1000
         return int(value)
 
-    def _extract_frames(
-        self,
-        video_path: Path,
-        max_frames: int,
-        max_size: int,
-        quality: int,
-    ) -> list[tuple[str, str]]:
-        """Extract and encode frames from video.
-
-        Returns list of (base64 JPEG, timestamp) tuples.
-        """
-        if cv2 is None or Image is None:
-            raise RuntimeError("OpenAI VLM dependencies are not available")
-
-        cap = cv2.VideoCapture(str(video_path))
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        if total_frames == 0:
-            cap.release()
-            return []
-
-        # Calculate frame indices to sample
-        if total_frames <= max_frames:
-            frame_indices = list(range(total_frames))
-        else:
-            step = total_frames / max_frames
-            frame_indices = [int(i * step) for i in range(max_frames)]
-
-        frames_b64: list[tuple[str, str]] = []
-
-        for idx in frame_indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = cap.read()
-            if not ret:
-                continue
-
-            timestamp_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-            timestamp = self._format_timestamp(timestamp_ms)
-
-            # Convert to PIL Image
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(rgb_frame)
-
-            # Resize if needed
-            if max(pil_img.size) > max_size:
-                pil_img = self._resize_image(pil_img, max_size)
-
-            # Encode as JPEG
-            import io
-
-            buffer = io.BytesIO()
-            pil_img.save(buffer, format="JPEG", quality=quality)
-            frame_bytes = buffer.getvalue()
-
-            # Base64 encode
-            frame_b64 = base64.b64encode(frame_bytes).decode("utf-8")
-            frames_b64.append((frame_b64, timestamp))
-
-        cap.release()
-        return frames_b64
-
-    def _format_timestamp(self, timestamp_ms: float) -> str:
-        total_seconds = max(0.0, timestamp_ms / 1000.0)
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        return f"{int(hours):02d}:{int(minutes):02d}:{seconds:05.2f}"
-
-    def _resize_image(self, img: Image.Image, max_size: int) -> Image.Image:
-        """Resize image maintaining aspect ratio."""
-        width, height = img.size
-
-        if width <= max_size and height <= max_size:
-            return img
-
-        if width > height:
-            new_width = max_size
-            new_height = int(height * (max_size / width))
-        else:
-            new_height = max_size
-            new_width = int(width * (max_size / height))
-
-        return img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-
     async def shutdown(self, timeout: float | None = None) -> None:
-        """Cleanup resources - close HTTP session."""
-        _ = timeout
-        if self._shutdown_called:
-            return
-
+        """Drain preparation workers and close the provider session."""
         self._shutdown_called = True
-        logger.info("Shutting down OpenAIVLM...")
-
-        if self._session:
-            await self._session.close()
-
-        logger.info("OpenAIVLM shutdown complete")
+        session, self._session = self._session, None
+        closing: list[Awaitable[None]] = []
+        if session is not None:
+            closing.append(session.close())
+        if self._pool is not None:
+            self._pool.close_admission()
+            closing.append(self._pool.shutdown(timeout))
+        await asyncio.gather(*closing)
 
     async def ping(self) -> bool:
         """Health check - verify API is reachable.

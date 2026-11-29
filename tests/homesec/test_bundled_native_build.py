@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import subprocess
 import sys
 import tarfile
@@ -252,7 +253,7 @@ def test_parallel_builds_share_cache_and_repair_incomplete_install(
     cache = tmp_path / f"homesec-native-{os.getuid()}"
     cache.mkdir(mode=0o700)
     dependencies = []
-    for dependency in NATIVE_FIXTURES:
+    for dependency in (*NATIVE_FIXTURES, build_native.DAV1D):
         source = tmp_path / dependency.source_directory
         source.mkdir()
         if dependency.name == "FFmpeg":
@@ -285,7 +286,8 @@ def test_parallel_builds_share_cache_and_repair_incomplete_install(
                 f"""import json, os, pathlib, sys
 prefix = sys.argv[1].removeprefix('--prefix=')
 pathlib.Path('.prefix').write_text(prefix)
-pathlib.Path('.name').write_text({dependency.name.lower()!r})
+kind = 'ffmpeg-preparation' if '--disable-programs' in sys.argv else {dependency.name.lower()!r}
+pathlib.Path('.name').write_text(kind)
 pathlib.Path(prefix, 'configuration.json').write_text(json.dumps({{'arguments': sys.argv[1:], 'PKG_CONFIG_PATH': os.environ['PKG_CONFIG_PATH'], 'PKG_CONFIG_LIBDIR': os.environ['PKG_CONFIG_LIBDIR']}}))
 """,
             )
@@ -301,6 +303,7 @@ pathlib.Path(prefix, 'configuration.json').write_text(json.dumps({{'arguments': 
         Path(build_native.__file__)
         .read_text()
         .replace(build_native.FFMPEG.sha256, ffmpeg.sha256)
+        .replace(build_native.DAV1D.sha256, dependencies[-1].sha256)
         .replace("sys.exit(main())", f"platform.system = lambda: {system!r}\n    sys.exit(main())")
     )
     tools = tmp_path / "tools"
@@ -315,6 +318,7 @@ print(json.dumps({{'packages': [{{'manifest_path': sys.argv[-1], 'metadata': {{'
 """,
     )
     required = {dependency.name.lower(): dependency.required for dependency in dependencies}
+    required["ffmpeg-preparation"] = build_native.FFMPEG_PREPARATION.required
     _executable(
         tools / "make",
         f"""import json, os, pathlib, sys, time
@@ -372,7 +376,7 @@ with open(os.environ['BUILD_CALLS'], 'a') as out:
 if args[0] == 'setup':
     workspace = pathlib.Path(args[1]); workspace.mkdir()
     workspace.joinpath('.prefix').write_text(next(arg.removeprefix('--prefix=') for arg in args if arg.startswith('--prefix=')))
-    workspace.joinpath('.name').write_text('libva' if pathlib.Path(args[2]).name.startswith('libva-') else 'libdrm')
+    workspace.joinpath('.name').write_text(pathlib.Path(args[2]).name.split('-')[0])
     workspace.joinpath('configuration.json').write_text(json.dumps({{'arguments': args, 'PKG_CONFIG_PATH': os.environ['PKG_CONFIG_PATH']}}))
 if args[0] == 'install':
     workspace = pathlib.Path(args[args.index('-C') + 1])
@@ -522,6 +526,7 @@ if args[0] == 'install':
     )
     assert (updated_x264 / "COPYING").read_text() == "updated fixture x264 license"
     configuration = json.loads((updated_ffmpeg / "configuration.json").read_text())
+    assert "--disable-asm" not in configuration["arguments"]
     assert str(updated_x264 / "lib/pkgconfig") in configuration["PKG_CONFIG_PATH"].split(os.pathsep)
     assert str(x264_prefix / "lib/pkgconfig") not in configuration["PKG_CONFIG_PATH"].split(
         os.pathsep
@@ -542,6 +547,117 @@ if args[0] == 'install':
     assert b"Bundled native build failed" in failure.stderr
     assert not (opencv_prefix / ".complete").exists()
     assert not list(cache.glob("build-*"))
+
+    # Given: Camera installations exist and the camera-specific build tool
+    # is failing. Ambient discovery must not leak into a preparation build.
+    captured_environment = tmp_path / "preparation-environment.json"
+    ambient_media_paths = {
+        "FFMPEG_DIR": "/system/ffmpeg",
+        "HOST_PKG_CONFIG_LIBDIR": "/system/pkgconfig",
+        "CPATH": "/system/include",
+        "LIBRARY_PATH": "/system/lib",
+        "HOMESEC_FFMPEG_REFERENCE": "/system/ffmpeg/bin/ffmpeg",
+    }
+    media_keys = (
+        "HOMESEC_FFMPEG_PREFIX",
+        "HOMESEC_FFMPEG_PROFILE",
+        "HOMESEC_DAV1D_PREFIX",
+        "HOMESEC_NATIVE_BUILD_ID",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        *ambient_media_paths,
+    )
+    preparation_command = [
+        sys.executable,
+        str(script),
+        "--profile",
+        "preparation",
+        "--jobs",
+        "2",
+        "--",
+        sys.executable,
+        "-c",
+        f"import json, os, pathlib; values = {{key: os.environ[key] for key in {media_keys!r} "
+        f"if key in os.environ}}; pathlib.Path({str(captured_environment)!r}).write_text(json.dumps(values))",
+    ]
+    preparation_environment = {
+        **environment,
+        **ambient_media_paths,
+        "HOMESEC_FFMPEG_PROFILE": "camera",
+    }
+    calls_before_preparation = len(calls.read_text().splitlines())
+
+    # When: The preparation profile is built from the same verified archive.
+    subprocess.run(
+        preparation_command,
+        env=preparation_environment,
+        check=True,
+        capture_output=True,
+        timeout=20,
+    )
+
+    # Then: The build uses only its own FFmpeg configuration, libraries and cache.
+    media_environment = json.loads(captured_environment.read_text())
+    preparation_prefix = Path(media_environment["HOMESEC_FFMPEG_PREFIX"])
+    assert preparation_prefix not in (ffmpeg_prefix, updated_ffmpeg)
+    assert media_environment["HOMESEC_FFMPEG_PROFILE"] == "preparation"
+    assert media_environment["HOMESEC_NATIVE_BUILD_ID"] == preparation_prefix.name
+    dav1d_prefix = Path(media_environment["HOMESEC_DAV1D_PREFIX"])
+    assert media_environment["PKG_CONFIG_PATH"] == os.pathsep.join(
+        str(prefix / "lib/pkgconfig") for prefix in (preparation_prefix, dav1d_prefix)
+    )
+    assert (dav1d_prefix / "lib/libdav1d.a").is_file()
+    assert media_environment["PKG_CONFIG_LIBDIR"] == media_environment["PKG_CONFIG_PATH"]
+    assert set(ambient_media_paths).isdisjoint(media_environment)
+    arguments = json.loads((preparation_prefix / "configuration.json").read_text())["arguments"]
+    assert {
+        "--disable-autodetect",
+        "--disable-network",
+        "--disable-programs",
+        "--disable-muxers",
+        "--disable-encoders",
+        "--enable-libdav1d",
+        "--disable-decoder=av1",
+        "--disable-gpl",
+        "--disable-version3",
+        "--disable-nonfree",
+        "--enable-static",
+        "--enable-decoders",
+        "--enable-demuxers",
+        "--enable-parsers",
+    }.issubset(arguments)
+    assert ("--disable-asm" in arguments) == (platform.machine().lower() in {"aarch64", "arm64"})
+    assert [option for option in arguments if option.startswith("--enable-protocol")] == [
+        "--enable-protocol=file"
+    ]
+    assert {path.name for path in (preparation_prefix / "lib").glob("*.a")} == {
+        "libavcodec.a",
+        "libavformat.a",
+        "libavutil.a",
+        "libswscale.a",
+    }
+    assert not (preparation_prefix / "bin").exists()
+    assert not (preparation_prefix / "COPYING.GPLv3").exists()
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 5
+
+    # Given: A later isolated preparation install loses a required header.
+    scaling_header = preparation_prefix / "include/libswscale/swscale.h"
+    scaling_header.unlink()
+
+    # When: The same preparation profile is requested twice.
+    for _ in range(2):
+        subprocess.run(
+            preparation_command,
+            env=preparation_environment,
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+    # Then: The damaged preparation prefix is repaired once, then reused.
+    assert scaling_header.is_file()
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 7
+    assert (updated_ffmpeg / "bin/ffmpeg").is_file()
 
 
 @pytest.mark.parametrize("jobs", ["0", "-1"])

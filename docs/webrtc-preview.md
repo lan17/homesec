@@ -295,8 +295,9 @@ Neither raw media nor signaling should be persisted as troubleshooting output.
 
 ## Local development and Python installations
 
-The Python wheel does not contain a native helper. Build or install it from the
-same HomeSec source revision used by the Python application.
+The Python wheel includes the private clip preparation extension. Build or
+install the separate `homesec-webrtc` camera helper from the same HomeSec
+revision used by the Python application. [Clip preparation build](clip-preparation.md)
 
 For a source checkout on Linux or macOS, install these developer tools first:
 
@@ -345,6 +346,8 @@ brew install python cmake ffmpeg pkg-config
 [x264 API 165](https://code.videolan.org/videolan/x264/-/tree/b35605ace3ddf7c1a5d67a2eb553f034aef41d55), and
 [Opus 1.6.1](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz) source archives,
 verify their pinned SHA-256 checksums, and build the required libraries privately.
+`make rust-clip-check` tests the smaller clip preparation profile with the same
+FFmpeg pin. `uv sync --locked` builds the mixed package for editable development.
 Linux also verifies and builds the pinned hardware dependencies listed in
 `native/webrtc/Cargo.toml`; no system libav installation or host CLI contributes
 to inspection capabilities. Built-in decoders and parsers are enabled so native

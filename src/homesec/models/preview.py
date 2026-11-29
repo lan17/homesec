@@ -1,9 +1,10 @@
 """Typed preview signaling contracts shared by API, runtime and sources."""
 
-from enum import StrEnum
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from homesec._compat import StrEnum
 
 
 class PreviewOffer(BaseModel):

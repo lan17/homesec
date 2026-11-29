@@ -13,7 +13,8 @@
 # =============================================================================
 # Stage 1: WebRTC Helper Builder
 # =============================================================================
-FROM rust:1.99.0-slim-bookworm AS webrtc-builder
+FROM rust:1.99.0-slim-bookworm AS rust-tools
+FROM rust-tools AS webrtc-builder
 
 # Build pinned FFmpeg and OpenCV libraries privately and link them into the helper.
 # Both native binding generators need libclang during the build.
@@ -81,14 +82,21 @@ RUN make rust-build \
 # =============================================================================
 FROM python:3.14-slim-bookworm AS builder
 
-# Install build dependencies
+# Build the clip preparation extension with this stage's CPython headers and
+# the same pinned Rust toolchain as the camera helper.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
-    curl \
+    ca-certificates \
+    libclang-dev \
+    pkg-config \
+    nasm \
     && rm -rf /var/lib/apt/lists/*
 
-# Install uv for fast dependency management
+COPY --from=rust-tools /usr/local/cargo/bin/ /usr/local/cargo/bin/
+COPY --from=rust-tools /usr/local/rustup/ /usr/local/rustup/
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+ENV CARGO_HOME=/usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup
 
 WORKDIR /app
 
@@ -96,19 +104,30 @@ WORKDIR /app
 COPY pyproject.toml uv.lock* LICENSE README.md ./
 
 # Install dependencies into a virtual environment
-RUN uv venv /app/.venv
+RUN uv venv --python /usr/local/bin/python /app/.venv
 ENV VIRTUAL_ENV=/app/.venv
-ENV PATH="/app/.venv/bin:$PATH"
+ENV PATH="/app/.venv/bin:/usr/local/cargo/bin:$PATH"
 
 RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy source code
+# The PEP 517 backend prepares the private library prefix before Maturin runs
+# Cargo. Keep the camera helper sources out of the Python build context.
+COPY build_backend.py rust-toolchain.toml ./
+COPY native/webrtc/build_native.py native/webrtc/Cargo.toml ./native/webrtc/
+COPY native/clip_preparation/ ./native/clip_preparation/
 COPY src/ ./src/
 COPY alembic/ ./alembic/
 COPY alembic.ini ./
 
-# Install the project (ensure homesec is in site-packages)
-RUN uv pip install --no-deps .
+# Install the mixed distribution and collect the clip extension's own licenses.
+RUN uv build --sdist --out-dir /app/clip-source \
+    && uv pip install --no-deps /app/clip-source/*.tar.gz \
+    && install -D -m 0644 /tmp/homesec-native-0/ffmpeg-*/COPYING.LGPLv2.1 \
+        /app/clip-preparation-license/ffmpeg/COPYING.LGPLv2.1 \
+    && mkdir -p /app/clip-preparation-license/pyo3 /app/clip-preparation-license/jpeg-encoder \
+    && cp /usr/local/cargo/registry/src/*/pyo3-0.28.2/LICENSE-* /app/clip-preparation-license/pyo3/ \
+    && cp /usr/local/cargo/registry/src/*/jpeg-encoder-0.7.1/LICENSE-* \
+        /app/clip-preparation-license/jpeg-encoder/
 
 # =============================================================================
 # Stage 3: UI Builder
@@ -179,11 +198,20 @@ COPY native/webrtc/OPENCV-NOTICE.md /usr/share/licenses/homesec-opencv/NOTICE.md
 COPY native/webrtc/OPENCV-BINDINGS-LICENSE /usr/share/licenses/homesec-opencv/OPENCV-BINDINGS-LICENSE
 COPY --from=webrtc-builder /app/hardware-license/ /usr/share/licenses/homesec-hardware/
 COPY native/webrtc/HARDWARE-NOTICE.md /usr/share/licenses/homesec-hardware/NOTICE.md
-# Check loading and reject shared OpenCV or libav dependencies.
+COPY --from=builder /app/clip-source/ /usr/share/homesec-native/source/
+COPY --from=builder /app/clip-preparation-license/ /usr/share/licenses/homesec-clip-preparation/
+COPY native/clip_preparation/NOTICE.md /usr/share/licenses/homesec-clip-preparation/NOTICE.md
+
+# Check both artifacts for dynamic media dependencies without importing cv2
+# first. Then load the separate OpenCV and Torch wheels in either order.
 RUN homesec-webrtc --help > /dev/null \
-    && dependencies="$(ldd /usr/local/bin/homesec-webrtc)" \
+    && preparation_path="$(/app/.venv/bin/python -c 'from homesec import _native_media; print(_native_media.__file__)')" \
+    && dependencies="$(ldd /usr/local/bin/homesec-webrtc "$preparation_path")" \
     && ! printf '%s\n' "$dependencies" \
-        | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus|drm|va|va-drm|vpl)\.so'
+        | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus|drm|va|va-drm|vpl|dav1d)\.so' \
+    && expected='from pathlib import Path; info = media.build_info(); source = Path("/usr/share/homesec-native/source"); assert (source / ("ffmpeg-{}.tar.xz".format(info["ffmpeg_version"]))).is_file(); assert {"--disable-network", "--disable-programs", "--disable-gpl"}.issubset(info["ffmpeg_configuration"].split())' \
+    && /app/.venv/bin/python -c "from homesec import _native_media as media; import cv2, torch; $expected" \
+    && /app/.venv/bin/python -c "import cv2, torch; from homesec import _native_media as media; $expected"
 
 # Copy entrypoint script
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh

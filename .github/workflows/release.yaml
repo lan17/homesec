@@ -10,18 +10,18 @@ on:
         type: boolean
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+    outputs:
+      tag: ${{ steps.semrel.outputs.tag }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GH_TOKEN }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -32,7 +32,7 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install python-semantic-release
-        run: pip install python-semantic-release
+        run: pip install python-semantic-release==10.7.0
 
       - name: Configure Git
         run: |
@@ -43,32 +43,79 @@ jobs:
         if: inputs.dry_run
         run: semantic-release version --print
 
-      - name: Semantic Release
+      - name: Prepare release candidate locally
         if: ${{ !inputs.dry_run }}
         id: semrel
-        env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          semantic-release version
-          echo "version=$(grep 'version = ' pyproject.toml | head -1 | cut -d'\"' -f2)" >> $GITHUB_OUTPUT
+          base=$(git rev-parse HEAD)
+          semantic-release version --no-push --no-vcs-release
+          if [[ "$(git rev-parse HEAD)" == "$base" ]]; then
+            exit 0
+          fi
+          tag="v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          git bundle create "$RUNNER_TEMP/release.bundle" "refs/tags/$tag" "^$base"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Build Package
-        if: ${{ !inputs.dry_run }}
+      - name: Upload the locally tagged candidate
+        if: steps.semrel.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release.bundle
+          if-no-files-found: error
+
+  package:
+    if: needs.prepare.outputs.tag != ''
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/native-package.yml
+    with:
+      source-ref: ${{ github.sha }}
+      release-tag: ${{ needs.prepare.outputs.tag }}
+
+  publish:
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GH_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}
+      - name: Collect audited package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Push the audited release candidate
         run: |
-          pip install build
-          python -m build
+          pip install python-semantic-release==10.7.0
+          git fetch "$RUNNER_TEMP/release.bundle" "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          git switch -C "$GITHUB_REF_NAME" "$RELEASE_TAG"
+          git push --atomic origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/$RELEASE_TAG"
 
       - name: Publish to PyPI
-        if: ${{ !inputs.dry_run }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           verbose: true
 
-      - name: Upload to GitHub Release
-        if: ${{ !inputs.dry_run }}
+      - name: Publish GitHub release and package assets
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
-          VERSION=${{ steps.semrel.outputs.version }}
-          # Upload dist files to the release that semantic-release created
-          gh release upload "v$VERSION" dist/* --clobber || true
+          semantic-release changelog --post-to-release-tag "$RELEASE_TAG"
+          gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
