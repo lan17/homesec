@@ -33,8 +33,15 @@ struct Helper {
 
 impl Helper {
     fn start(preview: bool) -> Self {
+        Self::start_with_path(preview, None)
+    }
+
+    fn start_with_path(preview: bool, path: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_homesec-webrtc"));
         command.arg("--shared");
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
         if preview {
             let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
             let port = reservation.local_addr().unwrap().port();
@@ -725,6 +732,104 @@ fn shared_recording_copies_aac_from_the_same_motion_camera_input() {
         String::from_utf8_lossy(&audio.stderr)
     );
     assert!(!audio.stdout.is_empty());
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(camera.count("TEARDOWN"), 1);
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
+fn shared_recording_copies_ac3_across_rotation_without_ffmpeg() {
+    use ffmpeg_next::{Rational, Rescale, codec, format, frame, media};
+
+    // Given: A real H.264/AC-3 camera and a recorder child without media tools on PATH.
+    let camera = RtspCamera::start("H264_AC3");
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.mp4");
+    let next = directory.path().join("next.mp4");
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+
+    // When: The recorder rotates through two overlapping consumers of the same input.
+    for (id, path) in [("first", &first), ("next", &next)] {
+        let started = helper.success(json!({ "command": "start_recording", "recording_id": id,
+            "rtsp_url": camera.url, "output_path": path, "audio_mode": "copy",
+            "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }));
+        assert_eq!(started["recording_active"], true);
+        assert!(partial(path).exists());
+        assert!(!path.exists());
+    }
+    helper.stop_recording("first");
+    helper.recording_active("next");
+    assert_eq!(camera.count("DISCONNECTED"), 0);
+    // Allow several 32 ms AC-3 packets to follow the new clip's starting IDR.
+    thread::sleep(Duration::from_millis(400));
+    helper.stop_recording("next");
+
+    // Then: Both clips decode and retain the camera's compressed audio and its cadence.
+    ffmpeg_next::init().unwrap();
+    let mut source = format::input(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inspection/h264-ac3.mov"),
+    )
+    .unwrap();
+    let source_audio: Vec<_> = source
+        .packets()
+        .filter(|(stream, _)| stream.parameters().id() == codec::Id::AC3)
+        .map(|(_, packet)| packet.data().unwrap().to_vec())
+        .collect();
+
+    for path in [&first, &next] {
+        assert!(!partial(path).exists());
+        // This decoding oracle runs in the test process with its normal PATH.
+        assert_decode(path, false);
+        let mut output = format::input(path).unwrap();
+        assert_eq!(output.nb_streams(), 2);
+        assert_eq!(
+            output
+                .streams()
+                .best(media::Type::Video)
+                .unwrap()
+                .parameters()
+                .id(),
+            codec::Id::H264
+        );
+        let audio = output.streams().best(media::Type::Audio).unwrap();
+        assert_eq!(audio.parameters().id(), codec::Id::AC3);
+        let audio_index = audio.index();
+        let mut decoder = codec::Context::from_parameters(audio.parameters())
+            .unwrap()
+            .decoder()
+            .audio()
+            .unwrap();
+        let mut last_dts = None;
+        let mut decoded_packets = 0;
+        for (stream, packet) in output
+            .packets()
+            .filter(|(stream, _)| stream.index() == audio_index)
+        {
+            let dts = packet.dts().unwrap();
+            assert_eq!(packet.pts(), Some(dts));
+            assert!(last_dts.is_none_or(|previous| dts > previous));
+            last_dts = Some(dts);
+            assert_eq!(
+                packet
+                    .duration()
+                    .rescale(stream.time_base(), Rational(1, 48_000)),
+                1536
+            );
+            assert!(
+                source_audio
+                    .iter()
+                    .any(|unit| unit.as_slice() == packet.data().unwrap())
+            );
+            decoder.send_packet(&packet).unwrap();
+            let mut samples = frame::Audio::empty();
+            decoder.receive_frame(&mut samples).unwrap();
+            assert_eq!(samples.samples(), 1536);
+            decoded_packets += 1;
+        }
+        assert!(decoded_packets >= 3);
+    }
+    wait_until(Duration::from_secs(3), || camera.count("DISCONNECTED") == 1);
     assert_eq!(camera.count("PLAY"), 1);
     assert_eq!(camera.count("TEARDOWN"), 1);
     helper.success(json!({"command": "stop"}));

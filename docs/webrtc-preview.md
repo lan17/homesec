@@ -3,7 +3,7 @@
 WebRTC is the default backend for live camera viewing. Preview remains disabled
 until enabled in config. HomeSec supervises a `homesec-webrtc` Rust helper for
 each eligible RTSP source. On compatible CPU H.264 sources, native motion,
-copied MP4 recording with optional AAC-LC audio, and preview share one pinned
+copied MP4 recording with optional AAC-LC or AC-3 audio, and preview share one pinned
 FFmpeg library RTSP input per selected URL. All preview viewers share that input.
 Rust copies compatible H.264 or transcodes it through pinned x264, and converts
 supported camera audio through pinned libopus. Hardware motion, unsupported or
@@ -226,7 +226,7 @@ stable failure reasons without exposing camera credentials or media.
 ## Shared recording lifecycle
 
 Eligible CPU H.264 sources use native recording for canonical copied MP4 profiles
-with no audio or AAC-LC audio. Custom FFmpeg flags, wall-clock timestamp profiles,
+with optional AAC-LC or AC-3 audio. Custom FFmpeg flags, wall-clock timestamp profiles,
 unsupported codecs/AAC extensions, and audio transcoding retain the selected
 compatibility FFmpeg profile. The shared helper permits two selected stream URLs
 and two recording IDs, supporting the existing overlap during clip rotation.

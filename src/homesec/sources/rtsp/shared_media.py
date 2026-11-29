@@ -456,7 +456,7 @@ class SharedRecorder:
             video_codec == "h264"
             and not profile.ffmpeg_input_args
             and profile.audio_mode in ("copy", "none")
-            and (profile.audio_mode == "none" or audio_codec in (None, "aac"))
+            and (profile.audio_mode == "none" or audio_codec in (None, "aac", "ac3"))
             and profile in canonical_profiles
         )
 

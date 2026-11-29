@@ -893,8 +893,7 @@ fn trial_mux(
     if info.width == 0 || info.height == 0 {
         return Err("invalid_video");
     }
-    // Generalized trial eligibility intentionally does not broaden the native
-    // shared recorder's separate H.264/AAC-LC compatibility gate.
+    // Inspection trials cover more profiles than the shared recorder.
     let audio = input_context(&input)?
         .streams()
         .find(|stream| stream.parameters().medium() == media::Type::Audio);

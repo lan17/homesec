@@ -1,4 +1,4 @@
-//! Compressed H.264/AAC recording through the bundled libavformat MP4 muxer.
+//! Compressed H.264 recording with optional AAC-LC or AC-3 audio.
 //!
 //! The source owns codec discovery, RTP clock mapping, reconnects, and rotation.
 //! All packet timestamps supplied here refer to one clip epoch. In particular,
@@ -45,38 +45,36 @@ impl StreamConfig {
         // SAFETY: Parameters owns its allocated AVCodecParameters. This borrow
         // cannot outlive it and no pointer is retained or mutated here.
         let raw = unsafe { &*parameters.as_ptr() };
-        if raw.extradata_size <= 0
-            || raw.extradata_size > MAX_EXTRA_BYTES
-            || raw.extradata.is_null()
-        {
-            return Err("recording_parameters_invalid");
-        }
-        let track = match (parameters.medium(), parameters.id()) {
+        let codec_id = parameters.id();
+        let extra = match raw.extradata_size {
+            // The MP4 muxer derives AC-3 configuration from the first frame.
+            0 if codec_id == codec::Id::AC3 => &[],
+            size if (1..=MAX_EXTRA_BYTES).contains(&size) && !raw.extradata.is_null() => {
+                // SAFETY: The size is positive and bounded, and Parameters owns
+                // the non-null allocation for the lifetime of the slice.
+                unsafe { std::slice::from_raw_parts(raw.extradata, size as usize) }
+            }
+            _ => return Err("recording_parameters_invalid"),
+        };
+        let (track, h264) = match (parameters.medium(), codec_id) {
             (media::Type::Video, codec::Id::H264)
                 if raw.width > 0 && raw.width <= 8192 && raw.height > 0 && raw.height <= 8192 =>
             {
-                Track::Video
+                let config = validate_h264(extra, raw.width as u32, raw.height as u32)?;
+                (Track::Video, Some(config))
             }
-            (media::Type::Audio, codec::Id::AAC)
+            (media::Type::Audio, codec::Id::AAC | codec::Id::AC3)
                 if raw.sample_rate > 0
                     && raw.sample_rate <= 192_000
                     && raw.ch_layout.nb_channels > 0
                     && raw.ch_layout.nb_channels <= 8 =>
             {
-                Track::Audio
+                if codec_id == codec::Id::AAC {
+                    validate_aac(extra, raw.sample_rate, raw.ch_layout.nb_channels)?;
+                }
+                (Track::Audio, None)
             }
             _ => return Err("unsupported_recording_codec"),
-        };
-        // SAFETY: the positive bounded size and non-null pointer were checked
-        // above. Parameters owns this allocation for the entire borrowed slice.
-        let extra =
-            unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
-        let h264 = match track {
-            Track::Video => Some(validate_h264(extra, raw.width as u32, raw.height as u32)?),
-            Track::Audio => {
-                validate_aac(extra, raw.sample_rate, raw.ch_layout.nb_channels)?;
-                None
-            }
         };
         Ok(Self {
             parameters,

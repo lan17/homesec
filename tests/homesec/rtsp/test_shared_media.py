@@ -513,8 +513,11 @@ def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_record
         session.shutdown()
 
 
-def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_path: Path) -> None:
-    # Given: independent motion, compressed recording, and video-only preview consumers
+@pytest.mark.parametrize("audio_codec", ["aac", "ac3"])
+def test_consumers_share_helper_and_detach_without_interrupting_rotation(
+    tmp_path: Path, audio_codec: str
+) -> None:
+    # Given: motion, a negotiated H.264 audio-copy recorder, and video-only preview
     helper = helper_script(tmp_path)
     config = WebRTCPreviewConfig(
         helper_path=str(helper),
@@ -526,6 +529,7 @@ def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_pat
     legacy_recording = LegacyRecorder()
     legacy_motion = LegacyMotion()
     recording = recorder(session, legacy_recording)
+    recording.configure_profile(profile(audio_codec), video_codec="h264", audio_codec=audio_codec)
     detection = motion(session, helper, legacy_motion)
     publisher = preview(session, config)
     one_path, two_path = tmp_path / "one.mp4", tmp_path / "two.mp4"
@@ -672,10 +676,12 @@ def test_source_hands_off_only_finalized_native_files(
     ("video_codec", "audio_codec", "audio_mode", "input_args", "output_extra"),
     [
         ("hevc", "aac", "copy", [], []),
-        ("h264", "ac3", "copy", [], []),
+        ("h264", "mp3", "copy", [], []),
         ("h264", "pcm_mulaw", "aac", [], []),
         ("h264", "aac", "copy", ["-use_wallclock_as_timestamps", "1"], []),
         ("h264", "aac", "copy", [], ["-movflags", "+faststart"]),
+        ("h264", "ac3", "copy", ["-use_wallclock_as_timestamps", "1"], []),
+        ("h264", "ac3", "copy", [], ["-movflags", "+faststart"]),
     ],
 )
 def test_unsupported_profiles_preserve_legacy_recording(
