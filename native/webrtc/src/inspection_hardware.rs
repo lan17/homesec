@@ -3,6 +3,7 @@
 //! No installed executable contributes evidence. Device creation is camera-free;
 //! only decoded hardware frames establish that a camera worked on that backend.
 
+use crate::video_decoder::software_video_decoder;
 use std::{
     ffi::{CStr, CString},
     ptr,
@@ -241,10 +242,10 @@ pub fn open_video_decoder(
     backend: &str,
     device: Option<&str>,
 ) -> Result<codec::decoder::Video, &'static str> {
-    let decoder = if backend == "qsv" {
-        codec::decoder::find_by_name(&format!("{}_qsv", parameters.id().name()))
-    } else {
-        codec::decoder::find(parameters.id())
+    let decoder = match backend {
+        "software" => software_video_decoder(parameters.id()),
+        "qsv" => codec::decoder::find_by_name(&format!("{}_qsv", parameters.id().name())),
+        _ => codec::decoder::find(parameters.id()),
     }
     .ok_or("local_capability_unavailable")?;
     let mut context = codec::Context::from_parameters(parameters.clone())
@@ -313,6 +314,7 @@ mod tests {
         for name in [
             "h264",
             "hevc",
+            "libdav1d",
             "aac",
             "aac_latm",
             "pcm_alaw",

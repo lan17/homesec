@@ -18,6 +18,7 @@ mod rtsp;
 #[path = "../tests/support/rtsp_camera.rs"]
 mod rtsp_camera;
 mod shared_worker;
+mod video_decoder;
 
 use clap::Parser;
 use std::net::IpAddr;

@@ -184,6 +184,72 @@ impl Track {
     }
 }
 
+struct VideoStart {
+    can_recover_clock: bool,
+    keyframe: Option<ffmpeg::Packet>,
+    ready: bool,
+}
+
+impl VideoStart {
+    fn new(parameters: &codec::Parameters) -> Self {
+        // SAFETY: The owned stream parameters outlive this read.
+        let can_recover_clock = unsafe { (*parameters.as_ptr()).video_delay == 0 };
+        Self {
+            can_recover_clock,
+            keyframe: None,
+            ready: false,
+        }
+    }
+
+    fn accept(&mut self, packet: ffmpeg::Packet) -> [Option<ffmpeg::Packet>; 2] {
+        if self.ready {
+            return [Some(packet), None];
+        }
+        // The demuxer can leave the first RTP access unit untimed. Retain at
+        // most one complete keyframe until its immediate successor establishes
+        // the clock. Never guess presentation order for streams with B-frames.
+        if let Some(mut keyframe) = self.keyframe.take()
+            && Self::recover_clock(&mut keyframe, &packet)
+        {
+            self.ready = true;
+            return [Some(keyframe), Some(packet)];
+        }
+        if packet.is_key() {
+            if packet.pts().is_some() && packet.dts().is_some() {
+                self.ready = true;
+                return [Some(packet), None];
+            }
+            if self.can_recover_clock {
+                self.keyframe = Some(packet);
+            }
+        }
+        [None, None]
+    }
+
+    fn recover_clock(keyframe: &mut ffmpeg::Packet, next: &ffmpeg::Packet) -> bool {
+        let duration = if keyframe.duration() > 0 {
+            keyframe.duration()
+        } else {
+            next.duration()
+        };
+        let Some(next_pts) = next.pts().filter(|pts| Some(*pts) == next.dts()) else {
+            return false;
+        };
+        let Some(first_pts) = next_pts.checked_sub(duration).filter(|_| duration > 0) else {
+            return false;
+        };
+        if keyframe.pts().is_some_and(|pts| pts != first_pts)
+            || keyframe.dts().is_some_and(|dts| dts != first_pts)
+        {
+            return false;
+        }
+        keyframe.set_pts(Some(first_pts));
+        keyframe.set_dts(Some(first_pts));
+        keyframe.set_duration(duration);
+        true
+    }
+}
+
 fn publish(options: Start, stop: Arc<AtomicBool>) -> Result<()> {
     let mut input = InspectionInput::open_runtime(
         &options.rtsp_url,
@@ -228,7 +294,7 @@ fn publish(options: Start, stop: Arc<AtomicBool>) -> Result<()> {
     let mut output = None;
     let mut waiting_audio = Vec::new();
     let mut waiting_size = 0;
-    let mut video_started = false;
+    let mut video_start = VideoStart::new(&video.parameters);
     while !stop.load(Ordering::Acquire) {
         let packet = match input.read() {
             Ok(Some(packet)) => packet,
@@ -237,52 +303,47 @@ fn publish(options: Start, stop: Arc<AtomicBool>) -> Result<()> {
             Err(error) => return Err(error),
         };
         if packet.stream() == video.index {
-            // The first RTSP access unit can lack a clock. Wait for a usable
-            // keyframe so a copied window can start at a decodable boundary.
-            if !video_started {
-                if !packet.is_key() || packet.pts().is_none() || packet.dts().is_none() {
-                    continue;
-                }
-                video_started = true;
-            }
-            if let Some(encoder) = video_encoder.as_mut() {
-                let encoded = encoder.push(&packet)?;
-                if !encoded.is_empty() && output.is_none() {
-                    let parameters = encoder.parameters().ok_or("hls_video_unavailable")?;
-                    output = Some(HlsMuxer::open(
-                        &options,
-                        parameters,
-                        VIDEO_CLOCK,
-                        audio.as_ref(),
-                        audio_encoder.as_ref(),
-                    )?);
-                }
-                for frame in encoded {
-                    let mut encoded = ffmpeg::Packet::copy(&frame.data);
-                    encoded.set_pts(Some(frame.timestamp));
-                    encoded.set_dts(Some(frame.timestamp));
-                    if frame.keyframe {
-                        encoded.set_flags(codec::packet::Flags::KEY);
+            for packet in video_start.accept(packet).into_iter().flatten() {
+                if let Some(encoder) = video_encoder.as_mut() {
+                    let encoded = encoder.push(&packet)?;
+                    if !encoded.is_empty() && output.is_none() {
+                        let parameters = encoder.parameters().ok_or("hls_video_unavailable")?;
+                        output = Some(HlsMuxer::open(
+                            &options,
+                            parameters,
+                            VIDEO_CLOCK,
+                            audio.as_ref(),
+                            audio_encoder.as_ref(),
+                        )?);
+                    }
+                    for frame in encoded {
+                        let mut encoded = ffmpeg::Packet::copy(&frame.data);
+                        encoded.set_pts(Some(frame.timestamp));
+                        encoded.set_dts(Some(frame.timestamp));
+                        if frame.keyframe {
+                            encoded.set_flags(codec::packet::Flags::KEY);
+                        }
+                        output.as_mut().ok_or("hls_output_failed")?.write(
+                            encoded,
+                            0,
+                            VIDEO_CLOCK,
+                        )?;
+                    }
+                } else {
+                    if output.is_none() {
+                        output = Some(HlsMuxer::open(
+                            &options,
+                            video.parameters.clone(),
+                            video.clock,
+                            audio.as_ref(),
+                            audio_encoder.as_ref(),
+                        )?);
                     }
                     output
                         .as_mut()
                         .ok_or("hls_output_failed")?
-                        .write(encoded, 0, VIDEO_CLOCK)?;
+                        .write(packet, 0, video.clock)?;
                 }
-            } else if packet.is_key() || output.is_some() {
-                if output.is_none() {
-                    output = Some(HlsMuxer::open(
-                        &options,
-                        video.parameters.clone(),
-                        video.clock,
-                        audio.as_ref(),
-                        audio_encoder.as_ref(),
-                    )?);
-                }
-                output
-                    .as_mut()
-                    .ok_or("hls_output_failed")?
-                    .write(packet, 0, video.clock)?;
             }
             if let (Some(output), Some(audio)) = (output.as_mut(), &audio) {
                 for packet in waiting_audio.drain(..) {
@@ -435,4 +496,71 @@ fn add_stream(
     // chooses its own codec tag for the source's actual codec.
     unsafe { (*stream.parameters().as_mut_ptr()).codec_tag = 0 };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_start(delay: i32) -> VideoStart {
+        let mut parameters = codec::Parameters::new();
+        // SAFETY: This test owns an unopened parameters object.
+        unsafe { (*parameters.as_mut_ptr()).video_delay = delay };
+        VideoStart::new(&parameters)
+    }
+
+    fn packet(pts: Option<i64>, dts: Option<i64>, keyframe: bool) -> ffmpeg::Packet {
+        let mut packet = ffmpeg::Packet::copy(&[1, 2, 3]);
+        packet.set_pts(pts);
+        packet.set_dts(dts);
+        packet.set_duration(9000);
+        if keyframe {
+            packet.set_flags(codec::packet::Flags::KEY);
+        }
+        packet
+    }
+
+    #[test]
+    fn retains_complete_untimed_initial_keyframe_until_its_clock_is_known() {
+        // Given: An independently decodable keyframe starts a stream without B-frames.
+        let mut startup = video_start(0);
+        assert!(
+            startup
+                .accept(packet(None, None, true))
+                .iter()
+                .all(Option::is_none)
+        );
+
+        // When: The immediate next access unit establishes a media clock.
+        let [first, second] = startup.accept(packet(Some(9000), Some(9000), false));
+
+        // Then: The worker starts from that same keyframe at the recovered timestamp.
+        let first = first.unwrap();
+        assert!(first.is_key());
+        assert_eq!(first.pts(), Some(0));
+        assert_eq!(first.dts(), Some(0));
+        assert_eq!(second.unwrap().pts(), Some(9000));
+    }
+
+    #[test]
+    fn does_not_guess_the_clock_for_reordered_or_conflicting_access_units() {
+        // Given: An untimed keyframe with reordering signaled or observed.
+        for (delay, next_pts, next_dts, first_dts) in [
+            (2, 9000, 9000, None),
+            (0, 18000, 9000, None),
+            (0, 9000, 9000, Some(3000)),
+        ] {
+            let mut startup = video_start(delay);
+            startup.accept(packet(None, first_dts, true));
+
+            // When: The following access unit cannot establish a consistent keyframe clock.
+            let prefix = startup.accept(packet(Some(next_pts), Some(next_dts), false));
+
+            // Then: No incomplete guess starts the window, and the next timed keyframe is accepted.
+            assert!(prefix.iter().all(Option::is_none));
+            let [frame, following] = startup.accept(packet(Some(27000), Some(18000), true));
+            assert_eq!(frame.unwrap().dts(), Some(18000));
+            assert!(following.is_none());
+        }
+    }
 }

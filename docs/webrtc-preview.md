@@ -223,10 +223,10 @@ writer has stopped. Successfully finalized files retain the existing replay path
 
 The Docker image builds the helper with the pinned Rust toolchain and installs it
 at `/usr/local/bin/homesec-webrtc`. The same `make rust-build` recipe used locally
-builds verified FFmpeg 8.1.3, OpenCV 4.12.0, x264 API 165, and Opus 1.6.1 source and statically links their
-libraries into the helper. Rust, native headers, CMake, and libclang are confined
+builds and statically links verified FFmpeg 8.1.3, OpenCV 4.12.0, x264 API 165,
+Opus 1.6.1, and dav1d 1.5.5. Rust, native headers, CMake, and libclang are confined
 to the build stage. The image checks that the runtime can load the helper and
-that it has no shared OpenCV, libav, x264, or libopus dependency. Standard C/C++ runtime libraries
+that it has no shared OpenCV, libav, x264, libopus, or dav1d dependency. Standard C/C++ runtime libraries
 remain OS dependencies.
 Linux builds additionally use pinned static libdrm, libva, and oneVPL adapters,
 plus pinned nv-codec headers. Their drivers remain host prerequisites; a
@@ -283,9 +283,9 @@ For a source checkout on Linux or macOS, install these developer tools first:
   verify media. The application runs using the bundled native helper.
 - `pkg-config` so the Rust build can find the privately built libraries.
 - CMake to compile the private OpenCV libraries.
-- Meson and Ninja on Linux to compile the private libdrm/libva adapters. The
-  Linux `make dev-setup` target supplies them from the locked `native-build`
-  group in an isolated environment.
+- Meson and Ninja compile dav1d on both platforms and libdrm/libva on Linux.
+  `make dev-setup` and `make rust-check` supply these tools from the locked
+  `native-build` group in an isolated environment.
 - Optional NASM on x86 hosts for FFmpeg assembly optimizations. The build disables
   x86 assembly when NASM is unavailable.
 
@@ -300,9 +300,8 @@ sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config
 
 On Ubuntu 24.04, use `libglib2.0-0t64` in place of `libglib2.0-0`.
 
-For direct `make rust-build` or `make rust-check` on Linux, install the
-`meson` and `ninja-build` system packages or run the target through the
-isolated group, for example
+Direct `make rust-build` uses the Meson and Ninja executables on `PATH`.
+The locked build group can supply them with
 `uv run --locked --isolated --only-group native-build -- make rust-build`.
 
 On macOS with Xcode Command Line Tools installed:
@@ -315,8 +314,9 @@ brew install python cmake ffmpeg pkg-config
 [FFmpeg 8.1.3](https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz) and
 [OpenCV 4.12.0](https://github.com/opencv/opencv/tree/4.12.0),
 [x264 API 165](https://code.videolan.org/videolan/x264/-/tree/b35605ace3ddf7c1a5d67a2eb553f034aef41d55), and
-[Opus 1.6.1](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz) source archives,
-verify their pinned SHA-256 checksums, and build the required libraries privately.
+[Opus 1.6.1](https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz), and
+[dav1d 1.5.5](https://download.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz)
+source archives, verify their pinned SHA-256 checksums, and build the required libraries privately.
 `make rust-clip-check` tests the smaller clip preparation profile with the same
 FFmpeg pin. `uv sync --locked` builds the mixed package for editable development.
 Linux also verifies and builds the pinned hardware dependencies listed in
@@ -325,7 +325,7 @@ to inspection capabilities. Built-in decoders and parsers are enabled so native
 inspection does not impose a new arbitrary camera codec allowlist. This costs
 build time and binary size; external codec libraries are still disabled unless
 explicitly pinned/enabled, and the encoder list remains restricted. It does not
-establish validation for every camera codec. Software HEVC and AAC/audio validation remain
+establish validation for every camera codec. Software HEVC, AV1 and AAC validation remain
 available without a GPU. VAAPI requires a readable render device and its driver;
 CUDA/NVENC requires a compatible NVIDIA driver; QSV requires an Intel media
 runtime and device access. Mounting a device alone does not validate decode.

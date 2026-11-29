@@ -7,6 +7,7 @@
 //! finalizing it before opening another. Decode is used only to validate
 //! that unfamiliar video formats start with an independently playable picture.
 
+use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
 const IO_BUFFER_BYTES: usize = 32 * 1024;
+const MAX_STREAM_DTS_REGRESSION_MS: i64 = 50;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,8 +284,16 @@ struct Stream {
     source_time_base: Rational,
     output_time_base: Rational,
     previous_dts: Option<i64>,
+    repaired_dts: bool,
     video: Option<VideoConfig>,
     discard_leading: bool,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub enum DtsPolicy {
+    Strict,
+    Wallclock,
+    CompatibleStream,
 }
 
 pub struct Mp4Recorder {
@@ -292,7 +302,7 @@ pub struct Mp4Recorder {
     streams: Vec<Stream>,
     file: Option<File>,
     started: bool,
-    repair_clock: bool,
+    dts_policy: DtsPolicy,
     failure: Option<&'static str>,
 }
 
@@ -332,6 +342,7 @@ impl Mp4Recorder {
                 source_time_base: config.time_base,
                 output_time_base: config.time_base,
                 previous_dts: None,
+                repaired_dts: false,
                 video: config.video,
                 discard_leading: false,
             });
@@ -357,14 +368,14 @@ impl Mp4Recorder {
             streams,
             file: None,
             started: false,
-            repair_clock: false,
+            dts_policy: DtsPolicy::Strict,
             failure: None,
         })
     }
 
     #[cfg_attr(test, allow(dead_code))]
-    pub fn allow_wallclock_rounding(&mut self) {
-        self.repair_clock = true;
+    pub fn set_dts_policy(&mut self, policy: DtsPolicy) {
+        self.dts_policy = policy;
     }
 
     pub fn push(&mut self, input: EncodedPacket<'_>) -> Result<WriteOutcome> {
@@ -445,19 +456,36 @@ impl Mp4Recorder {
         if pts < dts || packet.duration() <= 0 {
             return Err("recording_timestamp_invalid");
         }
-        if let Some(previous) = stream.previous_dts
-            && dts <= previous
-        {
-            if !self.repair_clock {
-                return Err("recording_timestamp_invalid");
-            }
-            // Wallclock discovery can produce equal DTS ticks. Match preflight's
-            // correction after rescaling into the muxer's selected time base.
-            dts = previous
+        let regression = stream.previous_dts.filter(|previous| dts <= *previous);
+        if let Some(previous) = regression {
+            let corrected_dts = previous
                 .checked_add(1)
                 .ok_or("recording_timestamp_invalid")?;
+            let pts = match self.dts_policy {
+                // Wallclock discovery can produce equal DTS ticks. Match preflight.
+                DtsPolicy::Wallclock => pts.max(corrected_dts),
+                // A second consecutive regression fails even if it is small.
+                DtsPolicy::CompatibleStream if !stream.repaired_dts => {
+                    let limit = MAX_STREAM_DTS_REGRESSION_MS.rescale_with(
+                        (1, 1_000),
+                        stream.output_time_base,
+                        ffmpeg::Rounding::Down,
+                    );
+                    let shift = corrected_dts
+                        .checked_sub(dts)
+                        .filter(|shift| shift - 1 <= limit)
+                        .ok_or("recording_timestamp_invalid")?;
+                    // Move only this packet and preserve its composition offset.
+                    pts.checked_add(shift)
+                        .ok_or("recording_timestamp_invalid")?
+                }
+                DtsPolicy::Strict | DtsPolicy::CompatibleStream => {
+                    return Err("recording_timestamp_invalid");
+                }
+            };
+            dts = corrected_dts;
             packet.set_dts(Some(dts));
-            packet.set_pts(Some(pts.max(dts)));
+            packet.set_pts(Some(pts));
         }
         packet.set_position(-1);
         packet.set_stream(index);
@@ -468,6 +496,7 @@ impl Mp4Recorder {
             .write(&mut self.output)
             .map_err(|_| "recording_write_failed")?;
         stream.previous_dts = Some(dts);
+        stream.repaired_dts = regression.is_some();
         flush_output(&mut self.output)?;
         if self.write_failed.load(Ordering::Acquire) {
             return Err("recording_write_failed");
@@ -622,12 +651,16 @@ enum VideoConfig {
 }
 
 fn validate_keyframe(parameters: &codec::Parameters, packet: &ffmpeg::Packet) -> Result<()> {
+    let decoder = software_video_decoder(parameters.id()).ok_or("unsupported_recording_codec")?;
     let mut context = codec::Context::from_parameters(parameters.clone())
         .map_err(|_| "recording_parameters_invalid")?
         .decoder();
     context.check(codec::decoder::Check::EXPLODE);
     context.set_threading(codec::threading::Config::count(1));
-    let mut decoder = context.video().map_err(|_| "unsupported_recording_codec")?;
+    let mut decoder = context
+        .open_as(decoder)
+        .and_then(|opened| opened.video())
+        .map_err(|_| "unsupported_recording_codec")?;
     decoder
         .send_packet(packet)
         .map_err(|_| "recording_packet_invalid")?;

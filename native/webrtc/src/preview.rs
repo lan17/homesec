@@ -4,6 +4,7 @@
 //! Encoder choices are private adapters below. Changing an encoder does not
 //! change the source, control protocol, or recording/motion consumers.
 
+use crate::video_decoder::software_video_decoder;
 use ffmpeg::{ChannelLayout, Error, Rational, codec, color, filter, format, frame, picture};
 use ffmpeg_next as ffmpeg;
 use serde::Deserialize;
@@ -120,12 +121,11 @@ impl VideoTranscoder {
         hls: Option<HlsVideoOptions>,
     ) -> Result<Self> {
         valid_clock(time_base)?;
-        if parameters.medium() != ffmpeg::media::Type::Video
-            || codec::decoder::find(parameters.id()).is_none()
-        {
+        if parameters.medium() != ffmpeg::media::Type::Video {
             return Err("unsupported_preview_codec");
         }
         initialize()?;
+        let decoder = software_video_decoder(parameters.id()).ok_or("unsupported_preview_codec")?;
         let mut context = codec::Context::from_parameters(parameters)
             .map_err(|_| "preview_decoder_unavailable")?
             .decoder();
@@ -137,7 +137,10 @@ impl VideoTranscoder {
         // SAFETY: This owned decoder context is not open or shared yet. Bound
         // allocations inside libavcodec before decoding untrusted dimensions.
         unsafe { (*context.as_mut_ptr()).max_pixels = MAX_PIXELS };
-        let decoder = context.video().map_err(|_| "preview_decoder_unavailable")?;
+        let decoder = context
+            .open_as(decoder)
+            .and_then(|opened| opened.video())
+            .map_err(|_| "preview_decoder_unavailable")?;
         Ok(Self {
             decoder,
             source_clock: time_base,

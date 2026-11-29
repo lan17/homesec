@@ -142,6 +142,7 @@ fn serve_rtsp_camera(
     let partial_idr = codec == "PARTIAL_IDR";
     let multislice = partial_idr || codec == "DAMAGED_IDR";
     let hevc = matches!(codec, "H265_VALID" | "H265_CLOCKED");
+    let av1 = codec == "AV1";
     let transport_stream = codec == "MP2T_EAC3";
     let nals = annex_b_nals(if hevc {
         include_bytes!("../fixtures/inspection/hevc.h265")
@@ -220,6 +221,9 @@ fn serve_rtsp_camera(
             base64_parameter(sps),
             base64_parameter(pps)
         );
+    }
+    if av1 {
+        sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 101\r\na=rtpmap:101 AV1/90000\r\na=control:trackID=0\r\n".into();
     }
     if transport_stream {
         sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 33\r\na=rtpmap:33 MP2T/90000\r\na=control:trackID=0\r\n".into();
@@ -405,6 +409,8 @@ fn serve_rtsp_camera(
                     while !stop.load(Ordering::Acquire) {
                         thread::sleep(Duration::from_millis(5));
                     }
+                } else if av1 {
+                    stream_av1(writer, Arc::clone(&stop), video_channel);
                 } else if hevc {
                     stream_h265(
                         writer,
@@ -488,11 +494,17 @@ fn stream_h264(
         if mode == "CLOCK_RESET" && frame_index >= 30 {
             timestamp = 0;
         }
+        let packet_timestamp = if mode == "CLOCK_SINGLE_BACKWARDS" && frame_index == 14 {
+            timestamp - 13_000
+        } else {
+            timestamp
+        };
         let mut payloads = Vec::new();
         let first_slice = frame.iter().position(|nal| nal[0] & 31 == 5);
         for (index, original) in frame.iter().enumerate() {
             let mut nal = original.clone();
-            if mode == "NO_IDR" && nal[0] & 31 == 5 {
+            if (mode == "NO_IDR" || (mode == "DELAYED_IDR" && frame_index < 25)) && nal[0] & 31 == 5
+            {
                 continue;
             }
             if mode == "LEVEL_CHANGE" && frame_index >= 30 && nal[0] & 31 == 7 {
@@ -526,7 +538,7 @@ fn stream_h264(
                 101 | if index + 1 == payloads.len() { 0x80 } else { 0 },
             ];
             packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend_from_slice(&timestamp.to_be_bytes());
+            packet.extend_from_slice(&packet_timestamp.to_be_bytes());
             packet.extend_from_slice(&0x12345678_u32.to_be_bytes());
             packet.extend_from_slice(payload);
             let mut interleaved = vec![b'$', channel];
@@ -609,6 +621,40 @@ fn stream_aac(
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(1024);
         thread::sleep(Duration::from_micros(21_333));
+    }
+}
+
+fn stream_av1(
+    writer: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    channel: u8,
+) {
+    let fixture = include_bytes!("../fixtures/inspection/av1-rtp.bin");
+    let mut remaining = fixture.as_slice();
+    let mut frames = Vec::new();
+    while let Some((length, payload)) = remaining.split_first_chunk::<2>() {
+        let (frame, tail) = payload.split_at(usize::from(u16::from_be_bytes(*length)));
+        frames.push(frame);
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    let mut sequence = 1_u16;
+    let mut timestamp = 0_u32;
+    for frame in frames.into_iter().cycle() {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut packet = vec![0x80, 0x80 | 101];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&0x12345678_u32.to_be_bytes());
+        packet.extend_from_slice(frame);
+        if !write_interleaved(&writer, channel, &packet) {
+            return;
+        }
+        sequence = sequence.wrapping_add(1);
+        timestamp = timestamp.wrapping_add(9_000);
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

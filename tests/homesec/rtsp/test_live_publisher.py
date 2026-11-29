@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from tests.homesec.inspection_helpers import inspection_helper, inspection_reque
 
 from homesec.sources.rtsp.discovery import CameraProbeResult, ProbeStreamInfo
 from homesec.sources.rtsp.hardware import H264HardwareEncoder, HardwareAccelConfig
-from homesec.sources.rtsp.hls_client import HlsOptions
+from homesec.sources.rtsp.hls_client import HlsOptions, HlsWorker, _HlsReply
 from homesec.sources.rtsp.live_publisher import (
     CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON,
     HLSLivePublisher,
@@ -24,6 +25,62 @@ from homesec.sources.rtsp.live_publisher import (
     LivePublisherState,
     LivePublisherStatus,
 )
+
+
+def test_classifies_session_limit_when_reply_drains_during_worker_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A worker exits after emitting a terminal message still on its pipe.
+    helper = tmp_path / "hls-worker"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "print(json.dumps({'event': 'ready', 'ok': True}), flush=True)\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'request_id': request['request_id'], 'ok': True}), flush=True)\n"
+        "print(json.dumps({'event': 'hls_failed', 'error_code': 'session_limit'}), flush=True)\n"
+    )
+    helper.chmod(0o700)
+    cleanup_started = Event()
+    on_message = HlsWorker._on_message
+    stop = HlsWorker.stop
+
+    def wait_for_cleanup(worker: HlsWorker, message: _HlsReply) -> None:
+        if message.event == "hls_failed":
+            cleanup_started.wait(timeout=2.0)
+        on_message(worker, message)
+
+    def release_reply(worker: HlsWorker) -> None:
+        cleanup_started.set()
+        stop(worker)
+
+    monkeypatch.setattr(HlsWorker, "_on_message", wait_for_cleanup)
+    monkeypatch.setattr(HlsWorker, "stop", release_reply)
+    publisher = HLSLivePublisher(
+        camera_name="entrance",
+        rtsp_url="rtsp://camera.test/front",
+        storage_dir=tmp_path / "hls",
+        segment_duration_ms=500,
+        live_window_segments=3,
+        idle_timeout_s=30,
+        audio_enabled=False,
+        video_codec="copy",
+        rtsp_connect_timeout_s=2,
+        rtsp_io_timeout_s=2,
+        inspection_helper_path=str(helper),
+        background_maintenance=False,
+    )
+
+    # When: Preview observes worker exit and reaps the child.
+    try:
+        result = publisher.ensure_active()
+
+        # Then: The typed camera refusal reaches its caller.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert result.reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
+        assert publisher.status().last_error == "session_limit"
+    finally:
+        publisher.shutdown()
 
 
 class FakeClock:

@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 use crate::rtp::EncodedFrame;
+use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Error, Rational, codec, color, ffi, filter, format::Pixel, frame::Video};
 use ffmpeg_next as ffmpeg;
 
@@ -70,12 +71,17 @@ impl GrayDecoder {
     /// Compressed packets never travel through the prepared grayscale queue.
     pub fn from_parameters(parameters: codec::Parameters) -> Result<Self, &'static str> {
         ffmpeg::init().map_err(|_| "motion_decoder_unavailable")?;
+        let decoder =
+            software_video_decoder(parameters.id()).ok_or("motion_decoder_unavailable")?;
         let mut context = codec::Context::from_parameters(parameters)
             .map_err(|_| "motion_decoder_unavailable")?
             .decoder();
         context.set_packet_time_base((1, 90_000));
         context.set_threading(codec::threading::Config::count(1));
-        let decoder = context.video().map_err(|_| "motion_decoder_unavailable")?;
+        let decoder = context
+            .open_as(decoder)
+            .and_then(|opened| opened.video())
+            .map_err(|_| "motion_decoder_unavailable")?;
         Ok(Self::from_decoder(decoder, false))
     }
 

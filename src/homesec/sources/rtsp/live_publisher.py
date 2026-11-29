@@ -488,11 +488,12 @@ class HLSLivePublisher(LivePublisher):
                     self._stop_locked(clear_error=True)
                     return self._recording_priority_refusal()
 
+                worker_exited = worker is not None and worker.poll() is not None
+                stop_error = self._stop_locked(clear_error=False)
                 if worker is not None:
                     error_code = worker.error_code or error_code
-                    if error_code is None and worker.poll() is not None:
+                    if error_code is None and worker_exited:
                         error_code = "hls_worker_exited"
-                stop_error = self._stop_locked(clear_error=False)
                 reason = _classify_start_refusal(error_code)
                 message = (
                     "Preview could not start because the camera session budget is exhausted"
@@ -542,9 +543,10 @@ class HLSLivePublisher(LivePublisher):
         self._expire_viewers_locked(now=now)
 
         if self._process is not None and not self._is_process_running_locked():
-            exit_code = self._process.poll()
-            error_code = self._process.error_code
-            self._terminate_process(self._process)
+            worker = self._process
+            exit_code = worker.poll()
+            self._terminate_process(worker)
+            error_code = worker.error_code
             self._process = None
             self._cleanup_live_dir_locked()
             self._viewer_activity.clear()

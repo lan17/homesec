@@ -1,5 +1,5 @@
 //! Bounded AAC conversion for native recording and profile trials.
-use ffmpeg::{Rational, codec, filter, frame};
+use ffmpeg::{Rational, Rescale, codec, filter, frame};
 use ffmpeg_next as ffmpeg;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -8,6 +8,7 @@ pub(crate) struct AudioConverter {
     decoder: codec::decoder::Audio,
     encoder: codec::encoder::Audio,
     graph: filter::Graph,
+    filter_time_base: Rational,
     time_base: Rational,
 }
 impl AudioConverter {
@@ -25,8 +26,12 @@ impl AudioConverter {
             .ok_or("local_capability_unavailable")?
             .audio()
             .map_err(|_| "local_capability_unavailable")?;
-        let rate = decoder.rate();
-        if rate == 0 || rate > 192_000 || decoder.channels() == 0 || decoder.channels() > 8 {
+        let input_rate = decoder.rate();
+        if input_rate == 0
+            || input_rate > 192_000
+            || decoder.channels() == 0
+            || decoder.channels() > 8
+        {
             return Err("profile_validation_failed");
         }
         let mut layout = decoder.channel_layout();
@@ -34,12 +39,17 @@ impl AudioConverter {
             layout = ffmpeg::ChannelLayout::default(i32::from(decoder.channels()));
             decoder.set_channel_layout(layout);
         }
+        let rate = codec
+            .rates()
+            .and_then(|rates| rates.min_by_key(|rate| rate.abs_diff(input_rate as i32)))
+            .unwrap_or(input_rate as i32);
+        let encoder_clock = Rational(1, rate);
         let mut encoder = codec::Context::new_with_codec(*codec)
             .encoder()
             .audio()
             .map_err(|_| "local_capability_unavailable")?;
         encoder.set_flags(codec::flag::Flags::GLOBAL_HEADER);
-        encoder.set_rate(rate as i32);
+        encoder.set_rate(rate);
         encoder.set_channel_layout(layout);
         encoder.set_format(
             codec
@@ -48,7 +58,7 @@ impl AudioConverter {
                 .ok_or("local_capability_unavailable")?,
         );
         encoder.set_bit_rate(128_000);
-        encoder.set_time_base((1, rate as i32));
+        encoder.set_time_base(encoder_clock);
         let encoder = encoder
             .open_as(codec)
             .map_err(|_| "local_capability_unavailable")?;
@@ -57,7 +67,7 @@ impl AudioConverter {
             "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
             time_base.numerator(),
             time_base.denominator(),
-            rate,
+            input_rate,
             decoder.format().name(),
             layout.bits()
         );
@@ -93,16 +103,16 @@ impl AudioConverter {
         graph
             .validate()
             .map_err(|_| "local_capability_unavailable")?;
-        graph
-            .get("out")
-            .ok_or("local_capability_unavailable")?
-            .sink()
-            .set_frame_size(encoder.frame_size());
+        let mut audio_output = graph.get("out").ok_or("local_capability_unavailable")?;
+        let mut sink = audio_output.sink();
+        sink.set_frame_size(encoder.frame_size());
+        let filter_time_base = sink.time_base();
         Ok(Self {
             decoder,
             encoder,
             graph,
-            time_base: Rational(1, rate as i32),
+            filter_time_base,
+            time_base: encoder_clock,
         })
     }
     pub fn parameters(&self) -> codec::Parameters {
@@ -155,6 +165,10 @@ impl AudioConverter {
                 .frame(&mut frame)
             {
                 Ok(()) => {
+                    let pts = frame
+                        .pts()
+                        .map(|pts| pts.rescale(self.filter_time_base, self.time_base));
+                    frame.set_pts(pts);
                     self.encoder
                         .send_frame(&frame)
                         .map_err(|_| "profile_validation_failed")?;
@@ -199,4 +213,55 @@ impl AudioConverter {
 fn drained(error: ffmpeg::Error) -> bool {
     error == ffmpeg::Error::Eof
         || matches!(error, ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EAGAIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resamples_pcm_to_supported_aac_rate_without_losing_the_source_clock() {
+        // Given: A valid 20 kHz PCM stream measured on an independent RTP clock.
+        ffmpeg::init().unwrap();
+        let mut parameters = codec::Parameters::new();
+        // SAFETY: This test owns the new parameter object and describes PCM mono.
+        unsafe {
+            let parameters = &mut *parameters.as_mut_ptr();
+            parameters.codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            parameters.codec_id = codec::Id::PCM_S16BE.into();
+            parameters.sample_rate = 20_000;
+            parameters.ch_layout = ffmpeg::ChannelLayout::MONO.into();
+        }
+        let input_clock = Rational(1, 90_000);
+        let mut converter = AudioConverter::new(parameters, input_clock).unwrap();
+        let mut output = Vec::new();
+        let mut collect = |packet: ffmpeg::Packet| {
+            output.push(packet);
+            Ok(())
+        };
+
+        // When: Converting one second of source samples starting three seconds in.
+        for index in 0..50 {
+            let mut packet = ffmpeg::Packet::copy(&[0x12; 800]);
+            let pts = 270_000 + index * 1800;
+            packet.set_pts(Some(pts));
+            packet.set_dts(Some(pts));
+            packet.set_duration(1800);
+            converter.push(&packet, &mut collect).unwrap();
+        }
+        converter.finish(&mut collect).unwrap();
+
+        // Then: The encoder selects the nearest AAC rate and preserves the time origin and spacing.
+        assert_eq!(converter.time_base(), Rational(1, 22_050));
+        assert_eq!(output[0].pts(), Some(3 * 22_050 - 1024));
+        assert!(
+            output.windows(2).all(|pair| {
+                pair[1].pts().unwrap() == pair[0].pts().unwrap() + pair[0].duration()
+            })
+        );
+        assert_eq!(
+            output.last().unwrap().pts().unwrap() + output.last().unwrap().duration(),
+            4 * 22_050
+        );
+    }
 }

@@ -61,7 +61,8 @@ def emit(value):
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
-      'native_preview': '--shared' in sys.argv and mode != 'legacy_preview'})
+      'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
+      'isolated_preview': mode != 'legacy_isolation'})
 for line in sys.stdin:
     request = json.loads(line)
     with trace.open('a') as stream:
@@ -147,8 +148,11 @@ for line in sys.stdin:
             reply.update(ok=False, error_code='preview_already_active')
         else:
             preview = True
-            native_preview = not request.get('preview_settings', {}).get('isolated_input', False)
-            if native_preview and mode in ('reject_native_preview', 'native_preview_detach_refused', 'native_preview_detach_lost'):
+            preview_options = request.get('preview_settings', {})
+            if mode == 'legacy_isolation' and 'isolated_input' in preview_options:
+                sys.exit(0)
+            native_preview = not preview_options.get('isolated_input', False)
+            if native_preview and mode in ('legacy_isolation', 'reject_native_preview', 'native_preview_detach_refused', 'native_preview_detach_lost'):
                 reply.update(ok=False, error_code='unsupported_codec')
             if native_preview and mode == 'lost_native_preview_start':
                 continue
@@ -448,6 +452,32 @@ def test_native_preview_failure_detaches_before_separate_input_and_preserves_rec
         session.shutdown()
 
 
+def test_preview_recovery_keeps_recording_when_old_helper_cannot_isolate(tmp_path: Path) -> None:
+    # Given: The previous shared helper accepts recording and native preview without isolation.
+    helper = helper_script(tmp_path, "legacy_isolation")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    publisher = preview(session, config)
+    recording = recorder(session, helper)
+    output = tmp_path / "clip.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "clip.log")
+        assert handle is not None
+
+        # When: The shared camera cannot start preview.
+        result = publisher.ensure_active()
+
+        # Then: The older helper remains alive and finalizes the clip.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert commands(helper).count("start") == 1
+        assert recording.is_alive(handle)
+        assert recording.stop(handle, output)
+        assert output.exists()
+    finally:
+        publisher.shutdown()
+        session.shutdown()
+
+
 @pytest.mark.parametrize("mode", ["native_preview_detach_refused", "native_preview_detach_lost"])
 def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_recording(
     tmp_path: Path, mode: str
@@ -629,6 +659,12 @@ def test_source_hands_off_only_finalized_native_files(
         if clips:
             assert clips[0].local_path == final_files[0]
         assert len({record["pid"] for record in requests(helper)}) == 1
+        start_recording = next(
+            record["request"]
+            for record in requests(helper)
+            if record["request"]["command"] == "start_recording"
+        )
+        assert "repair_small_stream_dts" not in start_recording
         preview_start = next(
             record["request"]
             for record in requests(helper)
@@ -687,6 +723,9 @@ def test_compatible_profiles_use_separate_native_recording(
         )
         assert start["audio_mode"] == audio_mode
         assert start["timestamp_mode"] == timestamp_mode
+        assert start.get("repair_small_stream_dts") is (
+            True if timestamp_mode == "stream" else None
+        )
         assert output.exists()
         with pytest.raises(ProcessLookupError):
             os.kill(handle.pid, 0)

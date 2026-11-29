@@ -411,7 +411,7 @@ if args[0] == 'install':
     assert all(process.returncode == 0 for process in processes)
     commands = [json.loads(line) for line in calls.read_text().splitlines()]
     assert commands[0:2] == [["make", "-j3"], ["make", "install-lib-static"]]
-    build_call_count = 20 if system == "Linux" else 10
+    build_call_count = 23 if system == "Linux" else 13
     assert len(commands) == build_call_count
     assert "-DBUILD_SHARED_LIBS=OFF" in commands[2]
     assert "-DOPUS_BUILD_SHARED_LIBRARY=OFF" in commands[2]
@@ -421,33 +421,34 @@ if args[0] == 'install':
     assert "-DBUILD_LIST=core,imgproc" in commands[-3]
     assert "-DBUILD_ZLIB=ON" in commands[-3]
     assert commands[-2][-2:] == ["--parallel", "3"]
+    meson_setups = [command for command in commands if command[:2] == ["meson", "setup"]]
+    assert len(meson_setups) == (3 if system == "Linux" else 1)
+    assert all("--default-library=static" in command for command in meson_setups)
+    assert all("--wrap-mode=nodownload" in command for command in meson_setups)
+    assert any(
+        command[-2:] == ["-j", "3"] for command in commands if command[:2] == ["meson", "compile"]
+    )
     if system == "Linux":
-        meson_setups = [command for command in commands if command[:2] == ["meson", "setup"]]
-        assert len(meson_setups) == 2
-        assert all("--default-library=static" in command for command in meson_setups)
-        assert all("--wrap-mode=nodownload" in command for command in meson_setups)
-        assert any(
-            command[-2:] == ["-j", "3"]
-            for command in commands
-            if command[:2] == ["meson", "compile"]
-        )
         assert any("PREFIX=" in arg for command in commands for arg in command)
     assert any(b"Using cached" in output for output in outputs)
     assert not list(cache.glob("build-*"))
     prefixes = [path for path in cache.iterdir() if path.is_dir()]
-    assert len(prefixes) == (8 if system == "Linux" else 4)
+    assert len(prefixes) == (9 if system == "Linux" else 5)
     ffmpeg_prefix = next(path for path in prefixes if path.name.startswith("ffmpeg-"))
     opencv_prefix = next(path for path in prefixes if path.name.startswith("opencv-"))
     x264_prefix = next(path for path in prefixes if path.name.startswith("x264-"))
     opus_prefix = next(path for path in prefixes if path.name.startswith("opus-"))
+    dav1d_prefix = next(path for path in prefixes if path.name.startswith("dav1d-"))
     assert (opencv_prefix / "LICENSE").read_text() == "fixture OpenCV license"
     assert (opencv_prefix / "ZLIB-LICENSE").read_text() == "fixture zlib license"
     assert (x264_prefix / "COPYING").read_text() == "fixture x264 license"
     assert (opus_prefix / "COPYING").read_text() == "fixture Opus license"
+    assert (dav1d_prefix / "COPYING").read_text() == "fixture dav1d license"
     assert (ffmpeg_prefix / "COPYING.GPLv3").read_text() == "fixture FFmpeg GPL3 license"
     configuration = json.loads((ffmpeg_prefix / "configuration.json").read_text())
     assert "--enable-libx264" in configuration["arguments"]
     assert "--enable-libopus" in configuration["arguments"]
+    assert "--enable-libdav1d" in configuration["arguments"]
     assert "--enable-gpl" in configuration["arguments"]
     assert "--enable-version3" in configuration["arguments"]
     assert "--pkg-config-flags=--static" in configuration["arguments"]
@@ -470,6 +471,7 @@ if args[0] == 'install':
             ffmpeg_prefix,
             x264_prefix,
             opus_prefix,
+            dav1d_prefix,
             *(
                 next(path for path in prefixes if path.name.startswith(name + "-"))
                 for name in ("libdrm", "libva", "libvpl", "nv-codec-headers")
@@ -599,13 +601,13 @@ if args[0] == 'install':
         timeout=20,
     )
 
-    # Then: The build uses only its own FFmpeg configuration, libraries and cache.
+    # Then: The profiles share the verified dav1d installation and keep private FFmpeg configurations.
     media_environment = json.loads(captured_environment.read_text())
     preparation_prefix = Path(media_environment["HOMESEC_FFMPEG_PREFIX"])
     assert preparation_prefix not in (ffmpeg_prefix, updated_ffmpeg)
     assert media_environment["HOMESEC_FFMPEG_PROFILE"] == "preparation"
     assert media_environment["HOMESEC_NATIVE_BUILD_ID"] == preparation_prefix.name
-    dav1d_prefix = Path(media_environment["HOMESEC_DAV1D_PREFIX"])
+    assert Path(media_environment["HOMESEC_DAV1D_PREFIX"]) == dav1d_prefix
     assert media_environment["PKG_CONFIG_PATH"] == os.pathsep.join(
         str(prefix / "lib/pkgconfig") for prefix in (preparation_prefix, dav1d_prefix)
     )
@@ -641,7 +643,7 @@ if args[0] == 'install':
     }
     assert not (preparation_prefix / "bin").exists()
     assert not (preparation_prefix / "COPYING.GPLv3").exists()
-    assert len(calls.read_text().splitlines()) == calls_before_preparation + 5
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 2
 
     # Given: A later isolated preparation install loses a required header.
     scaling_header = preparation_prefix / "include/libswscale/swscale.h"
@@ -659,7 +661,7 @@ if args[0] == 'install':
 
     # Then: The damaged preparation prefix is repaired once, then reused.
     assert scaling_header.is_file()
-    assert len(calls.read_text().splitlines()) == calls_before_preparation + 7
+    assert len(calls.read_text().splitlines()) == calls_before_preparation + 4
     assert (updated_ffmpeg / "bin/ffmpeg").is_file()
 
 

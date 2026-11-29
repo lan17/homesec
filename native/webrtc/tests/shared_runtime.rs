@@ -946,6 +946,50 @@ fn shared_recording_copies_remaining_rtp_audio_and_hevc() {
 }
 
 #[test]
+fn standalone_av1_recording_starts_at_an_independently_decodable_frame() {
+    use ffmpeg_next::{codec, format, frame, media};
+
+    // Given: A software AV1 camera and a recording-only helper with no executable on PATH.
+    ffmpeg_next::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("av1.mp4");
+    let camera = RtspCamera::start("AV1");
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+
+    // When: The runtime validates the opening picture and records compressed video.
+    helper.success(json!({"command":"start_recording","recording_id":"av1",
+        "rtsp_url":camera.url,"output_path":clip,"audio_mode":"none",
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
+    wait_until(Duration::from_secs(2), || {
+        partial(&clip).metadata().unwrap().len() > 128
+    });
+    helper.stop_recording("av1");
+
+    // Then: The published MP4 independently decodes from its first copied keyframe.
+    let mut output = format::input(&clip).unwrap();
+    let video = output.streams().best(media::Type::Video).unwrap();
+    assert_eq!(video.parameters().id(), codec::Id::AV1);
+    let implementation = codec::decoder::find_by_name("libdav1d").unwrap();
+    let mut decoder = codec::Context::from_parameters(video.parameters())
+        .unwrap()
+        .decoder()
+        .open_as(implementation)
+        .unwrap()
+        .video()
+        .unwrap();
+    let (_, first) = output.packets().next().unwrap();
+    assert!(first.is_key());
+    assert!(first.duration() > 0);
+    decoder.send_packet(&first).unwrap();
+    decoder.send_eof().unwrap();
+    let mut decoded = frame::Video::empty();
+    decoder.receive_frame(&mut decoded).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (160, 120));
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn shared_recording_converts_g711_and_opus_to_aac_across_rotation() {
     use ffmpeg_next::{codec, format, frame, media};
 
@@ -1036,29 +1080,87 @@ fn wallclock_recording_keeps_an_independent_rtsp_input() {
 }
 
 #[test]
+fn separate_stream_recording_repairs_one_small_camera_clock_regression() {
+    // Given: The camera emits a single 44 ms backward RTP video timestamp.
+    let camera = RtspCamera::start("CLOCK_SINGLE_BACKWARDS");
+    let directory = tempfile::tempdir().unwrap();
+    let strict = directory.path().join("strict.mp4");
+    let compatible = directory.path().join("compatible.mp4");
+    let mut helper = Helper::start_with_path(false, Some(directory.path()));
+    assert_eq!(
+        helper.start_recording(&camera, "strict", &strict)["ok"],
+        true
+    );
+
+    // When: A second recorder requests the compatible stream clock explicitly.
+    helper.success(
+        json!({ "command": "start_recording", "recording_id": "compatible",
+        "rtsp_url": camera.url, "output_path": compatible, "audio_mode": "none",
+        "timestamp_mode": "stream", "repair_small_stream_dts": true,
+        "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }),
+    );
+    let started = Instant::now();
+    wait_until(Duration::from_secs(5), || {
+        let status =
+            helper.request(json!({"command": "recording_status", "recording_id": "strict"}));
+        status["error_code"] == "recording_timestamp_invalid" && status["recording_active"] == false
+    });
+    thread::sleep(Duration::from_millis(1800).saturating_sub(started.elapsed()));
+    helper.stop_recording("compatible");
+
+    // Then: Only the independent repair-enabled input publishes a decodable clip.
+    assert_eq!(camera.count("PLAY"), 2);
+    assert!(!strict.exists());
+    assert!(!partial(&compatible).exists());
+    assert_decode(&compatible, false);
+    let mut output = ffmpeg_next::format::input(&compatible).unwrap();
+    let dts: Vec<_> = output
+        .packets()
+        .map(|(_, packet)| packet.dts().unwrap())
+        .collect();
+    let deltas: Vec<_> = dts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(deltas.iter().all(|delta| *delta > 0));
+    assert_eq!(deltas.iter().filter(|delta| **delta == 1).count(), 1);
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn damaged_idr_or_reset_camera_clock_cannot_publish_a_successful_clip() {
     // Given: A selected input records valid media before the camera damages a keyframe or resets its clock.
     for mode in ["DAMAGED_IDR", "CLOCK_RESET"] {
         let camera = RtspCamera::start(mode);
         let directory = tempfile::tempdir().unwrap();
-        let clip = directory.path().join("rejected.mp4");
         let mut helper = Helper::start(false);
-        assert_eq!(helper.start_recording(&camera, "clip", &clip)["ok"], true);
+        let cases = [
+            ("strict", false, directory.path().join("strict.mp4")),
+            ("compatible", true, directory.path().join("compatible.mp4")),
+        ];
+        for (id, repair, clip) in &cases {
+            helper.success(json!({ "command": "start_recording", "recording_id": id,
+                "rtsp_url": camera.url, "output_path": clip, "audio_mode": "none",
+                "repair_small_stream_dts": repair, "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }));
+        }
 
-        // When: The damaged stream reaches the recorder after its initial IDR.
-        wait_until(Duration::from_secs(5), || {
-            let status =
-                helper.request(json!({"command": "recording_status", "recording_id": "clip"}));
-            status["ok"] == false && status["recording_active"] == false
-        });
-        let stopped = helper.request(json!({"command": "stop_recording", "recording_id": "clip"}));
+        // When: The damaged stream reaches each recorder after its initial IDR.
+        for (id, _, clip) in cases {
+            wait_until(Duration::from_secs(5), || {
+                let status =
+                    helper.request(json!({"command": "recording_status", "recording_id": id}));
+                status["ok"] == false && status["recording_active"] == false
+            });
+            let stopped = helper.request(json!({"command": "stop_recording", "recording_id": id}));
 
-        // Then: Failure is explicit, the writer is closed, and only its unpublished partial remains.
-        assert_eq!(stopped["ok"], false, "{mode}: {stopped}");
-        assert_eq!(stopped["recording_active"], false, "{mode}: {stopped}");
-        assert_eq!(stopped["recording_finalized"], false, "{mode}: {stopped}");
-        assert!(!clip.exists(), "{mode}");
-        assert!(partial(&clip).exists(), "{mode}");
+            // Then: Failure is explicit and only the unpublished partial remains.
+            assert_eq!(stopped["ok"], false, "{mode} {id}: {stopped}");
+            assert_eq!(stopped["recording_active"], false, "{mode} {id}: {stopped}");
+            assert_eq!(
+                stopped["recording_finalized"], false,
+                "{mode} {id}: {stopped}"
+            );
+            assert!(!clip.exists(), "{mode} {id}");
+            assert!(partial(&clip).exists(), "{mode} {id}");
+        }
         helper.success(json!({"command": "stop"}));
         helper.wait_exit();
     }

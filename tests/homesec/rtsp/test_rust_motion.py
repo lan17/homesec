@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 mode = MODE
 invalid = INVALID
@@ -53,6 +55,8 @@ for line in sys.stdin:
             reply.update(ok=False, error_code="decode_failed")
         elif mode == "invalid":
             reply["observation"] = invalid
+        elif mode == "empty_first_chunk" and not consumed:
+            consumed += 1
         elif mode != "empty" and not (mode == "empty_after_first" and consumed):
             consumed += 1
             emit({"event": "frame"})
@@ -137,6 +141,50 @@ def wait_for_command(helper: Path, command: str) -> None:
             return
         time.sleep(0.005)
     pytest.fail(f"synthetic helper did not receive {command}")
+
+
+@pytest.mark.parametrize(
+    ("mode", "waits"),
+    [("success", [120.0]), ("empty_first_chunk", [120.0, 60.0])],
+)
+def test_long_motion_wait_keeps_working_native_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, waits: list[float]
+) -> None:
+    # Given: A caller with a 180-second frame budget and a working native input.
+    helper = helper_script(tmp_path, mode=mode)
+    times = iter((10.0, 130.0))
+    monkeypatch.setattr(
+        "homesec.sources.rtsp.rust_motion.time", SimpleNamespace(monotonic=lambda: next(times))
+    )
+    motion = build_motion_input(
+        pixel_threshold=47,
+        min_changed_pct=30.0,
+        blur_kernel=7,
+        recording_sensitivity_factor=2.0,
+        frame_queue_size=3,
+        rtsp_connect_timeout_s=2.0,
+        rtsp_io_timeout_s=3.0,
+        hwaccel_active=False,
+        helper_path=str(helper),
+        on_frame=lambda: None,
+    )
+
+    # When: It reads motion within the full caller budget.
+    motion.start("rtsp://camera.test/motion")
+    try:
+        observation = motion.read_motion(180.0, 20.0)
+    finally:
+        motion.stop()
+
+    # Then: The same helper returns the observation across bounded waits.
+    assert observation is not None and observation.motion
+    records = trace_requests(helper)
+    assert len({record["pid"] for record in records}) == 1
+    assert [
+        record["request"]["wait_timeout_s"]
+        for record in records
+        if record["request"]["command"] == "read_motion"
+    ] == waits
 
 
 @pytest.mark.parametrize("mode", ["hardware_no_frames", "older_helper"])
@@ -462,7 +510,7 @@ def test_stop_cancels_pending_read_without_restarting_legacy(tmp_path: Path) -> 
 
     # When: Stopping while the executable is still awaiting a prepared detection frame.
     with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(motion_input.read_motion, 10.0, 30.0)
+        pending = executor.submit(motion_input.read_motion, 180.0, 30.0)
         wait_for_command(helper, "read_motion")
         motion_input.stop()
         result = pending.result(timeout=2.0)

@@ -1,4 +1,5 @@
 use crate::Options;
+use crate::camera_input::PREVIEW_STARTUP_TIMEOUT;
 use crate::protocol::{Control, MAX_SDP_BYTES, Operation, Reply, Request, controls, output};
 use crate::rtp::{Event as SourceEvent, TimestampClock};
 use crate::rtsp::RtspSource;
@@ -265,7 +266,7 @@ pub fn run(options: Options) -> Result<()> {
     });
     output(
         &serde_json::json!({"event":"ready", "media_port":candidate_addr.port(),
-        "native_preview":true, "recording_clock_selection":true}),
+        "native_preview":true, "isolated_preview":true, "recording_clock_selection":true}),
     )?;
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut input: Option<MediaInput> = None;
@@ -425,14 +426,12 @@ pub fn run(options: Options) -> Result<()> {
                             output(&Reply::error(request.request_id, "invalid_rtsp_timeout"))?;
                             continue;
                         };
-                        let source = if options.shared || preview_settings.is_some() {
+                        let native_preview = options.shared || preview_settings.is_some();
+                        let mut settings = preview_settings.unwrap_or_default();
+                        settings.isolated_input |= native_preview && !options.shared;
+                        let source = if native_preview {
                             shared
-                                .start_preview(
-                                    url,
-                                    connect,
-                                    io,
-                                    preview_settings.unwrap_or_default(),
-                                )
+                                .start_preview(url, connect, io, settings)
                                 .map(|()| MediaInput::Shared)
                         } else {
                             RtspSource::start(url, connect, io, Arc::clone(&waker))
@@ -440,8 +439,11 @@ pub fn run(options: Options) -> Result<()> {
                         };
                         match source {
                             Ok(source) => {
-                                input_start_timeout =
-                                    connect_timeout_s.map_or(MEDIA_TIMEOUT, |_| connect);
+                                input_start_timeout = if native_preview && settings.isolated_input {
+                                    PREVIEW_STARTUP_TIMEOUT
+                                } else {
+                                    connect_timeout_s.map_or(MEDIA_TIMEOUT, |_| connect)
+                                };
                                 input_io_timeout = io;
                                 input = Some(source);
                                 started = Some(now);

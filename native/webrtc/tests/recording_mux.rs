@@ -2,11 +2,13 @@
 
 #[path = "../src/recording.rs"]
 mod recording;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
 
 use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
-use recording::{EncodedPacket, Mp4Recorder, StreamConfig, Track, WriteOutcome};
+use recording::{DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, WriteOutcome};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -321,6 +323,81 @@ fn regressing_decode_timestamps_fail_the_clip_with_a_stable_reason() {
     );
     // Then: Finalization cannot report the failed clip as complete.
     assert_eq!(recorder.finish(), Err("recording_timestamp_invalid"));
+}
+
+#[test]
+fn isolated_small_dts_regression_preserves_audio_and_video_composition_offsets() {
+    // Given: A stream-clock recording copies H.264 B-frames and AAC.
+    let (video, audio, mut packets) = media(&fixture());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("repaired.mp4");
+    let mut recorder = Mp4Recorder::create(&path, video, Some(audio)).unwrap();
+    recorder.set_dts_policy(DtsPolicy::CompatibleStream);
+    let indices: Vec<_> = packets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, packet)| (packet.track == Track::Video).then_some(index))
+        .collect();
+    let (previous, late) = (indices[3], indices[4]);
+    let previous_dts = packets[previous].dts;
+    let composition = packets[late].pts - packets[late].dts;
+    assert!(composition > 0);
+
+    // When: One B-frame's decode clock arrives 25 ms behind its predecessor.
+    packets[late].dts = previous_dts - packets[late].duration / 4;
+    packets[late].pts = packets[late].dts + composition;
+    for packet in &packets {
+        assert_eq!(recorder.push(packet.borrowed()), Ok(WriteOutcome::Written));
+    }
+    recorder.finish().unwrap();
+
+    // Then: Only the late packet moves, carrying its exact PTS/DTS difference.
+    packets[late].dts = previous_dts + 1;
+    packets[late].pts = packets[late].dts + composition;
+    let (_, _, copied) = media(&path);
+    assert_eq!(packets.len(), copied.len());
+    for track in [Track::Video, Track::Audio] {
+        let actual = copied.iter().filter(|packet| packet.track == track);
+        let expected = packets.iter().filter(|packet| packet.track == track);
+        for (actual, expected) in actual.zip(expected) {
+            assert_eq!(actual.data, expected.data);
+            assert_eq!(actual.dts, expected.dts);
+            assert_eq!(actual.pts, expected.pts);
+        }
+    }
+    assert_decode_matches(&path, &fixture(), true);
+    assert_decode_matches(&path, &fixture(), false);
+}
+
+#[test]
+fn compatible_clock_rejects_large_or_consecutive_regressions() {
+    for large in [true, false] {
+        // Given: A compatible recorder has accepted its first video sample.
+        let (video, _, packets) = media(&fixture());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        let mut recorder = Mp4Recorder::create(&path, video, None).unwrap();
+        recorder.set_dts_policy(DtsPolicy::CompatibleStream);
+        let first = packets
+            .iter()
+            .find(|packet| packet.track == Track::Video)
+            .unwrap();
+        recorder.push(first.borrowed()).unwrap();
+
+        // When: The clock jumps back a second or repeats again after one correction.
+        let mut regressing = first.borrowed();
+        if large {
+            regressing.dts -= first.duration * 10;
+            regressing.pts -= first.duration * 10;
+        } else {
+            assert_eq!(recorder.push(first.borrowed()), Ok(WriteOutcome::Written));
+        }
+        let result = recorder.push(regressing);
+
+        // Then: An invalid clock still prevents the clip from finalizing.
+        assert_eq!(result, Err("recording_timestamp_invalid"));
+        assert_eq!(recorder.finish(), Err("recording_timestamp_invalid"));
+    }
 }
 
 #[test]

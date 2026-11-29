@@ -73,6 +73,7 @@ class _SharedRequest(BaseModel):
     output_path: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
     audio_mode: Literal["copy", "aac", "none"] | None = None
     timestamp_mode: RecordingTimestampMode | None = None
+    repair_small_stream_dts: bool | None = None
 
     @model_validator(mode="after")
     def require_fields(self) -> _SharedRequest:
@@ -498,6 +499,9 @@ class NativeRecorder:
         if profile.timestamp_mode == "wallclock" and not ready.recording_clock_selection:
             self._settle(handle, False)
             return None, False
+        repair_small_stream_dts = (
+            session is not self._session and profile.timestamp_mode == "stream"
+        )
         try:
             response = helper.request(
                 "start_recording",
@@ -507,6 +511,7 @@ class NativeRecorder:
                 output_path=str(output_file.absolute()),
                 audio_mode=profile.audio_mode,
                 timestamp_mode=profile.timestamp_mode,
+                repair_small_stream_dts=repair_small_stream_dts or None,
                 connect_timeout_s=self._connect_timeout_s,
                 io_timeout_s=self._io_timeout_s,
             )

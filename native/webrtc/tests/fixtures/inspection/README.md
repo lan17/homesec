@@ -54,3 +54,15 @@ On macOS, generate it with the following command.
 ffmpeg -f lavfi -i sine=frequency=880:sample_rate=48000 -t 0.6 \
   -c:a aac_at -profile:a 4 -b:a 32k he-aac.m4a
 ```
+
+`av1-rtp.bin` stores ten AV1 RTP payloads, each preceded by its big-endian
+two-byte length. The test camera adds RTP sequence numbers and a 90 kHz
+clock. The payloads came from this command with the RTP receiver writing
+the payload of each packet after removing its 12-byte RTP header.
+
+```sh
+ffmpeg -f lavfi -i color=blue:size=160x120:rate=10 -frames:v 10 -an \
+  -c:v libsvtav1 -preset 12 -svtav1-params lp=2 -g 5 -pix_fmt yuv420p \
+  -f rtp -payload_type 101 -rtpflags skip_rtcp -strict experimental \
+  rtp://127.0.0.1:PORT
+```

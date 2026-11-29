@@ -73,6 +73,7 @@ fn native_hls_copies_and_transcodes_playable_rolling_segments() {
     verify_window("H264_AAC", "copy", "copy", true);
     verify_window("H264_PCMU", "libx264", "aac", true);
     verify_window("H265_CLOCKED", "libx264", "copy", false);
+    verify_window("AV1", "libx264", "none", false);
 }
 
 #[cfg(target_os = "macos")]

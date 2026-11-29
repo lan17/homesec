@@ -147,7 +147,7 @@ class RTSPRecordingConfig(BaseModel):
 
 
 class RTSPStreamConfig(BaseModel):
-    """RTSP/ffmpeg transport configuration."""
+    """RTSP transport configuration."""
 
     model_config = {"extra": "forbid"}
 
@@ -163,7 +163,10 @@ class RTSPStreamConfig(BaseModel):
     )
     ffmpeg_flags: list[str] = Field(
         default_factory=list,
-        description="Additional ffmpeg flags appended to the command.",
+        description=(
+            "Deprecated. Individual flags are ignored. "
+            "A nonempty list uses separate native media inputs."
+        ),
     )
     disable_hwaccel: bool = Field(
         default=False,

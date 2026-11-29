@@ -270,26 +270,28 @@ fn parent_eof_releases_the_active_motion_camera() {
 }
 
 #[test]
-fn compatibility_motion_decodes_hevc_through_pinned_rtsp_input() {
-    // Given: A camera publishes HEVC and the motion helper has no media CLI on PATH.
-    let camera = RtspCamera::start("H265_VALID");
-    let mut helper = Helper::start();
-    helper.start_camera(&camera.url);
+fn compatibility_motion_decodes_hevc_and_av1_through_pinned_rtsp_input() {
+    // Given: RTSP cameras publish HEVC or AV1, and the motion helper has no media CLI.
+    for fixture in ["H265_VALID", "AV1"] {
+        let camera = RtspCamera::start(fixture);
+        let mut helper = Helper::start();
+        helper.start_camera(&camera.url);
 
-    // When: The caller consumes decoded frames through the existing motion contract.
-    for _ in 0..3 {
-        let observation = helper.observation();
-        assert!(observation["motion"].is_boolean());
-        assert!(observation["changed_pixels"].as_u64().unwrap() <= 320 * 240);
+        // When: The caller consumes decoded frames through the existing motion contract.
+        for _ in 0..3 {
+            let observation = helper.observation();
+            assert!(observation["motion"].is_boolean());
+            assert!(observation["changed_pixels"].as_u64().unwrap() <= 320 * 240);
+        }
+        helper.success(json!({"command": "stop"}));
+        let stderr = helper.finish();
+
+        // Then: The camera session tears down with no retained diagnostics or media.
+        assert!(stderr.is_empty());
+        wait_until(|| camera.count("DISCONNECTED") == 1);
+        assert_eq!(camera.count("PLAY"), 1);
+        assert_eq!(camera.count("TEARDOWN"), 1);
     }
-    helper.success(json!({"command": "stop"}));
-    let stderr = helper.finish();
-
-    // Then: The camera session tears down with no retained diagnostics or media.
-    assert!(stderr.is_empty());
-    wait_until(|| camera.count("DISCONNECTED") == 1);
-    assert_eq!(camera.count("PLAY"), 1);
-    assert_eq!(camera.count("TEARDOWN"), 1);
 }
 
 #[test]

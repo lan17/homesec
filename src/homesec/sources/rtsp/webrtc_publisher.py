@@ -57,6 +57,7 @@ class _HelperMessage(HelperMessage):
     state: Literal["starting", "ready", "error"] | None = None
     media_port: int | None = Field(default=None, ge=1, le=65535)
     native_preview: bool = False
+    isolated_preview: bool = False
 
 
 class _PreviewSettings(BaseModel):
@@ -154,6 +155,7 @@ class RustWebRTCLivePublisher:
         self._startup_lock = Lock()
         self._helper: _PreviewHelper | None = None
         self._isolated_input = False
+        self._isolation_supported = False
         self._generation = 0
         self._recording_active = False
         self._degraded_reason: str | None = None
@@ -237,6 +239,10 @@ class RustWebRTCLivePublisher:
                             if self._recording_blocks()
                             else self._unavailable()
                         )
+                    self._isolation_supported = ready.isolated_preview
+                    if not self._isolation_supported:
+                        # An older shared helper rejects the new nested request field.
+                        self._isolated_input = False
                 if not ready.native_preview:
                     raise HelperError("Preview helper lacks native media support")
                 try:
@@ -526,13 +532,14 @@ class RustWebRTCLivePublisher:
             ),
             connect_timeout_s=self._connect_timeout_s,
             io_timeout_s=self._io_timeout_s,
-            timeout_s=10.0,
+            timeout_s=11.0,
         )
 
     def _can_isolate(self, helper: _PreviewHelper) -> bool:
         with self._lock:
             return (
                 self._helper_factory is not None
+                and self._isolation_supported
                 and self._helper is helper
                 and not self._isolated_input
             )

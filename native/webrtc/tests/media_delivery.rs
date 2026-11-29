@@ -376,19 +376,40 @@ fn start_native_camera(helper: &mut Helper, codec: &'static str, video_codec: &s
 }
 
 #[test]
-fn standalone_native_hevc_preview_transcodes_to_h264() {
-    // Given: A camera sends HEVC with reordered presentation times over RTSP.
-    let camera = RtspCamera::start("H265_CLOCKED");
+fn standalone_native_hevc_and_av1_preview_transcode_to_h264() {
+    // Given: A camera sends reordered HEVC or AV1 over RTSP.
+    for fixture in ["H265_CLOCKED", "AV1"] {
+        let camera = RtspCamera::start(fixture);
+        let (mut helper, _) = Helper::start();
+
+        // When: A receive-only viewer joins a standalone native transcode preview.
+        helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+        let mut viewer = Viewer::attach(&mut helper, fixture);
+        progress_until(&mut [&mut viewer], |viewers| viewers[0].has_video());
+
+        // Then: On the browser transport the clip is H.264 and starts at a decodable keyframe.
+        viewer.assert_video_decodes();
+        assert_eq!(camera.count("PLAY"), 1);
+        helper.successful_request(json!({"command": "stop"}));
+    }
+}
+
+#[test]
+fn standalone_native_preview_allows_a_keyframe_after_connection_deadline() {
+    // Given: The RTSP camera responds promptly and continues sending packets
+    // but its first complete IDR arrives later than either transport limit.
+    let camera = RtspCamera::start("DELAYED_IDR");
     let (mut helper, _) = Helper::start();
 
-    // When: A receive-only viewer joins a standalone native transcode preview.
+    // When: Native conversion starts with the default two-second RTSP budgets.
+    let started = Instant::now();
     helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":2.0, "io_timeout_s":2.0,
         "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
-    let mut viewer = Viewer::attach(&mut helper, "hevc-transcoded");
-    progress_until(&mut [&mut viewer], |viewers| viewers[0].has_video());
 
-    // Then: On the browser transport the clip is H.264 and starts at a decodable keyframe.
-    viewer.assert_video_decodes();
+    // Then: A separate first-frame budget allows preview without another RTSP connection.
+    assert!(started.elapsed() > Duration::from_secs(2));
     assert_eq!(camera.count("PLAY"), 1);
     helper.successful_request(json!({"command": "stop"}));
 }

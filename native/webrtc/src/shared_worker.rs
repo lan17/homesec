@@ -1,6 +1,8 @@
 //! Source-owned compressed packet fanout. Decode, disk I/O and WebRTC each
 //! consume independent bounded queues; none runs on the camera input thread.
-use crate::camera_input::{CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, Metadata};
+use crate::camera_input::{
+    CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, Metadata, PREVIEW_STARTUP_TIMEOUT,
+};
 use crate::decode::{GrayDecoder, GrayFrame};
 use crate::motion::{MotionConfig, MotionDetector};
 use crate::preview::{AudioTranscoder, VideoTranscoder};
@@ -8,7 +10,9 @@ use crate::protocol::{
     Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode, RecordingTimestampMode,
     Reply, Request,
 };
-use crate::recording::{EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration};
+use crate::recording::{
+    DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration,
+};
 use crate::recording_audio::AudioConverter;
 use crate::rtp::{EncodedFrame, Event};
 use ffmpeg::Rescale;
@@ -72,6 +76,7 @@ impl Hub {
 enum InputMode {
     Shared,
     Wallclock,
+    CompatibleRecording,
     Preview,
 }
 
@@ -232,8 +237,8 @@ impl SharedRuntime {
         queue_depth: usize,
     ) -> Result<(mpsc::Receiver<Packet>, Arc<Mutex<Hub>>, Failure)> {
         if !self.inputs.contains_key(input) {
-            // The two shared stream slots cover main/substream. Dedicated
-            // wallclock and preview inputs each retain a private session.
+            // The two shared stream slots cover main/substream. Each dedicated
+            // mode gets a private session.
             let limit = if input.mode == InputMode::Shared {
                 MAX_STREAMS
             } else {
@@ -260,6 +265,8 @@ impl SharedRuntime {
             };
             let source = if input.mode == InputMode::Wallclock {
                 CameraInput::start_with_clock(input.url.clone(), false, connect, io, true, deliver)?
+            } else if input.mode == InputMode::Preview {
+                CameraInput::start_preview(input.url.clone(), connect, io, deliver)?
             } else {
                 CameraInput::start(input.url.clone(), false, connect, io, deliver)?
             };
@@ -269,21 +276,24 @@ impl SharedRuntime {
         if let Some(code) = input.source.failure() {
             return Err(code);
         }
+        let mut hub = input.hub.lock().map_err(|_| "camera_input_failed")?;
+        // A cold input releases libavformat's discovery packets as a burst.
+        // Already-running inputs keep the normal subscriber queue limit.
+        let queue_depth = if hub.metadata.is_none() {
+            queue_depth.max(MAX_PROBE_PACKETS + PACKETS)
+        } else {
+            queue_depth
+        };
         let (sender, receiver) = mpsc::sync_channel(queue_depth);
         let failure = Arc::new(Mutex::new(None));
-        input
-            .hub
-            .lock()
-            .map_err(|_| "camera_input_failed")?
-            .consumers
-            .insert(
-                id.to_owned(),
-                Consumer {
-                    sender,
-                    failure: Arc::clone(&failure),
-                    audio,
-                },
-            );
+        hub.consumers.insert(
+            id.to_owned(),
+            Consumer {
+                sender,
+                failure: Arc::clone(&failure),
+                audio,
+            },
+        );
         Ok((receiver, Arc::clone(&input.hub), failure))
     }
     fn unsubscribe(&mut self, key: &InputKey, id: &str) {
@@ -481,6 +491,7 @@ impl SharedRuntime {
                 output_path,
                 audio_mode,
                 timestamp_mode,
+                repair_small_stream_dts,
                 connect_timeout_s,
                 io_timeout_s,
             } => {
@@ -491,6 +502,7 @@ impl SharedRuntime {
                     output_path,
                     audio_mode,
                     timestamp_mode,
+                    repair_small_stream_dts,
                     connect_timeout_s,
                     io_timeout_s,
                 );
@@ -683,6 +695,7 @@ impl SharedRuntime {
         output: String,
         audio: RecordingAudioMode,
         clock: RecordingTimestampMode,
+        repair_small_stream_dts: bool,
         connect_s: f64,
         io_s: f64,
     ) -> Result<()> {
@@ -707,10 +720,12 @@ impl SharedRuntime {
         {
             return Err("recording_path_invalid");
         }
-        let mode = if clock == RecordingTimestampMode::Wallclock {
-            InputMode::Wallclock
-        } else {
-            InputMode::Shared
+        let (mode, dts_policy) = match (clock, repair_small_stream_dts) {
+            (RecordingTimestampMode::Wallclock, _) => (InputMode::Wallclock, DtsPolicy::Wallclock),
+            (RecordingTimestampMode::Stream, true) => {
+                (InputMode::CompatibleRecording, DtsPolicy::CompatibleStream)
+            }
+            (RecordingTimestampMode::Stream, false) => (InputMode::Shared, DtsPolicy::Strict),
         };
         let input = InputKey { url, mode };
         // Libavformat releases its buffered discovery packets as a burst.
@@ -737,7 +752,7 @@ impl SharedRuntime {
                     hub,
                     &path,
                     audio,
-                    clock,
+                    dts_policy,
                     connect,
                     io,
                     &thread_state,
@@ -876,10 +891,10 @@ impl SharedRuntime {
         if self.preview.is_some() || self.retired_preview.is_some() {
             return Err("preview_already_started");
         }
-        let mode = if settings.isolated_input {
-            InputMode::Preview
+        let (mode, readiness_timeout) = if settings.isolated_input {
+            (InputMode::Preview, PREVIEW_STARTUP_TIMEOUT)
         } else {
-            InputMode::Shared
+            (InputMode::Shared, connect)
         };
         let input = InputKey { url, mode };
         let (packets, hub, failure) = self.subscribe(
@@ -890,9 +905,10 @@ impl SharedRuntime {
             settings.audio_enabled,
             PACKETS,
         )?;
-        // Independent complete-video and Opus queues preserve fair draining.
-        let (video_sender, video) = mpsc::sync_channel(8);
-        let (audio_sender, audio) = mpsc::sync_channel(64);
+        // Preserve independent track queues. Transcoding can produce a
+        // discovery burst before the transport paces frames for viewers.
+        let (video_sender, video) = mpsc::sync_channel(MAX_PROBE_PACKETS + 8);
+        let (audio_sender, audio) = mpsc::sync_channel(MAX_PROBE_PACKETS + 64);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_failure = Arc::clone(&failure);
@@ -904,7 +920,7 @@ impl SharedRuntime {
                     packets,
                     hub,
                     settings,
-                    connect,
+                    readiness_timeout,
                     io,
                     &thread_stop,
                     &thread_failure,
@@ -1144,7 +1160,7 @@ fn record(
     hub: Arc<Mutex<Hub>>,
     path: &Path,
     audio: RecordingAudioMode,
-    clock: RecordingTimestampMode,
+    dts_policy: DtsPolicy,
     connect: Duration,
     io: Duration,
     state: &Mutex<RecordingState>,
@@ -1178,9 +1194,7 @@ fn record(
     };
     let partial = PathBuf::from(format!("{}.partial", path.display()));
     let mut writer = Mp4Recorder::create(&partial, video, audio_config)?;
-    if clock == RecordingTimestampMode::Wallclock {
-        writer.allow_wallclock_rounding();
-    }
+    writer.set_dts_policy(dts_policy);
     let mut converted_audio = false;
     let mut write_audio = |writer: &mut Mp4Recorder, packet| {
         let result = writer.push_packet(Track::Audio, packet)?;
@@ -1299,7 +1313,7 @@ fn preview(
     packets: mpsc::Receiver<Packet>,
     hub: Arc<Mutex<Hub>>,
     settings: PreviewSettings,
-    connect: Duration,
+    readiness_timeout: Duration,
     io: Duration,
     stop: &AtomicBool,
     failure: &Failure,
@@ -1307,7 +1321,7 @@ fn preview(
     audio: &mpsc::SyncSender<PreviewEvent>,
     waker: &Waker,
 ) -> Result<()> {
-    let metadata = wait_metadata(&hub, stop, failure, connect)?;
+    let metadata = wait_metadata(&hub, stop, failure, readiness_timeout)?;
     let mut framing = (settings.video_codec == PreviewVideoCodec::Copy)
         .then(|| VideoFraming::new(&metadata.video.parameters))
         .transpose()?;

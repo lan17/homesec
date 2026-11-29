@@ -135,6 +135,7 @@ FFMPEG_CONFIGURE = (
     "--enable-version3",
     "--enable-libx264",
     "--enable-libopus",
+    "--enable-libdav1d",
     "--pkg-config-flags=--static",
     # RTSP compatibility never imposed a video-codec allowlist. Enable native
     # decoders/parsers rather than inventing a narrower camera codec policy.
@@ -896,16 +897,20 @@ def ensure_ffmpeg(jobs: int, encoders: tuple[Path, ...] = (), *, preparation: bo
     )
 
 
+def ensure_dav1d(jobs: int) -> Path:
+    options: tuple[str, ...] = DAV1D_CONFIGURE
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64") and not shutil.which("nasm"):
+        options += ("-Denable_asm=false",)
+    return ensure_dependency(DAV1D, jobs, options, build_meson)
+
+
 def preparation_environment(jobs: int | None = None) -> dict[str, str]:
     """Build private clip preparation libraries and return their pre-Cargo environment."""
     jobs = available_jobs() if jobs is None else jobs
     if jobs < 1:
         raise ValueError("Native build jobs must be positive")
-    options: tuple[str, ...] = DAV1D_CONFIGURE
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64") and not shutil.which("nasm"):
-        options += ("-Denable_asm=false",)
-    dav1d = ensure_dependency(DAV1D, jobs, options, build_meson)
+    dav1d = ensure_dav1d(jobs)
     ffmpeg = ensure_ffmpeg(jobs, (dav1d,), preparation=True)
     environment = private_environment(ffmpeg, encoders=(dav1d,), preparation=True)
     environment["HOMESEC_DAV1D_PREFIX"] = str(dav1d)
@@ -937,11 +942,12 @@ def main() -> int:
             "nasm"
         ):
             x264_options += ("--disable-asm",)
-        encoders = (
+        dependencies = (
             ensure_dependency(x264_pin, args.jobs, x264_options, build_x264),
             ensure_dependency(opus_pin, args.jobs, OPUS_CONFIGURE, build_opus),
+            ensure_dav1d(args.jobs),
+            *ensure_hardware(args.jobs, cargo),
         )
-        dependencies = (*encoders, *ensure_hardware(args.jobs, cargo))
         ffmpeg = ensure_ffmpeg(args.jobs, dependencies)
         opencv = ensure_dependency(opencv_pin, args.jobs, OPENCV_CONFIGURE, build_opencv)
         return subprocess.call(

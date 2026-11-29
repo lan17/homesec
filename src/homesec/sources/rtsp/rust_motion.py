@@ -6,6 +6,7 @@ import logging
 import math
 import shutil
 import subprocess
+import time
 from collections.abc import Callable
 from threading import RLock
 from typing import Literal, Protocol
@@ -18,6 +19,8 @@ from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.recording_profile import MotionProfile
 
 logger = logging.getLogger(__name__)
+
+_MAX_NATIVE_WAIT_S = 120.0
 
 
 class _MotionSettings(BaseModel):
@@ -41,7 +44,7 @@ class _MotionRequest(BaseModel):
     frame_queue_size: int | None = Field(default=None, ge=1)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
     io_timeout_s: float | None = Field(default=None, gt=0, le=120)
-    wait_timeout_s: float | None = Field(default=None, ge=0, le=120)
+    wait_timeout_s: float | None = Field(default=None, ge=0, le=_MAX_NATIVE_WAIT_S)
     threshold: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
@@ -264,17 +267,22 @@ class RustMotionInput:
         threshold: float | None,
     ) -> tuple[_MotionReply | None, bool]:
         reason = "incompatible_deadline"
-        if math.isfinite(timeout_s) and 0 <= timeout_s <= 120:
+        if math.isfinite(timeout_s) and timeout_s >= 0:
             reason = "motion_worker_failed"
+            remaining = timeout_s
+            deadline = time.monotonic() + timeout_s
             try:
-                fields: dict[str, object] = {"wait_timeout_s": timeout_s}
-                if threshold is not None:
-                    fields["threshold"] = threshold
-                reply = helper.request(command, timeout_s=max(0.5, timeout_s + 0.5), **fields)
-                with self._lock:
-                    if helper is not self._helper or self._stopped:
-                        return None, False
-                    if reply.ok:
+                while True:
+                    wait_s = min(remaining, _MAX_NATIVE_WAIT_S)
+                    fields: dict[str, object] = {"wait_timeout_s": wait_s}
+                    if threshold is not None:
+                        fields["threshold"] = threshold
+                    reply = helper.request(command, timeout_s=wait_s + 0.5, **fields)
+                    with self._lock:
+                        if helper is not self._helper or self._stopped:
+                            return None, False
+                        if not reply.ok:
+                            break
                         frame_received = (
                             reply.observation is not None
                             if command == "read_motion"
@@ -283,9 +291,14 @@ class RustMotionInput:
                         if frame_received:
                             self._has_frame = True
                             return reply, False
+                        if wait_s < remaining:
+                            remaining = deadline - time.monotonic()
+                            if remaining > 0:
+                                continue
                         if timeout_s == 0 or self._has_frame:
                             return reply, False
                         reason = "motion_startup_timeout"
+                        break
             except HelperError:
                 pass
         try:

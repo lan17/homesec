@@ -72,6 +72,8 @@ pub enum Operation {
         audio_mode: RecordingAudioMode,
         #[serde(default)]
         timestamp_mode: RecordingTimestampMode,
+        #[serde(default)]
+        repair_small_stream_dts: bool,
         connect_timeout_s: f64,
         io_timeout_s: f64,
     },

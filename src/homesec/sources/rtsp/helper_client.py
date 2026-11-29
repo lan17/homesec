@@ -216,7 +216,9 @@ class HelperClient(Generic[RequestT, ReplyT]):
                 self.process.wait(timeout=remaining(reap_cap))
             except subprocess.TimeoutExpired as exc:
                 raise HelperError(f"{self._context} helper cleanup timed out") from exc
+            # The child can publish a terminal reply immediately before exit.
+            # Drain that pipe before closing it so callers can classify the exit.
+            self._reader.join(timeout=remaining(1.0))
             for stream in (self.process.stdin, self.process.stdout):
                 if stream is not None:
                     stream.close()
-            self._reader.join(timeout=remaining(1.0))
