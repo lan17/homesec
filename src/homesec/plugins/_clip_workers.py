@@ -170,10 +170,14 @@ class ClipWorkerPool:
             self._retirement = None
         self._changed.set()
 
-    async def shutdown(self, timeout: float | None = None) -> None:
-        """Stop admission and wait for retirement within the component's budget."""
+    def close_admission(self) -> None:
+        """Refuse new jobs before starting asynchronous cleanup."""
         self._closed = True
         self._changed.set()
+
+    async def shutdown(self, timeout: float | None = None) -> None:
+        """Stop admission and wait for retirement within the component's budget."""
+        self.close_admission()
         if self._executor is None:
             return
         self._retire(self._executor)

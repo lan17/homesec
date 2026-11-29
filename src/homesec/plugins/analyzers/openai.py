@@ -377,6 +377,7 @@ class OpenAIVLM(VLMAnalyzer, WorkerCapacityConfigurable):
         if session is not None:
             closing.append(session.close())
         if self._pool is not None:
+            self._pool.close_admission()
             closing.append(self._pool.shutdown(timeout))
         await asyncio.gather(*closing)
 

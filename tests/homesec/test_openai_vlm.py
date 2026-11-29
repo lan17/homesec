@@ -653,6 +653,39 @@ class TestOpenAIVLMShutdown:
             await stopping
 
     @pytest.mark.asyncio
+    async def test_shutdown_closes_admission_in_the_same_event_loop_turn(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # Given: An analyzer and its real pool after a successful stubbed provider call.
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        pools: list[ClipWorkerPool] = []
+
+        def create_pool(capacity: int) -> ClipWorkerPool:
+            pool = ClipWorkerPool(capacity)
+            pools.append(pool)
+            return pool
+
+        monkeypatch.setattr(openai_plugin, "ClipWorkerPool", create_pool)
+        _capture_successful_request(monkeypatch)
+        clip = tmp_path / "clip.mp4"
+        _create_test_video(clip, frames=1)
+        analyzer = _make_vlm()
+        await analyzer.analyze(clip, _make_filter_result(), _make_config())
+        (pool,) = pools
+        started = tmp_path / "late-job-started"
+
+        # When: Shutdown and an already-runnable capacity waiter reach the loop in order.
+        shutting_down = asyncio.create_task(analyzer.shutdown(5))
+        waiter = asyncio.create_task(pool.run(_wait_for_cancel, started))
+        try:
+            # Then: The pool refuses submission before asynchronous cleanup starts.
+            with pytest.raises(RuntimeError, match="pool has been shut down"):
+                await asyncio.wait_for(waiter, timeout=5)
+            assert not started.exists()
+        finally:
+            await shutting_down
+
+    @pytest.mark.asyncio
     async def test_shutdown_is_idempotent(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
