@@ -69,6 +69,15 @@ function setup() {
   return { video, player, onState }
 }
 
+function playVideo(video: HTMLVideoElement): void {
+  Object.defineProperties(video, {
+    paused: { configurable: true, value: false },
+    videoWidth: { configurable: true, value: 320 },
+    readyState: { configurable: true, value: HTMLMediaElement.HAVE_CURRENT_DATA },
+  })
+  video.dispatchEvent(new Event('playing'))
+}
+
 describe('WebRTCPreviewPlayer', () => {
   beforeEach(() => {
     vi.useFakeTimers()
@@ -106,6 +115,8 @@ describe('WebRTCPreviewPlayer', () => {
     const track = { stop: vi.fn() } as unknown as MediaStreamTrack
     peer.ontrack?.({ track })
     peer.transition('connected')
+    expect(onState).toHaveBeenLastCalledWith({ state: 'connecting', error: null })
+    playVideo(video)
 
     // Then: The complete offer is signaled, only receive tracks are requested, and playback is muted
     expect(apiClient.createCameraPreviewPeer).toHaveBeenCalledWith(
@@ -120,6 +131,78 @@ describe('WebRTCPreviewPlayer', () => {
     expect(onState).toHaveBeenLastCalledWith({ state: 'connected', error: null })
     player.close()
     expect(track.stop).toHaveBeenCalledOnce()
+  })
+
+  it('allows time for the first video after a slow connection', async () => {
+    // Given: A preview session that is slow to finish connecting.
+    const { player, video, onState } = setup()
+    await vi.advanceTimersByTimeAsync(19_000)
+    const peer = FakePeer.peers[0]!
+
+    // When: The peer connects and the first video arrives after the connection deadline.
+    peer.transition('connected')
+    await vi.advanceTimersByTimeAsync(2_000)
+    playVideo(video)
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    // Then: Playback succeeds on the original peer and clears the startup deadline.
+    expect(onState).toHaveBeenLastCalledWith({ state: 'connected', error: null })
+    expect(peer.close).not.toHaveBeenCalled()
+    expect(FakePeer.peers).toHaveLength(1)
+    player.close()
+  })
+
+  it('keeps the first video deadline across a transient disconnect', async () => {
+    // Given: A peer that is connected but has not played video.
+    const { player } = setup()
+    await vi.advanceTimersByTimeAsync(0)
+    const peer = FakePeer.peers[0]!
+    peer.transition('connected')
+
+    // When: Connectivity briefly drops and returns just before the playback deadline.
+    await vi.advanceTimersByTimeAsync(19_000)
+    peer.transition('disconnected')
+    await vi.advanceTimersByTimeAsync(500)
+    peer.transition('connected')
+    await vi.advanceTimersByTimeAsync(500)
+
+    // Then: The first-video deadline closes the peer on schedule.
+    expect(peer.close).toHaveBeenCalledOnce()
+    player.close()
+  })
+
+  it('bounds audio-only attempts even when the viewer lease is refreshed', async () => {
+    // Given: A browser can play audio after ICE connects but receives no usable video.
+    const { player, video, onState } = setup()
+    Object.defineProperties(video, {
+      paused: { value: false },
+      readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+    })
+
+    // When: Each attempt plays audio without video, and the descriptor refreshes during retry backoff.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await vi.advanceTimersByTimeAsync(0)
+      const peer = FakePeer.peers[attempt]!
+      peer.transition('connected')
+      video.dispatchEvent(new Event('playing'))
+      expect(onState).toHaveBeenLastCalledWith({ state: 'connecting', error: null })
+      await vi.advanceTimersByTimeAsync(20_000)
+      if (attempt === 0) {
+        player.updateSession({ ...SESSION, lease_expires_at: '2026-10-03T12:02:00Z' })
+        expect(FakePeer.peers).toHaveLength(1)
+      }
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    player.updateSession({ ...SESSION, lease_expires_at: '2026-10-03T12:03:00Z' })
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    // Then: The later refresh leaves the final playback error visible and all peers closed.
+    expect(FakePeer.peers).toHaveLength(3)
+    expect(FakePeer.peers.every((peer) => peer.close.mock.calls.length === 1)).toBe(true)
+    expect(onState).toHaveBeenLastCalledWith({
+      state: 'error', error: 'Live view connected, but no video played. Restart preview.',
+    })
+    player.close()
   })
 
   it('bounds failed gathering and retries before reporting a recoverable error', async () => {
@@ -140,11 +223,33 @@ describe('WebRTCPreviewPlayer', () => {
     player.close()
   })
 
-  it('renews authorization on the existing peer without a new offer', async () => {
-    // Given: An established viewer with a camera-scoped token
+  it('sends gathered candidates when an ICE server delays completion', async () => {
+    // Given: The browser has a local candidate but gathering is still in progress.
+    FakePeer.gatherImmediately = false
     const { player } = setup()
     await vi.advanceTimersByTimeAsync(0)
+    const peer = FakePeer.peers[0]!
+    const sdp = 'v=0\r\na=candidate:1 1 udp 2122260223 192.0.2.1 5000 typ host\r\n'
+    peer.localDescription = { type: 'offer', sdp }
+
+    // When: The gather deadline expires before the ICE server responds.
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    // Then: The existing candidates are sent without replacing the peer.
+    expect(apiClient.createCameraPreviewPeer).toHaveBeenCalledExactlyOnceWith(
+      'front', 'token-1', { type: 'offer', sdp }, { signal: expect.any(AbortSignal) },
+    )
+    expect(peer.close).not.toHaveBeenCalled()
+    expect(FakePeer.peers).toHaveLength(1)
+    player.close()
+  })
+
+  it('renews authorization on the existing peer without a new offer', async () => {
+    // Given: An established viewer with a camera-scoped token
+    const { player, video } = setup()
+    await vi.advanceTimersByTimeAsync(0)
     FakePeer.peers[0]!.transition('connected')
+    playVideo(video)
 
     // When: The preview hook supplies a refreshed token
     player.updateSession({ ...SESSION, token: 'token-2', token_expires_at: '2026-10-03T12:02:00Z' })
@@ -160,10 +265,11 @@ describe('WebRTCPreviewPlayer', () => {
 
   it('cleans the viewer after a sustained disconnect and allows a bounded reconnect', async () => {
     // Given: A connected viewer
-    const { player } = setup()
+    const { player, video } = setup()
     await vi.advanceTimersByTimeAsync(0)
     const peer = FakePeer.peers[0]!
     peer.transition('connected')
+    playVideo(video)
 
     // When: The connection remains disconnected beyond the grace period
     peer.transition('disconnected')
@@ -177,17 +283,19 @@ describe('WebRTCPreviewPlayer', () => {
   })
 
   it('retains the existing peer after a transient disconnect', async () => {
-    // Given: An established connection that briefly loses connectivity
-    const { player } = setup()
+    // Given: A connection that starts playing video before the peer reports connected
+    const { player, video, onState } = setup()
     await vi.advanceTimersByTimeAsync(0)
     const peer = FakePeer.peers[0]!
+    playVideo(video)
     peer.transition('connected')
+    expect(onState).toHaveBeenLastCalledWith({ state: 'connected', error: null })
 
     // When: Connectivity returns within the grace period
     peer.transition('disconnected')
     await vi.advanceTimersByTimeAsync(500)
     peer.transition('connected')
-    await vi.advanceTimersByTimeAsync(3_000)
+    await vi.advanceTimersByTimeAsync(20_000)
 
     // Then: No replacement or cleanup is needed
     expect(FakePeer.peers).toHaveLength(1)
@@ -261,7 +369,7 @@ describe('WebRTCPreviewPlayer', () => {
   it('recovers an exhausted connection budget when fresh authorization arrives', async () => {
     // Given: Three failed attempts exhausted the original descriptor's retry budget
     vi.mocked(apiClient.createCameraPreviewPeer).mockRejectedValue(new Error('authorization rejected'))
-    const { player, onState } = setup()
+    const { player, video, onState } = setup()
     await vi.advanceTimersByTimeAsync(3_000)
     expect(onState).toHaveBeenLastCalledWith({ state: 'error', error: 'Live view connection failed. Restart preview.' })
 
@@ -276,6 +384,7 @@ describe('WebRTCPreviewPlayer', () => {
       'front', 'fresh-token', { type: 'offer', sdp: 'offer-with-candidates' }, { signal: expect.any(AbortSignal) },
     )
     FakePeer.peers[3]!.transition('connected')
+    playVideo(video)
     expect(onState).toHaveBeenLastCalledWith({ state: 'connected', error: null })
     player.close()
   })

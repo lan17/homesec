@@ -2,6 +2,7 @@ import { apiClient, type PreviewSessionSnapshot } from '../../../api/client'
 
 const ICE_GATHER_TIMEOUT_MS = 10_000
 const CONNECT_TIMEOUT_MS = 20_000
+const PLAYBACK_TIMEOUT_MS = 20_000
 const DISCONNECT_GRACE_MS = 2_000
 const RETRY_DELAY_MS = 1_000
 const MAX_RETRIES = 2
@@ -32,7 +33,11 @@ function waitForIceGathering(peer: RTCPeerConnection, signal: AbortSignal): Prom
       }
     }
     const onAbort = (): void => finish(new Error('Preview stopped'))
-    const timeout = window.setTimeout(() => finish(new Error('ICE gathering timed out')), ICE_GATHER_TIMEOUT_MS)
+    const timeout = window.setTimeout(() => {
+      // A slow ICE server can keep gathering open after local candidates are available.
+      const hasCandidate = /^a=candidate:\S/m.test(peer.localDescription?.sdp ?? '')
+      finish(hasCandidate ? undefined : new Error('ICE gathering timed out'))
+    }, ICE_GATHER_TIMEOUT_MS)
     peer.addEventListener('icegatheringstatechange', onChange)
     signal.addEventListener('abort', onAbort, { once: true })
     if (signal.aborted) {
@@ -56,6 +61,7 @@ export class WebRTCPreviewPlayer {
   private disposed = false
   private retries = 0
   private connectTimeout: number | null = null
+  private playbackTimeout: number | null = null
   private disconnectTimeout: number | null = null
   private retryTimeout: number | null = null
 
@@ -87,8 +93,7 @@ export class WebRTCPreviewPlayer {
     if (!this.disposed && refreshed && this.authorizationIsFresh()) {
       if (this.sessionId) {
         void this.renew(this.sessionId, session.token ?? null)
-      } else if (!this.peer) {
-        this.clearTimer('retryTimeout')
+      } else if (!this.peer && this.retryTimeout === null) {
         this.retries = 0
         this.start()
       }
@@ -104,7 +109,7 @@ export class WebRTCPreviewPlayer {
     this.cleanupPeer()
   }
 
-  private clearTimer(name: 'connectTimeout' | 'disconnectTimeout' | 'retryTimeout'): void {
+  private clearTimer(name: 'connectTimeout' | 'playbackTimeout' | 'disconnectTimeout' | 'retryTimeout'): void {
     const timer = this[name]
     if (timer !== null) {
       window.clearTimeout(timer)
@@ -114,6 +119,7 @@ export class WebRTCPreviewPlayer {
 
   private cleanupPeer(): void {
     this.clearTimer('connectTimeout')
+    this.clearTimer('playbackTimeout')
     this.clearTimer('disconnectTimeout')
     this.controller?.abort()
     this.controller = null
@@ -144,7 +150,7 @@ export class WebRTCPreviewPlayer {
       .catch(() => {})
   }
 
-  private fail(peer: RTCPeerConnection): void {
+  private fail(peer: RTCPeerConnection, reason: 'connection' | 'playback' = 'connection'): void {
     if (this.disposed || this.peer !== peer) {
       return
     }
@@ -156,6 +162,10 @@ export class WebRTCPreviewPlayer {
         this.retryTimeout = null
         this.start()
       }, RETRY_DELAY_MS)
+    } else if (reason === 'playback') {
+      // Refreshing the lease cannot fix a peer that connected but never played video.
+      this.disposed = true
+      this.onState({ state: 'error', error: 'Live view connected, but no video played. Restart preview.' })
     } else {
       this.onState({ state: 'error', error: 'Live view connection failed. Restart preview.' })
     }
@@ -218,6 +228,23 @@ export class WebRTCPreviewPlayer {
     this.controller = controller
     this.connectTimeout = window.setTimeout(() => this.fail(peer), CONNECT_TIMEOUT_MS)
     const current = (): boolean => !this.disposed && this.peer === peer
+    const onPlaybackReady = (): void => {
+      if (
+        !current() ||
+        this.playbackTimeout === null ||
+        peer.connectionState !== 'connected' ||
+        this.video.paused ||
+        !this.video.videoWidth ||
+        this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
+      ) {
+        return
+      }
+      this.clearTimer('playbackTimeout')
+      this.onState({ state: 'connected', error: null })
+    }
+    for (const event of ['loadeddata', 'playing', 'resize']) {
+      this.video.addEventListener(event, onPlaybackReady, { signal: controller.signal })
+    }
     const onConnectionChange = (): void => {
       if (!current()) {
         return
@@ -231,9 +258,12 @@ export class WebRTCPreviewPlayer {
       } else if (peer.connectionState === 'closed') {
         this.fail(peer)
       } else if (peer.connectionState === 'connected') {
-        this.clearTimer('connectTimeout')
         this.clearTimer('disconnectTimeout')
-        this.onState({ state: 'connected', error: null })
+        if (this.connectTimeout !== null) {
+          this.clearTimer('connectTimeout')
+          this.playbackTimeout = window.setTimeout(() => this.fail(peer, 'playback'), PLAYBACK_TIMEOUT_MS)
+        }
+        onPlaybackReady()
       }
     }
     peer.onconnectionstatechange = onConnectionChange

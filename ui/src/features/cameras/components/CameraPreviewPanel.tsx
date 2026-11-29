@@ -387,11 +387,11 @@ export function CameraPreviewPanel({
   }
 
   const statusMessage = useMemo(() => {
-    if (warning) {
-      return warning
-    }
     if (isWebRTC && webRTC.error) {
       return webRTC.error
+    }
+    if (warning) {
+      return warning
     }
     if (playerError) {
       return playerError
