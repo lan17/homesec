@@ -47,14 +47,11 @@ from homesec.models.talk import (
     TalkState,
 )
 from homesec.sources.base import ThreadedClipSource
-from homesec.sources.rtsp.capabilities import (
-    RTSPTimeoutCapabilities,
-    get_global_rtsp_timeout_capabilities,
-)
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscovery, ProbeStreamInfo
-from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline, FramePipeline
+from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
+from homesec.sources.rtsp.helper_client import HelperError
 from homesec.sources.rtsp.inspection import InspectionGroup, select_helper_path
 from homesec.sources.rtsp.live_publisher import (
     HLSLivePublisher,
@@ -66,23 +63,24 @@ from homesec.sources.rtsp.live_publisher import (
     NoopLivePublisher,
 )
 from homesec.sources.rtsp.motion import MotionDetector
-from homesec.sources.rtsp.motion_input import FfmpegMotionInput, MotionInput, MotionObservation
+from homesec.sources.rtsp.motion_input import FrameMotionInput, MotionInput, MotionObservation
 from homesec.sources.rtsp.preflight import (
     CameraPreflightDiagnostics,
     CameraPreflightOutcome,
     PreflightError,
     RTSPStartupPreflight,
 )
-from homesec.sources.rtsp.recorder import FfmpegRecorder, Recorder, RecordingHandle
+from homesec.sources.rtsp.recorder import Recorder, RecordingHandle
 from homesec.sources.rtsp.recording_profile import MotionProfile, build_default_recording_profile
 from homesec.sources.rtsp.rust_motion import build_motion_input
-from homesec.sources.rtsp.shared_media import SharedMediaSession, SharedRecorder
+from homesec.sources.rtsp.shared_media import NativeRecorder, SharedMediaSession
 from homesec.sources.rtsp.talk.backend import validate_rtsp_talk_backend_config
 from homesec.sources.rtsp.talk.manager import TalkManager, TalkManagerError, TalkSession
 from homesec.sources.rtsp.url_derivation import derive_detect_rtsp_url
 from homesec.sources.rtsp.utils import (
     _next_backoff,
     _redact_rtsp_url,
+    bounded_rtsp_timeout,
 )
 from homesec.sources.rtsp.webrtc_publisher import RustWebRTCLivePublisher, WebRTCPreviewPublisher
 from homesec.talk.backends import (
@@ -149,7 +147,7 @@ class RTSPRecordingConfig(BaseModel):
 
 
 class RTSPStreamConfig(BaseModel):
-    """RTSP/ffmpeg transport configuration."""
+    """RTSP transport configuration."""
 
     model_config = {"extra": "forbid"}
 
@@ -165,7 +163,10 @@ class RTSPStreamConfig(BaseModel):
     )
     ffmpeg_flags: list[str] = Field(
         default_factory=list,
-        description="Additional ffmpeg flags appended to the command.",
+        description=(
+            "Deprecated. Individual flags are ignored. "
+            "A nonempty list uses separate native media inputs."
+        ),
     )
     disable_hwaccel: bool = Field(
         default=False,
@@ -423,7 +424,6 @@ class RTSPSource(ThreadedClipSource):
         live_publisher: LivePublisher | None = None,
         recorder: Recorder | None = None,
         clock: Clock | None = None,
-        timeout_capabilities: RTSPTimeoutCapabilities | None = None,
     ) -> None:
         """Initialize RTSP source."""
         super().__init__()
@@ -475,7 +475,6 @@ class RTSPSource(ThreadedClipSource):
         self.rtsp_connect_timeout_s = float(config.stream.connect_timeout_s)
         self.rtsp_io_timeout_s = float(config.stream.io_timeout_s)
         self._legacy_ffmpeg_flags = list(config.stream.ffmpeg_flags)
-        self._timeout_capabilities = timeout_capabilities or get_global_rtsp_timeout_capabilities()
         self._inspection_helper_path = select_helper_path(config.runtime_preview)
         self._preflight = RTSPStartupPreflight(
             rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
@@ -577,56 +576,35 @@ class RTSPSource(ThreadedClipSource):
         self._talk_manager_shutdown = False
         self._owns_recorder = recorder is None
 
-        self._frame_pipeline: FramePipeline = frame_pipeline or FfmpegFramePipeline(
-            output_dir=self.output_dir,
-            frame_queue_size=self.frame_queue_size,
-            rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-            rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-            ffmpeg_flags=[],
-            motion_profile=MotionProfile(input_url=self.detect_rtsp_url),
-            hwaccel_config=self.hwaccel_config,
-            hwaccel_failed=self._hwaccel_failed,
-            on_hwaccel_failure=self._note_hwaccel_failure,
-            startup_timeout_s=min(2.0, max(0.5, self.frame_timeout_s)),
-            on_frame=self._touch_heartbeat,
-            clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
-        )
-        fallback = FfmpegMotionInput(self._frame_pipeline, self._motion_detector)
-        self._motion_input: MotionInput = fallback
-        if self._owns_frame_pipeline:
+        if frame_pipeline is not None:
+            self._motion_input: MotionInput = FrameMotionInput(
+                frame_pipeline, self._motion_detector
+            )
+        else:
             self._motion_input = build_motion_input(
-                fallback=fallback,
                 pixel_threshold=self.pixel_threshold,
                 min_changed_pct=self.min_changed_pct,
                 blur_kernel=self.blur_kernel,
                 recording_sensitivity_factor=self.recording_sensitivity_factor,
                 frame_queue_size=self.frame_queue_size,
-                rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-                rtsp_io_timeout_s=self.rtsp_io_timeout_s,
+                rtsp_connect_timeout_s=bounded_rtsp_timeout(self.rtsp_connect_timeout_s),
+                rtsp_io_timeout_s=bounded_rtsp_timeout(self.rtsp_io_timeout_s),
                 hwaccel_active=self.hwaccel_config.is_available and not self._hwaccel_failed,
+                hwaccel_config=self.hwaccel_config,
+                on_hwaccel_failure=self._note_hwaccel_failure,
                 helper_path=helper_path,
                 on_frame=self._touch_heartbeat,
                 helper_factory=(
                     self._shared_media.motion_client if self._shared_media is not None else None
                 ),
             )
-        self._recorder: Recorder = recorder or FfmpegRecorder(
-            rtsp_url=self.rtsp_url,
-            ffmpeg_flags=[],
-            recording_profile=None,
-            rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
-            rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-            clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
+        self._recorder: Recorder = recorder or NativeRecorder(
+            session=self._shared_media,
+            helper_path=helper_path,
+            connect_timeout_s=self.rtsp_connect_timeout_s,
+            io_timeout_s=self.rtsp_io_timeout_s,
+            stop_event=self._stop_event,
         )
-        if self._shared_media is not None and isinstance(self._recorder, FfmpegRecorder):
-            self._recorder = SharedRecorder(
-                session=self._shared_media,
-                fallback=self._recorder,
-                connect_timeout_s=self.rtsp_connect_timeout_s,
-                io_timeout_s=self.rtsp_io_timeout_s,
-            )
         self._run_state = RTSPRunState.IDLE
         self._motion_rtsp_url = self.detect_rtsp_url
         self._detect_stream_available = self.detect_rtsp_url != self.rtsp_url
@@ -980,7 +958,7 @@ class RTSPSource(ThreadedClipSource):
                 )
 
     def _build_fallback_preflight_outcome(self, camera_key: str) -> CameraPreflightOutcome:
-        motion_profile = MotionProfile(input_url=self.rtsp_url, ffmpeg_input_args=[])
+        motion_profile = MotionProfile(input_url=self.rtsp_url)
         recording_profile = build_default_recording_profile(self.rtsp_url)
         diagnostics = CameraPreflightDiagnostics(
             attempted_urls=[self.rtsp_url],
@@ -1011,9 +989,7 @@ class RTSPSource(ThreadedClipSource):
 
         if self._owns_frame_pipeline:
             self._motion_input.set_motion_profile(outcome.motion_profile)
-        if self._owns_recorder and isinstance(self._recorder, FfmpegRecorder):
-            self._recorder.configure_profile(outcome.recording_profile)
-        elif self._owns_recorder and isinstance(self._recorder, SharedRecorder):
+        if self._owns_recorder and isinstance(self._recorder, NativeRecorder):
             recording_probe = next(
                 (
                     probe
@@ -1108,7 +1084,7 @@ class RTSPSource(ThreadedClipSource):
     ) -> None:
         self.recording_process = proc
         self.output_file = output_file
-        self._stderr_log = stderr_log
+        self._stderr_log = None if isinstance(self._recorder, NativeRecorder) else stderr_log
         self.recording_start_time = start_mono
         self.recording_start_wall = start_wall
         self._recording_id = output_file.name
@@ -1335,7 +1311,6 @@ class RTSPSource(ThreadedClipSource):
                 recording_policy=preview_config.recording_policy,
                 rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
                 rtsp_io_timeout_s=self.rtsp_io_timeout_s,
-                timeout_capabilities=self._timeout_capabilities,
                 helper_factory=(
                     self._shared_media.preview_client if self._shared_media is not None else None
                 ),
@@ -1356,7 +1331,6 @@ class RTSPSource(ThreadedClipSource):
             rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
             rtsp_io_timeout_s=self.rtsp_io_timeout_s,
             clock=self._clock,
-            timeout_capabilities=self._timeout_capabilities,
         )
 
     def _telemetry_common_fields(self) -> dict[str, object]:
@@ -1426,12 +1400,21 @@ class RTSPSource(ThreadedClipSource):
         """Return True if motion detected in frame."""
         return self._motion_detector.detect(frame, threshold=threshold)
 
+    def _recording_failure_fields(self) -> dict[str, object]:
+        if isinstance(self._recorder, NativeRecorder) and self._recorder.failure_reason is not None:
+            return {"reason": self._recorder.failure_reason}
+        return {}
+
     def check_recording_health(self) -> bool:
         """Check if recording process is still alive."""
         if self.recording_process and not self._recorder.is_alive(self.recording_process):
             proc = self.recording_process
             output_file = self.output_file
-            exit_code = getattr(proc, "returncode", None)
+            exit_code = proc.returncode
+            if isinstance(self._recorder, NativeRecorder) and exit_code == 0:
+                self.stop_recording()
+                return False
+
             logger.warning("Recording process died unexpectedly (exit code: %s)", exit_code)
             if output_file:
                 logger.error(
@@ -1442,13 +1425,14 @@ class RTSPSource(ThreadedClipSource):
                         recording_path=str(output_file),
                         exit_code=exit_code,
                         pid=proc.pid,
+                        **self._recording_failure_fields(),
                     ),
                 )
 
             log_file: Path | None = None
             if self._stderr_log and self._stderr_log.exists():
                 log_file = self._stderr_log
-            elif output_file:
+            elif output_file and not isinstance(self._recorder, NativeRecorder):
                 stem = output_file.stem
                 if "motion_" in stem:
                     prefix_part, timestamp = stem.split("motion_", 1)
@@ -1475,7 +1459,7 @@ class RTSPSource(ThreadedClipSource):
 
     def start_recording(self) -> None:
         """Start a recording with the selected audio profile."""
-        if self.recording_process:
+        if self.recording_process or self._stop_event.is_set():
             return
         now = self._clock.now()
         if not self._recording_backoff_ready(now):
@@ -1484,9 +1468,14 @@ class RTSPSource(ThreadedClipSource):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         output_file, stderr_log = self._make_recording_paths(timestamp)
+        log_fields = (
+            {} if isinstance(self._recorder, NativeRecorder) else {"stderr_log": str(stderr_log)}
+        )
 
         proc = self._recorder.start(output_file, stderr_log)
         if not proc:
+            if self._stop_event.is_set():
+                return
             self._bump_recording_backoff(now)
             logger.error(
                 "Recording failed to start",
@@ -1494,7 +1483,8 @@ class RTSPSource(ThreadedClipSource):
                     "recording_start_error",
                     recording_id=output_file.name,
                     recording_path=str(output_file),
-                    stderr_log=str(stderr_log),
+                    **log_fields,
+                    **self._recording_failure_fields(),
                 ),
             )
             return
@@ -1509,17 +1499,18 @@ class RTSPSource(ThreadedClipSource):
         self._reset_recording_backoff()
 
         logger.info("Started recording: %s (PID: %s)", output_file, proc.pid)
-        logger.debug("Recording logs: %s", stderr_log)
+        if log_fields:
+            logger.debug("Recording logs: %s", stderr_log)
         logger.info(
             "Recording started",
             extra=self._event_extra(
                 "recording_start",
                 recording_id=output_file.name,
                 recording_path=str(output_file),
-                stderr_log=str(stderr_log),
                 pid=proc.pid,
                 detect_stream_source=getattr(self, "_detect_rtsp_url_source", None),
                 detect_stream_is_same=(self.detect_rtsp_url == self.rtsp_url),
+                **log_fields,
             ),
         )
 
@@ -1556,7 +1547,10 @@ class RTSPSource(ThreadedClipSource):
             logger.warning(
                 "Skipping clip handoff because recording was not finalized: %s",
                 output_file,
-                extra={"recording_id": output_file.name if output_file else None},
+                extra={
+                    "recording_id": output_file.name if output_file else None,
+                    **self._recording_failure_fields(),
+                },
             )
             return False
         return True
@@ -1616,7 +1610,12 @@ class RTSPSource(ThreadedClipSource):
                 self._finalize_clip(old_output, old_started_wall, old_started_mono)
             return
 
-        logger.warning("Rotation start failed; stopping current recording and retrying")
+        if self._stop_event.is_set():
+            return  # Normal source cleanup still owns the previous clip.
+        logger.warning(
+            "Rotation start failed; stopping current recording and retrying",
+            extra=self._recording_failure_fields(),
+        )
         proc, output_file, started_mono, started_wall = self._clear_recording_state()
         if proc is not None and self._stop_recording_process(proc, output_file):
             self._finalize_clip(output_file, started_wall, started_mono)
@@ -1691,6 +1690,8 @@ class RTSPSource(ThreadedClipSource):
 
         first_attempt = True
         while not self._stop_event.is_set():
+            if self.recording_process is not None:
+                self.check_recording_health()
             self.reconnect_count += 1
 
             if self.max_reconnect_attempts == 0:
@@ -1980,15 +1981,17 @@ class RTSPSource(ThreadedClipSource):
         self._run_state = state
 
     def _ensure_recording(self, now: float) -> None:
-        if self.recording_process:
+        proc = self.recording_process
+        if proc:
             if not self.check_recording_health():
-                logger.warning(
-                    "Recording died, attempting restart",
-                    extra=self._event_extra(
-                        "recording_restart_attempt",
-                        reason="health_check",
-                    ),
-                )
+                if proc.returncode != 0 or not isinstance(self._recorder, NativeRecorder):
+                    logger.warning(
+                        "Recording died, attempting restart",
+                        extra=self._event_extra(
+                            "recording_restart_attempt",
+                            reason="health_check",
+                        ),
+                    )
                 if self.last_motion_time is not None and (
                     (now - self.last_motion_time) <= self.motion_stop_delay
                 ):
@@ -2044,6 +2047,11 @@ class RTSPSource(ThreadedClipSource):
             logger.exception("Error stopping frame pipeline")
         self._shutdown_live_publisher_once()
         self._shutdown_talk_manager_once()
+        if self._owns_recorder and isinstance(self._recorder, NativeRecorder):
+            try:
+                self._recorder.shutdown()
+            except HelperError:
+                logger.exception("Error stopping recording worker")
         if self._shared_media is not None:
             try:
                 self._shared_media.shutdown()

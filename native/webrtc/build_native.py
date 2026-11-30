@@ -135,6 +135,7 @@ FFMPEG_CONFIGURE = (
     "--enable-version3",
     "--enable-libx264",
     "--enable-libopus",
+    "--enable-libdav1d",
     "--pkg-config-flags=--static",
     # RTSP compatibility never imposed a video-codec allowlist. Enable native
     # decoders/parsers rather than inventing a narrower camera codec policy.
@@ -146,7 +147,7 @@ FFMPEG_CONFIGURE = (
     "--enable-bsf=extract_extradata",
     "--enable-filter=buffer,buffersink,fps,scale,format,abuffer,abuffersink,aresample,anull,aformat",
     "--enable-encoder=rawvideo,libx264,libopus,aac",
-    "--enable-muxer=rawvideo,mp4",
+    "--enable-muxer=rawvideo,mp4,hls,mpegts",
 )
 # These adapters load the host's GPU driver at runtime. Building them does not
 # require a GPU and never establishes that a device can decode camera media.
@@ -540,6 +541,12 @@ def build_x264(
 
 FFMPEG_RTSP_PATCH: tuple[tuple[str, str], ...] = (
     (
+        '    { "initial_pause",',
+        '    { "homesec_media_timeout", "interleaved media I/O timeout in microseconds", '
+        "OFFSET(homesec_media_timeout), AV_OPT_TYPE_INT64, {.i64 = 0}, 0, INT64_MAX, DEC },\n"
+        '    { "initial_pause",',
+    ),
+    (
         "                av_strlcpy(reply->reason, p, sizeof(reply->reason));",
         "                av_strlcpy(reply->reason, p, sizeof(reply->reason));\n"
         "                /* HomeSec preserves bounded explicit camera capacity reasons. */\n"
@@ -602,22 +609,50 @@ FFMPEG_RTSP_STATUS_PATCH = (
     "    return ff_http_averror(status_code, default_averror);",
 )
 
+FFMPEG_RTP_QT_ALAC_PATCH = (
+    "                ff_mov_read_stsd_entries(mc, pb, 1);",
+    "                int had_extradata = st->codecpar->extradata_size != 0;\n"
+    "                ret = ff_mov_read_stsd_entries(mc, pb, 1);\n"
+    "                /* Refresh the already-initialized probe codec context. */\n"
+    "                if (ret >= 0 && !had_extradata &&\n"
+    "                    st->codecpar->codec_id == AV_CODEC_ID_ALAC &&\n"
+    "                    st->codecpar->extradata_size > 0)\n"
+    "                    ffstream(st)->need_context_update = 1;",
+)
+
+
+FFMPEG_RTSP_TIMEOUT_STATE_PATCH = (
+    "    int64_t stimeout;",
+    "    int64_t stimeout;\n    int64_t homesec_media_timeout;",
+)
+
+FFMPEG_RTSP_TIMEOUT_PLAY_PATCH = (
+    "    return 0;\n\nfail:\n    rtsp_read_close(s);",
+    "    /* The connection timeout was used through PLAY. Probe and read media\n"
+    "     * with the separate I/O timeout on the existing TCP transport. */\n"
+    "    if (rt->homesec_media_timeout > 0 && rt->rtsp_hd &&\n"
+    "        rt->lower_transport == RTSP_LOWER_TRANSPORT_TCP)\n"
+    "        rt->rtsp_hd->rw_timeout = rt->homesec_media_timeout;\n\n"
+    "    return 0;\n\nfail:\n    rtsp_read_close(s);",
+)
+
 
 def patch_ffmpeg_rtsp(source: Path) -> None:
-    """Apply the narrow control-message guard to the verified pinned source."""
-    path = source / "libavformat/rtsp.c"
-    text = path.read_text()
-    for original, replacement in FFMPEG_RTSP_PATCH:
-        if text.count(original) != 1:
-            raise RuntimeError("Pinned FFmpeg RTSP patch context differs from verified source")
-        text = text.replace(original, replacement)
-    path.write_text(text)
-    codes = source / "libavformat/rtspcodes.h"
-    text = codes.read_text()
-    original, replacement = FFMPEG_RTSP_STATUS_PATCH
-    if text.count(original) != 1:
-        raise RuntimeError("Pinned FFmpeg RTSP status patch context differs from verified source")
-    codes.write_text(text.replace(original, replacement))
+    """Apply the RTSP and RTP compatibility fixes to the verified pinned source."""
+    for filename, patches in (
+        ("rtsp.c", FFMPEG_RTSP_PATCH),
+        ("rtsp.h", (FFMPEG_RTSP_TIMEOUT_STATE_PATCH,)),
+        ("rtspdec.c", (FFMPEG_RTSP_TIMEOUT_PLAY_PATCH,)),
+        ("rtspcodes.h", (FFMPEG_RTSP_STATUS_PATCH,)),
+        ("rtpdec_qt.c", (FFMPEG_RTP_QT_ALAC_PATCH,)),
+    ):
+        path = source / "libavformat" / filename
+        text = path.read_text()
+        for original, replacement in patches:
+            if text.count(original) != 1:
+                raise RuntimeError(f"Pinned FFmpeg patch context differs in {filename}")
+            text = text.replace(original, replacement)
+        path.write_text(text)
     parser = source / "libavcodec/h264_parser.c"
     text = parser.read_text()
     original = "        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {"
@@ -879,16 +914,20 @@ def ensure_ffmpeg(jobs: int, encoders: tuple[Path, ...] = (), *, preparation: bo
     )
 
 
+def ensure_dav1d(jobs: int) -> Path:
+    options: tuple[str, ...] = DAV1D_CONFIGURE
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64") and not shutil.which("nasm"):
+        options += ("-Denable_asm=false",)
+    return ensure_dependency(DAV1D, jobs, options, build_meson)
+
+
 def preparation_environment(jobs: int | None = None) -> dict[str, str]:
     """Build private clip preparation libraries and return their pre-Cargo environment."""
     jobs = available_jobs() if jobs is None else jobs
     if jobs < 1:
         raise ValueError("Native build jobs must be positive")
-    options: tuple[str, ...] = DAV1D_CONFIGURE
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64") and not shutil.which("nasm"):
-        options += ("-Denable_asm=false",)
-    dav1d = ensure_dependency(DAV1D, jobs, options, build_meson)
+    dav1d = ensure_dav1d(jobs)
     ffmpeg = ensure_ffmpeg(jobs, (dav1d,), preparation=True)
     environment = private_environment(ffmpeg, encoders=(dav1d,), preparation=True)
     environment["HOMESEC_DAV1D_PREFIX"] = str(dav1d)
@@ -920,11 +959,12 @@ def main() -> int:
             "nasm"
         ):
             x264_options += ("--disable-asm",)
-        encoders = (
+        dependencies = (
             ensure_dependency(x264_pin, args.jobs, x264_options, build_x264),
             ensure_dependency(opus_pin, args.jobs, OPUS_CONFIGURE, build_opus),
+            ensure_dav1d(args.jobs),
+            *ensure_hardware(args.jobs, cargo),
         )
-        dependencies = (*encoders, *ensure_hardware(args.jobs, cargo))
         ffmpeg = ensure_ffmpeg(args.jobs, dependencies)
         opencv = ensure_dependency(opencv_pin, args.jobs, OPENCV_CONFIGURE, build_opencv)
         return subprocess.call(

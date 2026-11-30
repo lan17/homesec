@@ -3,9 +3,12 @@
 //! media leave this process. The parent supervisor bounds stuck OS/native work.
 use crate::camera_input::InspectionInput;
 use crate::inspection_hardware;
-use crate::protocol::{self, Control};
-use crate::recording::{add_mp4_copy_stream, finish_mp4, mp4_stream_io};
-use ffmpeg::{Rational, codec, filter, format, frame, media};
+use crate::protocol::{
+    self, Control, RecordingAudioMode as AudioMode, RecordingTimestampMode as TimestampMode,
+};
+use crate::recording::{add_mp4_copy_stream, copy_packet_duration, finish_mp4, mp4_stream_io};
+use crate::recording_audio::AudioConverter;
+use ffmpeg::{Rational, codec, format, frame, media};
 use ffmpeg_next as ffmpeg;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -34,20 +37,6 @@ struct InputRequest {
     operation_timeout_s: f64,
     connect_timeout_s: f64,
     io_timeout_s: f64,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum AudioMode {
-    Copy,
-    Aac,
-    None,
-}
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum TimestampMode {
-    Stream,
-    Wallclock,
 }
 
 #[derive(Clone, Deserialize)]
@@ -600,210 +589,6 @@ fn receive_video(
     Err("inspection_sample_overflow")
 }
 
-struct AudioConverter {
-    decoder: codec::decoder::Audio,
-    encoder: codec::encoder::Audio,
-    graph: filter::Graph,
-    encoder_time_base: Rational,
-    output_time_base: Rational,
-    packets: usize,
-}
-impl AudioConverter {
-    fn new(
-        parameters: codec::Parameters,
-        time_base: Rational,
-        output: &mut format::context::Output,
-    ) -> Result<Self> {
-        if codec::decoder::find(parameters.id()).is_none() {
-            return Err("local_capability_unavailable");
-        }
-        let mut decoder = codec::Context::from_parameters(parameters)
-            .map_err(|_| "profile_validation_failed")?
-            .decoder()
-            .audio()
-            .map_err(|_| "profile_validation_failed")?;
-        decoder.set_packet_time_base(time_base);
-        let codec = codec::encoder::find(codec::Id::AAC)
-            .ok_or("local_capability_unavailable")?
-            .audio()
-            .map_err(|_| "local_capability_unavailable")?;
-        let rate = decoder.rate();
-        if rate == 0 || rate > 192_000 || decoder.channels() == 0 || decoder.channels() > 8 {
-            return Err("profile_validation_failed");
-        }
-        let mut layout = decoder.channel_layout();
-        if layout.is_empty() {
-            layout = ffmpeg::ChannelLayout::default(i32::from(decoder.channels()));
-            decoder.set_channel_layout(layout);
-        }
-        let mut encoder = codec::Context::new_with_codec(*codec)
-            .encoder()
-            .audio()
-            .map_err(|_| "local_capability_unavailable")?;
-        encoder.set_flags(codec::flag::Flags::GLOBAL_HEADER);
-        encoder.set_rate(rate as i32);
-        encoder.set_channel_layout(layout);
-        encoder.set_format(
-            codec
-                .formats()
-                .and_then(|mut formats| formats.next())
-                .ok_or("local_capability_unavailable")?,
-        );
-        encoder.set_bit_rate(128_000);
-        encoder.set_time_base((1, rate as i32));
-        let encoder = encoder
-            .open_as(codec)
-            .map_err(|_| "local_capability_unavailable")?;
-        let mut stream = output
-            .add_stream(codec)
-            .map_err(|_| "profile_validation_failed")?;
-        stream.set_parameters(&encoder);
-        stream.set_time_base((1, rate as i32));
-        let mut graph = filter::Graph::new();
-        let arguments = format!(
-            "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
-            time_base.numerator(),
-            time_base.denominator(),
-            rate,
-            decoder.format().name(),
-            layout.bits()
-        );
-        graph
-            .add(
-                &filter::find("abuffer").ok_or("local_capability_unavailable")?,
-                "in",
-                &arguments,
-            )
-            .map_err(|_| "profile_validation_failed")?;
-        graph
-            .add(
-                &filter::find("abuffersink").ok_or("local_capability_unavailable")?,
-                "out",
-                "",
-            )
-            .map_err(|_| "profile_validation_failed")?;
-        // Explicit aformat avoids obsolete buffersink AVOption setters whose
-        // channel_layouts representation changed in FFmpeg 8.
-        let filter = format!(
-            "anull,aformat=sample_fmts={}:sample_rates={}:channel_layouts=0x{:x}",
-            encoder.format().name(),
-            rate,
-            layout.bits()
-        );
-        graph
-            .output("in", 0)
-            .map_err(|_| "profile_validation_failed")?
-            .input("out", 0)
-            .map_err(|_| "profile_validation_failed")?
-            .parse(&filter)
-            .map_err(|_| "local_capability_unavailable")?;
-        graph
-            .validate()
-            .map_err(|_| "local_capability_unavailable")?;
-        graph
-            .get("out")
-            .ok_or("local_capability_unavailable")?
-            .sink()
-            .set_frame_size(encoder.frame_size());
-        Ok(Self {
-            decoder,
-            encoder,
-            graph,
-            encoder_time_base: Rational(1, rate as i32),
-            output_time_base: Rational(1, rate as i32),
-            packets: 0,
-        })
-    }
-    fn packet(
-        &mut self,
-        packet: &ffmpeg::Packet,
-        output: &mut format::context::Output,
-    ) -> Result<()> {
-        self.decoder
-            .send_packet(packet)
-            .map_err(|_| "profile_validation_failed")?;
-        self.decoded(output)
-    }
-    fn decoded(&mut self, output: &mut format::context::Output) -> Result<()> {
-        for _ in 0..64 {
-            let mut decoded = frame::Audio::empty();
-            match self.decoder.receive_frame(&mut decoded) {
-                Ok(()) => {
-                    let timestamp = decoded.timestamp().or(decoded.pts());
-                    decoded.set_pts(timestamp);
-                    self.graph
-                        .get("in")
-                        .ok_or("profile_validation_failed")?
-                        .source()
-                        .add(&decoded)
-                        .map_err(|_| "profile_validation_failed")?;
-                    self.filtered(output)?;
-                }
-                Err(error) if drained(error) => return Ok(()),
-                Err(_) => return Err("profile_validation_failed"),
-            }
-        }
-        Err("inspection_sample_overflow")
-    }
-    fn filtered(&mut self, output: &mut format::context::Output) -> Result<()> {
-        for _ in 0..64 {
-            let mut frame = frame::Audio::empty();
-            match self
-                .graph
-                .get("out")
-                .ok_or("profile_validation_failed")?
-                .sink()
-                .frame(&mut frame)
-            {
-                Ok(()) => {
-                    self.encoder
-                        .send_frame(&frame)
-                        .map_err(|_| "profile_validation_failed")?;
-                    self.encoded(output)?;
-                }
-                Err(error) if drained(error) => return Ok(()),
-                Err(_) => return Err("profile_validation_failed"),
-            }
-        }
-        Err("inspection_sample_overflow")
-    }
-    fn encoded(&mut self, output: &mut format::context::Output) -> Result<()> {
-        for _ in 0..64 {
-            let mut packet = ffmpeg::Packet::empty();
-            match self.encoder.receive_packet(&mut packet) {
-                Ok(()) => {
-                    packet.set_stream(1);
-                    packet.rescale_ts(self.encoder_time_base, self.output_time_base);
-                    packet
-                        .write_interleaved(output)
-                        .map_err(|_| "profile_validation_failed")?;
-                    self.packets += 1;
-                }
-                Err(error) if drained(error) => return Ok(()),
-                Err(_) => return Err("profile_validation_failed"),
-            }
-        }
-        Err("inspection_sample_overflow")
-    }
-    fn finish(&mut self, output: &mut format::context::Output) -> Result<()> {
-        self.decoder
-            .send_eof()
-            .map_err(|_| "profile_validation_failed")?;
-        self.decoded(output)?;
-        self.graph
-            .get("in")
-            .ok_or("profile_validation_failed")?
-            .source()
-            .flush()
-            .map_err(|_| "profile_validation_failed")?;
-        self.filtered(output)?;
-        self.encoder
-            .send_eof()
-            .map_err(|_| "profile_validation_failed")?;
-        self.encoded(output)
-    }
-}
-
 fn ticks(microseconds: i64, time_base: Rational) -> Result<i64> {
     if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
         return Err("profile_validation_failed");
@@ -893,13 +678,13 @@ fn trial_mux(
     if info.width == 0 || info.height == 0 {
         return Err("invalid_video");
     }
-    // Generalized trial eligibility intentionally does not broaden the native
-    // shared recorder's separate H.264/AAC-LC compatibility gate.
+    // Inspection trials cover more profiles than the shared recorder.
     let audio = input_context(&input)?
         .streams()
         .find(|stream| stream.parameters().medium() == media::Type::Audio);
     let audio_index = audio.as_ref().map(|stream| stream.index());
     let audio_time_base = audio.as_ref().map(|stream| stream.time_base());
+    let audio_parameters = audio.as_ref().map(|stream| stream.parameters().clone());
     if audio_mode != AudioMode::None && audio.is_none() {
         return Err("profile_validation_failed");
     }
@@ -924,11 +709,10 @@ fn trial_mux(
         .map_err(|_| "local_capability_unavailable")?;
     let mut converter = if audio_mode == AudioMode::Aac {
         let audio = audio.as_ref().ok_or("profile_validation_failed")?;
-        Some(AudioConverter::new(
-            audio.parameters().clone(),
-            audio.time_base(),
-            &mut output,
-        )?)
+        let converter = AudioConverter::new(audio.parameters(), audio.time_base())?;
+        add_mp4_copy_stream(&mut output, converter.parameters(), converter.time_base())
+            .map_err(|_| "profile_validation_failed")?;
+        Some(converter)
     } else {
         if audio_mode == AudioMode::Copy {
             let audio = audio.as_ref().ok_or("profile_validation_failed")?;
@@ -945,9 +729,6 @@ fn trial_mux(
         .ok_or("profile_validation_failed")?
         .time_base();
     let audio_output_time_base = output.stream(1).map(|stream| stream.time_base());
-    if let Some(converter) = &mut converter {
-        converter.output_time_base = audio_output_time_base.ok_or("profile_validation_failed")?;
-    }
     let mut media_started = None;
     let mut epoch = None;
     let mut video_packets = 0;
@@ -1006,6 +787,15 @@ fn trial_mux(
         observe_timing(&mut signals, &mut clocks[track], dts, pts, track);
         packet.set_pts(Some(pts));
         packet.set_dts(Some(dts));
+        if track == 1 && audio_mode == AudioMode::Copy {
+            let parameters = audio_parameters
+                .as_ref()
+                .ok_or("profile_validation_failed")?;
+            packet.set_duration(
+                copy_packet_duration(&packet, parameters, source_time_base)
+                    .map_err(|_| "profile_validation_failed")?,
+            );
+        }
         // The decoder uses the input clock. Copied packets use the muxer clock,
         // where rounding can merge distinct source ticks into one output tick.
         if track == 0 || converter.is_none() {
@@ -1015,7 +805,13 @@ fn trial_mux(
         if track == 1
             && let Some(converter) = &mut converter
         {
-            converter.packet(&packet, &mut output)?;
+            let converter_clock = converter.time_base();
+            let write = &mut |encoded| {
+                write_trial_audio(encoded, converter_clock, output_time_base, &mut output)?;
+                audio_packets += 1;
+                Ok(())
+            };
+            converter.push(&packet, write)?;
         } else {
             packet.set_stream(track);
             packet
@@ -1029,8 +825,13 @@ fn trial_mux(
         }
     }
     if let Some(converter) = &mut converter {
-        converter.finish(&mut output)?;
-        audio_packets = converter.packets;
+        let clock = converter.time_base();
+        let output_clock = audio_output_time_base.ok_or("profile_validation_failed")?;
+        converter.finish(&mut |encoded| {
+            write_trial_audio(encoded, clock, output_clock, &mut output)?;
+            audio_packets += 1;
+            Ok(())
+        })?;
     }
     if video_packets == 0
         || (audio_mode != AudioMode::None && audio_packets == 0)
@@ -1040,6 +841,19 @@ fn trial_mux(
     }
     finish_mp4(output, &write_failed).map_err(|_| "profile_validation_failed")?;
     Ok((video_packets, audio_packets, signals))
+}
+
+fn write_trial_audio(
+    mut packet: ffmpeg::Packet,
+    clock: Rational,
+    output_clock: Rational,
+    output: &mut format::context::Output,
+) -> Result<()> {
+    packet.set_stream(1);
+    packet.rescale_ts(clock, output_clock);
+    packet
+        .write_interleaved(output)
+        .map_err(|_| "profile_validation_failed")
 }
 
 // Like the compatible CLI, repair DTS before muxing while returning the

@@ -378,7 +378,7 @@ class RTSPStartupPreflight:
                     diagnostics=diagnostics,
                 )
 
-        motion_profile = MotionProfile(input_url=motion_stream.url, ffmpeg_input_args=[])
+        motion_profile = MotionProfile(input_url=motion_stream.url)
 
         if self._validate_session_limits(motion_profile.input_url, recording_profile.input_url):
             diagnostics.session_mode = "dual_stream"
@@ -402,7 +402,7 @@ class RTSPStartupPreflight:
             )
 
         # Session-limited fallback: use one stream URL for both roles.
-        motion_profile = MotionProfile(input_url=recording_profile.input_url, ffmpeg_input_args=[])
+        motion_profile = MotionProfile(input_url=recording_profile.input_url)
         diagnostics.selected_motion_url = recording_profile.input_url
         diagnostics.notes.append("Dual-stream open failed; retrying in single-stream mode")
 
@@ -547,14 +547,12 @@ class RTSPStartupPreflight:
         validation: RecordingValidationResult,
         diagnostics: CameraPreflightDiagnostics,
     ) -> RecordingProfile:
-        if candidate.uses_wallclock_timestamps():
+        if candidate.timestamp_mode == "wallclock":
             return candidate
         if not validation.signals.needs_wallclock_retry():
             return candidate
 
-        wallclock_candidate = candidate.model_copy(
-            update={"ffmpeg_input_args": ["-use_wallclock_as_timestamps", "1"]}
-        )
+        wallclock_candidate = candidate.model_copy(update={"timestamp_mode": "wallclock"})
         diagnostics.negotiation_attempts.append(wallclock_candidate.profile_id())
         wallclock_validation = self._validate_recording_profile(wallclock_candidate)
 
@@ -585,7 +583,7 @@ class RTSPStartupPreflight:
                 timeout_s=self._command_timeout_s,
                 rtsp_url=profile.input_url,
                 audio_mode=profile.audio_mode,
-                timestamp_mode="wallclock" if profile.uses_wallclock_timestamps() else "stream",
+                timestamp_mode=profile.timestamp_mode,
                 output_path=str(target),
                 duration_s=2.0,
             )

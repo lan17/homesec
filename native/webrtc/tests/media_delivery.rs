@@ -1,10 +1,8 @@
-//! Exercise the executable boundary with real RTSP, FFmpeg RTP and encrypted WebRTC.
+//! Exercise the executable boundary with real RTSP and encrypted WebRTC.
 
 #[path = "support/rtsp_camera.rs"]
 mod rtsp_camera;
 use rtsp_camera::{RtspCamera, annex_b_nals};
-#[path = "support/burst_rtp.rs"]
-mod burst_rtp;
 #[path = "support/viewer_startup.rs"]
 mod viewer_startup;
 
@@ -12,11 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -131,7 +126,7 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        // EOF is the real parent-loss boundary and should release FFmpeg too.
+        // EOF is the real parent-loss boundary and releases the camera input.
         self.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -373,64 +368,83 @@ impl Viewer {
     }
 }
 
-fn ffmpeg_args(ready: &Value) -> Vec<String> {
-    let video_port = ready["video_port"].as_u64().unwrap();
-    let audio_port = ready["audio_port"].as_u64().unwrap();
-    [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-re",
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=160x120:rate=10",
-        "-re",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-map",
-        "0:v:0",
-        "-c:v",
-        "libx264",
-        "-threads",
-        "1",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-profile:v",
-        "baseline",
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        "10",
-        "-bf",
-        "0",
-        "-payload_type",
-        "96",
-        "-f",
-        "rtp",
-        &format!("rtp://127.0.0.1:{video_port}?pkt_size=1200"),
-        "-map",
-        "1:a:0",
-        "-c:a",
-        "libopus",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-payload_type",
-        "97",
-        "-f",
-        "rtp",
-        &format!("rtp://127.0.0.1:{audio_port}?pkt_size=1200"),
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+fn start_native_camera(helper: &mut Helper, codec: &'static str, video_codec: &str) -> RtspCamera {
+    let camera = RtspCamera::start(codec);
+    helper.successful_request(json!({"command": "start", "rtsp_url": camera.url,
+        "preview_settings":{"video_codec":video_codec,"audio_enabled":true}}));
+    camera
+}
+
+#[test]
+fn standalone_native_hevc_and_av1_preview_transcode_to_h264() {
+    // Given: A camera sends reordered HEVC or AV1 over RTSP.
+    for fixture in ["H265_CLOCKED", "AV1"] {
+        let camera = RtspCamera::start(fixture);
+        let (mut helper, _) = Helper::start();
+
+        // When: A receive-only viewer joins a standalone native transcode preview.
+        helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+        let mut viewer = Viewer::attach(&mut helper, fixture);
+        progress_until(&mut [&mut viewer], |viewers| viewers[0].has_video());
+
+        // Then: On the browser transport the clip is H.264 and starts at a decodable keyframe.
+        viewer.assert_video_decodes();
+        assert_eq!(camera.count("PLAY"), 1);
+        helper.successful_request(json!({"command": "stop"}));
+    }
+}
+
+#[test]
+fn standalone_native_preview_allows_a_keyframe_after_connection_deadline() {
+    // Given: The RTSP camera responds promptly and continues sending packets
+    // but its first complete IDR arrives later than either transport limit.
+    let camera = RtspCamera::start("DELAYED_IDR");
+    let (mut helper, _) = Helper::start();
+
+    // When: Native conversion starts with the default two-second RTSP budgets.
+    let started = Instant::now();
+    helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":2.0, "io_timeout_s":2.0,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+
+    // Then: A separate first-frame budget allows preview without another RTSP connection.
+    assert!(started.elapsed() > Duration::from_secs(2));
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.successful_request(json!({"command": "stop"}));
+}
+
+#[test]
+fn standalone_native_video_only_preview_skips_audio_setup() {
+    // Given: The camera advertises audio but refuses to set up that track.
+    let camera = RtspCamera::start("AUDIO_SETUP_REFUSED");
+    let (mut helper, _) = Helper::start();
+
+    // When: Native video-only preview opens an independent camera connection.
+    helper.successful_request(json!({"command": "start", "rtsp_url": camera.url,
+        "preview_settings": {"video_codec": "copy", "audio_enabled": false}}));
+
+    // Then: Video starts after a single track setup.
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(camera.count("SETUP"), 1);
+    helper.successful_request(json!({"command": "stop"}));
+}
+
+#[test]
+fn standalone_native_preview_recovers_the_first_untimed_keyframe() {
+    // Given: A camera provides one intact GOP and no initial RTP-Info timestamp.
+    let camera = RtspCamera::start("UNTIMED_INITIAL_IDR");
+    let (mut helper, _) = Helper::start();
+
+    // When: Transcoding starts before the camera's only IDR.
+    helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":2.0, "io_timeout_s":2.0,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+
+    // Then: The following frame supplies the initial clock, so startup never needs another IDR.
+    wait_until(|| helper.successful_request(json!({"command": "status"}))["media_active"] == true);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.successful_request(json!({"command": "stop"}));
 }
 
 fn progress_until(viewers: &mut [&mut Viewer], complete: impl Fn(&[&mut Viewer]) -> bool) {
@@ -475,22 +489,14 @@ fn unconnected_offer(packetization_mode: bool) -> String {
     change.apply().unwrap().0.to_sdp_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn encrypted_media_reaches_two_viewers_and_survives_one_closing() {
-    // Given: The real helper receives H.264 and Opus RTP from a single FFmpeg input.
-    assert!(
-        Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("install ffmpeg to run the WebRTC integration test")
-            .success()
-    );
-    let (mut helper, ready) = Helper::start();
-    let media_port = ready["media_port"].as_u64().unwrap();
-    assert!(media_port > 0);
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ffmpeg_args(&ready)}));
+    // Given: A standalone helper converts a camera's H.264 and AC-3 into browser media.
+    let trap = ffmpeg_trap();
+    let (mut helper, ready) = Helper::start_with(2, 10.0, Some(trap.path()));
+    assert!(ready["media_port"].as_u64().unwrap() > 0);
+    let camera = start_native_camera(&mut helper, "H264_AC3", "h264");
 
     // When: A receive-only peer starts playing, then a second joins over real UDP.
     let mut first = Viewer::attach(&mut helper, "first");
@@ -533,40 +539,15 @@ fn encrypted_media_reaches_two_viewers_and_survives_one_closing() {
     assert_eq!(status["viewer_count"], 0);
     assert_eq!(status["active_session_count"], 0);
     helper.successful_request(json!({"command": "stop"}));
+    assert_eq!(camera.count("PLAY"), 1);
+    assert!(!trap.path().join("ffmpeg.pid").exists());
 }
 
 #[test]
 fn bursty_large_access_units_reach_two_encrypted_viewers_with_audio() {
-    // Given: Real encrypted peers and valid keyframes larger than a UDP socket
-    // buffer, fragmented into the same 1200-byte packets used by FFmpeg.
-    let (mut helper, ready) = Helper::start();
-    let audio_port = ready["audio_port"].as_u64().unwrap();
-    let audio_args = [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-re",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-c:a",
-        "libopus",
-        "-threads",
-        "1",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-payload_type",
-        "97",
-        "-f",
-        "rtp",
-        &format!("rtp://127.0.0.1:{audio_port}?pkt_size=1200"),
-    ]
-    .map(str::to_owned);
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": audio_args}));
+    // Given: A camera transmitting large H.264 access units over RTSP/TCP with audio.
+    let (mut helper, _) = Helper::start();
+    let _camera = start_native_camera(&mut helper, "H264_AAC_BURST", "copy");
     let mut first = Viewer::attach(&mut helper, "large-first");
     let mut second = Viewer::attach(&mut helper, "large-second");
     // Bound the test peers' buffers too, but keep them large enough that this
@@ -576,9 +557,8 @@ fn bursty_large_access_units_reach_two_encrypted_viewers_with_audio() {
             .set_recv_buffer_size(1024 * 1024)
             .unwrap();
     }
-    let video = BurstVideo::start(ready["video_port"].as_u64().unwrap());
 
-    // When: Both viewers join the same bursty loopback source.
+    // When: Both viewers join the same bursty camera input.
     progress_until(&mut [&mut first, &mut second], |viewers| {
         viewers.iter().all(|viewer| viewer.has_media())
     });
@@ -586,8 +566,8 @@ fn bursty_large_access_units_reach_two_encrypted_viewers_with_audio() {
     // Then: Both decrypt complete, decodable access units and receive Opus.
     first.assert_video_decodes();
     second.assert_video_decodes();
-    assert!(first.video_sample.data.len() > 3 * 192 * 1024);
-    assert!(second.video_sample.data.len() > 3 * 192 * 1024);
+    assert!(first.video_sample.data.len() > 192 * 1024);
+    assert!(second.video_sample.data.len() > 192 * 1024);
     assert_eq!(
         helper.successful_request(json!({"command": "status"}))["viewer_count"],
         2
@@ -607,53 +587,14 @@ fn bursty_large_access_units_reach_two_encrypted_viewers_with_audio() {
         helper.successful_request(json!({"command": "status"}))["viewer_count"],
         1
     );
-    drop(video);
     helper.successful_request(json!({"command": "stop"}));
-}
-
-struct BurstVideo {
-    cancel: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl BurstVideo {
-    fn start(port: u64) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let worker = thread::spawn(move || {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let destination = format!("127.0.0.1:{port}").parse().unwrap();
-            let nals = burst_rtp::keyframe();
-            let mut sequence = 1;
-            let mut timestamp = 0_u32;
-            while !worker_cancel.load(Ordering::Acquire) {
-                let next = Instant::now() + Duration::from_millis(100);
-                burst_rtp::send(&socket, destination, &nals, &mut sequence, timestamp);
-                timestamp = timestamp.wrapping_add(9000);
-                thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
-        });
-        Self {
-            cancel,
-            worker: Some(worker),
-        }
-    }
-}
-
-impl Drop for BurstVideo {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
 }
 
 #[test]
 fn malformed_offers_and_negotiation_timeout_release_admission_capacity() {
     // Given: One viewer slot and a short negotiation deadline on a live input.
-    let (mut helper, ready) = Helper::start_with(1, 0.2, None);
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ffmpeg_args(&ready)}));
+    let (mut helper, _) = Helper::start_with(1, 0.2, None);
+    let _camera = start_native_camera(&mut helper, "H264_AAC", "h264");
 
     // When: Malformed or oversized SDP and invalid leases are submitted.
     for (sdp, lease_seconds) in [
@@ -712,8 +653,8 @@ fn malformed_offers_and_negotiation_timeout_release_admission_capacity() {
 #[test]
 fn unsupported_h264_packetization_is_refused_without_affecting_valid_viewers() {
     // Given: A live helper can only send H.264 using STAP-A/FU-A packetization.
-    let (mut helper, ready) = Helper::start();
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ffmpeg_args(&ready)}));
+    let (mut helper, _) = Helper::start();
+    let _camera = start_native_camera(&mut helper, "H264_AAC", "h264");
 
     // When: A receive-only browser offers only H.264 packetization mode 0.
     let reply = helper.request(json!({
@@ -739,8 +680,8 @@ fn unsupported_h264_packetization_is_refused_without_affecting_valid_viewers() {
 #[test]
 fn authorization_expiry_closes_a_connected_peer_without_stopping_the_input() {
     // Given: A connected peer receiving encrypted video and audio.
-    let (mut helper, ready) = Helper::start();
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ffmpeg_args(&ready)}));
+    let (mut helper, _) = Helper::start();
+    let _camera = start_native_camera(&mut helper, "H264_AAC", "h264");
     let mut viewer = Viewer::attach(&mut helper, "expiring");
     progress_until(&mut [&mut viewer], |viewers| viewers[0].has_media());
     assert_eq!(
@@ -773,8 +714,8 @@ fn authorization_expiry_closes_a_connected_peer_without_stopping_the_input() {
 #[test]
 fn duplicate_sending_tracks_are_refused_without_consuming_a_viewer_slot() {
     // Given: One viewer slot on an input supporting one H.264 video and one Opus audio track.
-    let (mut helper, ready) = Helper::start_with(1, 10.0, None);
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ffmpeg_args(&ready)}));
+    let (mut helper, _) = Helper::start_with(1, 10.0, None);
+    let _camera = start_native_camera(&mut helper, "H264_AAC", "h264");
 
     // When: Offers request duplicate sending video or audio tracks in the answer.
     for (video_tracks, audio_tracks) in [(2, 1), (1, 2)] {
@@ -816,15 +757,19 @@ fn duplicate_sending_tracks_are_refused_without_consuming_a_viewer_slot() {
 }
 
 #[test]
-fn failed_ffmpeg_input_refuses_new_sessions() {
-    // Given: FFmpeg starts but exits before producing any video.
+fn failed_native_input_refuses_new_sessions() {
+    // Given: The camera rejects the input request before any video is available.
+    let camera = RtspCamera::start("AUTH_FAILURE");
     let (mut helper, _) = Helper::start();
-    helper.successful_request(json!({
-        "command": "start", "ffmpeg_args": ["-homesec-invalid-option"]
-    }));
 
-    // When: The worker observes the process failure.
-    wait_until(|| helper.successful_request(json!({"command": "status"}))["state"] == "error");
+    // When: The worker attempts to start a typed native input.
+    let start = helper.request(json!({"command":"start", "rtsp_url": camera.url,
+        "preview_settings":{"video_codec":"h264","audio_enabled":true}}));
+    assert_eq!(start["ok"], false);
+    assert_eq!(
+        helper.successful_request(json!({"command":"status"}))["state"],
+        "error"
+    );
 
     // Then: The failed input is inactive and no viewer can negotiate a dead stream.
     let status = helper.successful_request(json!({"command": "status"}));
@@ -839,47 +784,22 @@ fn failed_ffmpeg_input_refuses_new_sessions() {
     helper.successful_request(json!({"command": "stop"}));
 }
 
-#[cfg(unix)]
 #[test]
-fn parent_eof_reaps_the_ffmpeg_process_and_releases_the_media_socket() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Given: A live FFmpeg fixture records its PID at the subprocess boundary.
-    let fixture = tempfile::tempdir().unwrap();
-    let executable = fixture.path().join("ffmpeg");
-    std::fs::write(
-        &executable,
-        "#!/bin/sh\nprintf '%s' \"$$\" > \"$HOMESEC_FFMPEG_PID_FILE\"\nexec sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (mut helper, ready) = Helper::start_with(1, 10.0, Some(fixture.path()));
-    helper.successful_request(json!({"command": "start", "ffmpeg_args": ["fixture"]}));
-    let pid_file = fixture.path().join("ffmpeg.pid");
-    wait_until(|| pid_file.exists() && !std::fs::read_to_string(&pid_file).unwrap().is_empty());
-    let pid = std::fs::read_to_string(pid_file).unwrap();
+fn parent_eof_stops_native_transcoding_and_releases_the_media_socket() {
+    // Given: A standalone native converter is streaming a real RTSP fixture.
+    let (mut helper, ready) = Helper::start();
+    let camera = start_native_camera(&mut helper, "H264_AAC", "h264");
 
     // When: Its parent closes control stdin without sending a stop command.
     helper.stdin.take();
     wait_until(|| helper.child.try_wait().unwrap().is_some());
 
-    // Then: The helper exits successfully, reaps FFmpeg, and releases its UDP port.
+    // Then: The helper exits and releases both its camera input and WebRTC UDP port.
     assert!(helper.child.wait().unwrap().success());
-    assert!(
-        !Command::new("kill")
-            .args(["-0", &pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
+    wait_until(|| camera.count("DISCONNECTED") == 1);
+    assert_eq!(camera.count("TEARDOWN"), 1);
     let media_port = ready["media_port"].as_u64().unwrap();
     assert!(UdpSocket::bind(format!("127.0.0.1:{media_port}")).is_ok());
-    for key in ["video_port", "audio_port"] {
-        let port = ready[key].as_u64().unwrap();
-        assert!(UdpSocket::bind(format!("127.0.0.1:{port}")).is_ok());
-    }
 }
 
 #[cfg(unix)]

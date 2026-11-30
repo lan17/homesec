@@ -1,10 +1,12 @@
-//! Decode native H.264 access units into the existing motion input format.
+//! Decode compressed video into the existing motion input format.
 //!
 //! FFmpeg's filter graph preserves timestamp sampling, bicubic scaling, color
 //! conversion and gray8 rounding. No codec error text or media bytes are logged.
 
+#[cfg(test)]
 use crate::rtp::EncodedFrame;
-use ffmpeg::{Error, Rational, codec, color, filter, format::Pixel, frame::Video};
+use crate::video_decoder::software_video_decoder;
+use ffmpeg::{Error, Rational, codec, color, ffi, filter, format::Pixel, frame::Video};
 use ffmpeg_next as ffmpeg;
 
 const WIDTH: usize = 320;
@@ -37,13 +39,18 @@ struct Preparation {
 
 pub struct GrayDecoder {
     decoder: codec::decoder::Video,
+    hardware_frames: bool,
     preparation: Option<Preparation>,
+    #[cfg(test)]
     previous_timestamp: Option<u32>,
+    #[cfg(test)]
     elapsed_ticks: i64,
     packet_epoch: Option<i64>,
 }
 
 impl GrayDecoder {
+    #[cfg(test)]
+    #[allow(dead_code)] // Used by the standalone decoder parity test target.
     pub fn new() -> Result<Self, &'static str> {
         // FFmpeg diagnostics can contain camera URLs and codec payload details.
         // This worker reports only the stable errors returned below.
@@ -57,32 +64,39 @@ impl GrayDecoder {
             .open_as(codec)
             .and_then(|opened| opened.video())
             .map_err(|_| "motion_decoder_unavailable")?;
-        Ok(Self {
-            decoder,
-            preparation: None,
-            previous_timestamp: None,
-            elapsed_ticks: 0,
-            packet_epoch: None,
-        })
+        Ok(Self::from_decoder(decoder, false))
     }
 
     /// Shared demuxing retains the camera's codec metadata and decode timestamps.
     /// Compressed packets never travel through the prepared grayscale queue.
     pub fn from_parameters(parameters: codec::Parameters) -> Result<Self, &'static str> {
         ffmpeg::init().map_err(|_| "motion_decoder_unavailable")?;
+        let decoder =
+            software_video_decoder(parameters.id()).ok_or("motion_decoder_unavailable")?;
         let mut context = codec::Context::from_parameters(parameters)
             .map_err(|_| "motion_decoder_unavailable")?
             .decoder();
         context.set_packet_time_base((1, 90_000));
         context.set_threading(codec::threading::Config::count(1));
-        let decoder = context.video().map_err(|_| "motion_decoder_unavailable")?;
-        Ok(Self {
+        let decoder = context
+            .open_as(decoder)
+            .and_then(|opened| opened.video())
+            .map_err(|_| "motion_decoder_unavailable")?;
+        Ok(Self::from_decoder(decoder, false))
+    }
+
+    pub fn from_decoder(mut decoder: codec::decoder::Video, hardware_frames: bool) -> Self {
+        decoder.set_packet_time_base((1, 90_000));
+        Self {
             decoder,
+            hardware_frames,
             preparation: None,
+            #[cfg(test)]
             previous_timestamp: None,
+            #[cfg(test)]
             elapsed_ticks: 0,
             packet_epoch: None,
-        })
+        }
     }
 
     pub fn push_packet(
@@ -96,21 +110,25 @@ impl GrayDecoder {
         }
         let mut packet = input.clone();
         packet.rescale_ts(time_base, Rational(1, 90_000));
-        let pts = packet.pts().ok_or("motion_timestamp_invalid")?;
-        let dts = packet.dts().ok_or("motion_timestamp_invalid")?;
-        let epoch = *self.packet_epoch.get_or_insert(dts);
+        let dts = packet.dts();
+        let pts = packet.pts().or(dts).ok_or("motion_timestamp_invalid")?;
+        let epoch = *self.packet_epoch.get_or_insert(dts.unwrap_or(pts));
         packet.set_pts(Some(
             pts.checked_sub(epoch).ok_or("motion_timestamp_invalid")?,
         ));
-        packet.set_dts(Some(
-            dts.checked_sub(epoch).ok_or("motion_timestamp_invalid")?,
-        ));
+        if let Some(dts) = dts {
+            packet.set_dts(Some(
+                dts.checked_sub(epoch).ok_or("motion_timestamp_invalid")?,
+            ));
+        }
         self.decoder
             .send_packet(&packet)
             .map_err(|_| "motion_decode_failed")?;
         self.receive(&mut emit, &mut 0)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)] // Used by the standalone decoder parity test target.
     pub fn push(
         &mut self,
         frame: &EncodedFrame,
@@ -149,6 +167,13 @@ impl GrayDecoder {
         for _ in 0..MAX_DECODED_FRAMES_PER_PUSH {
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
+                    let mut downloaded;
+                    let decoded = if self.hardware_frames {
+                        downloaded = download_frame(&decoded)?;
+                        &mut downloaded
+                    } else {
+                        &mut decoded
+                    };
                     let timestamp = decoded.timestamp().or(decoded.pts());
                     if timestamp.is_none() {
                         return Err("motion_timestamp_invalid");
@@ -179,7 +204,7 @@ impl GrayDecoder {
                         .get("in")
                         .ok_or("motion_prepare_failed")?
                         .source()
-                        .add(&decoded)
+                        .add(decoded)
                         .map_err(|_| "motion_prepare_failed")?;
                     preparation.drain(emit, outputs)?;
                 }
@@ -215,6 +240,22 @@ impl GrayDecoder {
         }
         Ok(())
     }
+}
+
+fn download_frame(input: &Video) -> Result<Video, &'static str> {
+    let mut output = Video::empty();
+    // SAFETY: Both frames own live AVFrame allocations. Transfer requires an
+    // initialized hardware frames context and initializes the output buffers.
+    // Copy the metadata used by the grayscale filter, including timestamps.
+    unsafe {
+        if (*input.as_ptr()).hw_frames_ctx.is_null()
+            || ffi::av_hwframe_transfer_data(output.as_mut_ptr(), input.as_ptr(), 0) < 0
+            || ffi::av_frame_copy_props(output.as_mut_ptr(), input.as_ptr()) < 0
+        {
+            return Err("motion_hardware_transfer_failed");
+        }
+    }
+    Ok(output)
 }
 
 impl Preparation {

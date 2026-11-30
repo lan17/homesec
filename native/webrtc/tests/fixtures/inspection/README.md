@@ -43,5 +43,26 @@ ffmpeg -nostdin -hide_banner -loglevel error \
 The G.711 RTP fixtures publish independent mono A-law/u-law sample bytes at the
 standard 8 kHz PCMA/PCMU RTP clock. Opus uses its 48 kHz RTP clock. Their helper
 cases exercise actual AAC conversion; per-codec copy helper cases cover AAC,
-AC-3, MP2, MP3, and E-AC-3 via MP2T. ALAC retains direct pinned-library copy
-coverage; no unverified ALAC RTP framing is invented.
+AC-3, MP2, MP3, E-AC-3 via MP2T, and ALAC via QuickTime X-QT. The ALAC
+fixture sends the existing MOV sample description in the first RTP packet.
+Its compressed frames exercise both full-size and shorter sample counts.
+
+`he-aac.m4a` is a synthetic 880 Hz tone for the extended AAC recording test.
+On macOS, generate it with the following command.
+
+```bash
+ffmpeg -f lavfi -i sine=frequency=880:sample_rate=48000 -t 0.6 \
+  -c:a aac_at -profile:a 4 -b:a 32k he-aac.m4a
+```
+
+`av1-rtp.bin` stores ten AV1 RTP payloads, each preceded by its big-endian
+two-byte length. The test camera adds RTP sequence numbers and a 90 kHz
+clock. The payloads came from this command with the RTP receiver writing
+the payload of each packet after removing its 12-byte RTP header.
+
+```sh
+ffmpeg -f lavfi -i color=blue:size=160x120:rate=10 -frames:v 10 -an \
+  -c:v libsvtav1 -preset 12 -svtav1-params lp=2 -g 5 -pix_fmt yuv420p \
+  -f rtp -payload_type 101 -rtpflags skip_rtcp -strict experimental \
+  rtp://127.0.0.1:PORT
+```

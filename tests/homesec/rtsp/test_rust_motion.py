@@ -6,9 +6,11 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.recording_profile import MotionProfile
 from homesec.sources.rtsp.rust_motion import build_motion_input
@@ -18,6 +20,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 mode = MODE
 invalid = INVALID
@@ -25,11 +28,12 @@ trace = Path(__file__).with_suffix(".calls")
 pending = None
 url = ""
 consumed = 0
+backend = None
 
 def emit(value):
     print(json.dumps(value), flush=True)
 
-emit({"event": "ready"})
+emit({"event": "ready", "motion_hardware_decode": mode != "older_helper"})
 for line in sys.stdin:
     request = json.loads(line)
     with trace.open("a") as stream:
@@ -38,6 +42,7 @@ for line in sys.stdin:
     reply = {"request_id": request["request_id"], "ok": True}
     if command == "start":
         url = request["rtsp_url"]
+        backend = request.get("backend")
         if mode == "refuse_start":
             reply.update(ok=False, error_code="unsupported_codec")
         else:
@@ -46,10 +51,12 @@ for line in sys.stdin:
         if mode == "pending" or (mode == "restart" and url.endswith("/old")):
             pending = request["request_id"]
             continue
-        if mode == "refuse_read":
+        if mode == "refuse_read" or (mode == "hardware_no_frames" and backend is not None):
             reply.update(ok=False, error_code="decode_failed")
         elif mode == "invalid":
             reply["observation"] = invalid
+        elif mode == "empty_first_chunk" and not consumed:
+            consumed += 1
         elif mode != "empty" and not (mode == "empty_after_first" and consumed):
             consumed += 1
             emit({"event": "frame"})
@@ -134,6 +141,100 @@ def wait_for_command(helper: Path, command: str) -> None:
             return
         time.sleep(0.005)
     pytest.fail(f"synthetic helper did not receive {command}")
+
+
+@pytest.mark.parametrize(
+    ("mode", "waits"),
+    [("success", [120.0]), ("empty_first_chunk", [120.0, 60.0])],
+)
+def test_long_motion_wait_keeps_working_native_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, waits: list[float]
+) -> None:
+    # Given: A caller with a 180-second frame budget and a working native input.
+    helper = helper_script(tmp_path, mode=mode)
+    times = iter((10.0, 130.0))
+    monkeypatch.setattr(
+        "homesec.sources.rtsp.rust_motion.time", SimpleNamespace(monotonic=lambda: next(times))
+    )
+    motion = build_motion_input(
+        pixel_threshold=47,
+        min_changed_pct=30.0,
+        blur_kernel=7,
+        recording_sensitivity_factor=2.0,
+        frame_queue_size=3,
+        rtsp_connect_timeout_s=2.0,
+        rtsp_io_timeout_s=3.0,
+        hwaccel_active=False,
+        helper_path=str(helper),
+        on_frame=lambda: None,
+    )
+
+    # When: It reads motion within the full caller budget.
+    motion.start("rtsp://camera.test/motion")
+    try:
+        observation = motion.read_motion(180.0, 20.0)
+    finally:
+        motion.stop()
+
+    # Then: The same helper returns the observation across bounded waits.
+    assert observation is not None and observation.motion
+    records = trace_requests(helper)
+    assert len({record["pid"] for record in records}) == 1
+    assert [
+        record["request"]["wait_timeout_s"]
+        for record in records
+        if record["request"]["command"] == "read_motion"
+    ] == waits
+
+
+@pytest.mark.parametrize("mode", ["hardware_no_frames", "older_helper"])
+def test_hardware_readiness_failure_reaps_input_and_retries_native_software(
+    tmp_path: Path, mode: str
+) -> None:
+    # Given: A helper that cannot use the selected hardware backend.
+    helper = helper_script(tmp_path, mode=mode)
+    failures: list[bool] = []
+    motion_input = build_motion_input(
+        pixel_threshold=47,
+        min_changed_pct=30.0,
+        blur_kernel=7,
+        recording_sensitivity_factor=2.0,
+        frame_queue_size=3,
+        rtsp_connect_timeout_s=2.0,
+        rtsp_io_timeout_s=3.0,
+        hwaccel_active=True,
+        hwaccel_config=HardwareAccelConfig("vaapi", "/dev/dri/renderD128"),
+        on_hwaccel_failure=lambda: failures.append(True),
+        helper_path=str(helper),
+        on_frame=lambda: None,
+    )
+    url = "rtsp://synthetic-camera/detect"
+
+    # When: The first observation fails on hardware and the source subsequently reconnects.
+    try:
+        motion_input.start(url)
+        first = motion_input.read_motion(0.2, threshold=20.0)
+        motion_input.start(url)
+        second = motion_input.read_motion(0.2, threshold=20.0)
+    finally:
+        motion_input.stop()
+
+    # Then: Software produces both observations and the old helper stops before it starts.
+    assert first is not None and first.motion
+    assert second == first
+    assert failures == [True]
+    trace = [record["request"] for record in trace_requests(helper)]
+    first_commands = ["stop"] if mode == "older_helper" else ["start", "read_motion", "stop"]
+    assert [entry["command"] for entry in trace] == first_commands + [
+        "start",
+        "read_motion",
+        "stop",
+    ] * 2
+    starts = [entry for entry in trace if entry["command"] == "start"]
+    if mode == "hardware_no_frames":
+        assert starts[0]["backend"] == "vaapi"
+        assert starts[0]["device"] == "/dev/dri/renderD128"
+    assert all("backend" not in entry and "device" not in entry for entry in starts[-2:])
 
 
 def selected_input(
@@ -295,33 +396,6 @@ def test_invalid_observation_fails_closed_into_legacy_input(
     ]
 
 
-def test_custom_input_profile_retains_legacy_ffmpeg_semantics(tmp_path: Path) -> None:
-    # Given: A negotiated FFmpeg input workaround the initial native decoder cannot reproduce.
-    helper = helper_script(tmp_path)
-    fallback = LegacyInput()
-    motion_input = selected_input(helper, fallback)
-    profile = MotionProfile(
-        input_url="rtsp://synthetic-camera/detect", ffmpeg_input_args=["-fflags", "+discardcorrupt"]
-    )
-
-    # When: Applying that profile before starting the selected input.
-    try:
-        motion_input.set_motion_profile(profile)
-        motion_input.start(profile.input_url)
-        ready = motion_input.discard_frame(0.5)
-        observation = motion_input.read_motion(0.2, threshold=15.0)
-    finally:
-        motion_input.stop()
-
-    # Then: Profile, readiness discard, and sensitivity remain on the established path.
-    assert ("profile", profile) in fallback.calls
-    assert ("start", profile.input_url) in fallback.calls
-    assert ("discard", 0.5) in fallback.calls
-    assert observation == fallback.observation
-    assert ready
-    assert trace_requests(helper) == []
-
-
 @pytest.mark.parametrize("first_consume", ["read_motion", "discard_frame"])
 def test_established_native_input_empty_read_retains_stall_policy(
     tmp_path: Path, first_consume: str
@@ -436,7 +510,7 @@ def test_stop_cancels_pending_read_without_restarting_legacy(tmp_path: Path) -> 
 
     # When: Stopping while the executable is still awaiting a prepared detection frame.
     with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(motion_input.read_motion, 10.0, 30.0)
+        pending = executor.submit(motion_input.read_motion, 180.0, 30.0)
         wait_for_command(helper, "read_motion")
         motion_input.stop()
         result = pending.result(timeout=2.0)

@@ -74,7 +74,6 @@ from homesec.postgres_support import (
     drop_schema_cascade,
     resolve_test_db_schema,
 )
-from homesec.sources.rtsp.capabilities import get_global_rtsp_timeout_capabilities
 from tests.homesec.mocks import (
     MockFilter,
     MockNotifier,
@@ -104,15 +103,6 @@ def isolated_postgres_schema() -> str:
     finally:
         if created_by_fixture:
             asyncio.run(drop_schema_cascade(dsn, schema))
-
-
-@pytest.fixture(autouse=True)
-def reset_rtsp_timeout_capabilities() -> None:
-    """Reset process-wide RTSP timeout capability cache between tests."""
-    capabilities = get_global_rtsp_timeout_capabilities()
-    capabilities.reset()
-    yield
-    capabilities.reset()
 
 
 @pytest.fixture

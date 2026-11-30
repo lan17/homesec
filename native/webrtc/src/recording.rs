@@ -1,12 +1,14 @@
-//! Compressed H.264/AAC recording through the bundled libavformat MP4 muxer.
+//! Compressed camera video/audio recording to MP4 through pinned libavformat.
 //!
 //! The source owns codec discovery, RTP clock mapping, reconnects, and rotation.
 //! All packet timestamps supplied here refer to one clip epoch. In particular,
 //! callers must preserve distinct presentation/decode timestamps for B-frames.
 //! Codec parameters are immutable for a clip; source parameter changes require
-//! finalizing it before opening another. No decoding or transcoding occurs here.
+//! finalizing it before opening another. Decode is used only to validate
+//! that unfamiliar video formats start with an independently playable picture.
 
-use ffmpeg::{Rational, codec, format, media};
+use crate::video_decoder::software_video_decoder;
+use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
 use h264_reader::rbsp::BitRead;
@@ -19,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
 const IO_BUFFER_BYTES: usize = 32 * 1024;
+const MAX_STREAM_DTS_REGRESSION_MS: i64 = 50;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub struct StreamConfig {
     parameters: codec::Parameters,
     time_base: Rational,
     track: Track,
-    h264: Option<H264Config>,
+    video: Option<VideoConfig>,
 }
 
 impl StreamConfig {
@@ -45,46 +48,86 @@ impl StreamConfig {
         // SAFETY: Parameters owns its allocated AVCodecParameters. This borrow
         // cannot outlive it and no pointer is retained or mutated here.
         let raw = unsafe { &*parameters.as_ptr() };
-        if raw.extradata_size <= 0
-            || raw.extradata_size > MAX_EXTRA_BYTES
-            || raw.extradata.is_null()
-        {
-            return Err("recording_parameters_invalid");
-        }
-        let track = match (parameters.medium(), parameters.id()) {
-            (media::Type::Video, codec::Id::H264)
-                if raw.width > 0 && raw.width <= 8192 && raw.height > 0 && raw.height <= 8192 =>
+        let codec_id = parameters.id();
+        let extra = match raw.extradata_size {
+            0 if parameters.medium() == media::Type::Video
+                && !matches!(codec_id, codec::Id::H264 | codec::Id::HEVC) =>
             {
-                Track::Video
+                &[]
             }
-            (media::Type::Audio, codec::Id::AAC)
-                if raw.sample_rate > 0
-                    && raw.sample_rate <= 192_000
-                    && raw.ch_layout.nb_channels > 0
-                    && raw.ch_layout.nb_channels <= 8 =>
+            // These codecs carry the MP4 configuration in their frame headers.
+            0 if matches!(
+                codec_id,
+                codec::Id::AC3 | codec::Id::EAC3 | codec::Id::MP2 | codec::Id::MP3
+            ) =>
             {
-                Track::Audio
+                &[]
+            }
+            size if (1..=MAX_EXTRA_BYTES).contains(&size) && !raw.extradata.is_null() => {
+                // SAFETY: The size is positive and bounded, and Parameters owns
+                // the non-null allocation for the lifetime of the slice.
+                unsafe { std::slice::from_raw_parts(raw.extradata, size as usize) }
+            }
+            _ => return Err("recording_parameters_invalid"),
+        };
+        let (track, video) = match (parameters.medium(), codec_id) {
+            (media::Type::Video, _) if valid_video_dimensions(raw.width, raw.height) => {
+                let validator = match codec_id {
+                    codec::Id::H264 => VideoConfig::H264(validate_h264(
+                        extra,
+                        raw.width as u32,
+                        raw.height as u32,
+                    )?),
+                    codec::Id::HEVC => {
+                        VideoConfig::Hevc(HevcConfig::new(parameters.clone(), extra)?)
+                    }
+                    _ => VideoConfig::DecodeKeyframe(parameters.clone()),
+                };
+                (Track::Video, Some(validator))
+            }
+            (
+                media::Type::Audio,
+                codec::Id::AAC
+                | codec::Id::AC3
+                | codec::Id::EAC3
+                | codec::Id::ALAC
+                | codec::Id::MP2
+                | codec::Id::MP3,
+            ) if raw.sample_rate > 0
+                && raw.sample_rate <= 192_000
+                && raw.ch_layout.nb_channels > 0
+                && raw.ch_layout.nb_channels <= 8 =>
+            {
+                if codec_id == codec::Id::AAC {
+                    match validate_aac(extra, raw.sample_rate, raw.ch_layout.nb_channels) {
+                        Err(_) if extra.len() > 2 => {
+                            // HE-AAC can describe a different core and output
+                            // rate. The pinned decoder validates the full ASC.
+                            validate_audio_config(&parameters)?;
+                        }
+                        result => result?,
+                    }
+                } else if codec_id == codec::Id::ALAC {
+                    validate_audio_config(&parameters)?;
+                }
+                (Track::Audio, None)
             }
             _ => return Err("unsupported_recording_codec"),
-        };
-        // SAFETY: the positive bounded size and non-null pointer were checked
-        // above. Parameters owns this allocation for the entire borrowed slice.
-        let extra =
-            unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
-        let h264 = match track {
-            Track::Video => Some(validate_h264(extra, raw.width as u32, raw.height as u32)?),
-            Track::Audio => {
-                validate_aac(extra, raw.sample_rate, raw.ch_layout.nb_channels)?;
-                None
-            }
         };
         Ok(Self {
             parameters,
             time_base,
             track,
-            h264,
+            video,
         })
     }
+}
+
+fn validate_audio_config(parameters: &codec::Parameters) -> Result<()> {
+    codec::Context::from_parameters(parameters.clone())
+        .and_then(|context| context.decoder().audio())
+        .map(|_| ())
+        .map_err(|_| "recording_parameters_invalid")
 }
 
 /// RTSP SDP parameter sets can be stale even when the negotiated codec is
@@ -97,12 +140,34 @@ pub fn initial_video_parameters(
     time_base: Rational,
     packet: &ffmpeg::Packet,
 ) -> Result<codec::Parameters> {
-    let config = StreamConfig::copy(parameters.clone(), time_base)?;
-    let h264 = config.h264.ok_or("recording_parameters_invalid")?;
     let data = packet.data().ok_or("recording_packet_invalid")?;
     if data.is_empty() || data.len() > MAX_PACKET_BYTES || !packet.is_key() {
         return Err("recording_packet_invalid");
     }
+    if parameters.id() == codec::Id::HEVC {
+        // RTP supplies Annex B. An in-band complete VPS/SPS/PPS trio supersedes
+        // stale SDP. Container-demuxed length-prefixed hvcC stays intact.
+        if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+            let sets = annex_b_nals(data)?
+                .into_iter()
+                .filter(|nal| matches!(hevc_type(nal), Ok(32..=34)))
+                .collect::<Vec<_>>();
+            if [32, 33, 34]
+                .iter()
+                .all(|kind| sets.iter().any(|nal| hevc_type(nal) == Ok(*kind)))
+            {
+                replace_annex_b_parameters(&mut parameters, &sets)?;
+            }
+        }
+        return Ok(parameters);
+    }
+    if parameters.id() != codec::Id::H264 {
+        return Ok(parameters);
+    }
+    let config = StreamConfig::copy(parameters.clone(), time_base)?;
+    let Some(VideoConfig::H264(h264)) = config.video else {
+        return Err("recording_parameters_invalid");
+    };
     // Container-demuxed AVCC packets retain their existing framing/header.
     // The startup correction applies to RTSP's Annex B access units only.
     if h264.length_bytes.is_some() {
@@ -112,7 +177,7 @@ pub fn initial_video_parameters(
     let nals = annex_b_nals(data)?;
     validate_idr_slices(&nals, true)?;
     let sets = nals
-        .iter()
+        .into_iter()
         .filter(|nal| matches!(nal[0] & 31, 7 | 8))
         .collect::<Vec<_>>();
     if sets.is_empty() {
@@ -121,6 +186,12 @@ pub fn initial_video_parameters(
     if !sets.iter().any(|nal| nal[0] & 31 == 7) || !sets.iter().any(|nal| nal[0] & 31 == 8) {
         return Err("recording_parameters_invalid");
     }
+    replace_annex_b_parameters(&mut parameters, &sets)?;
+    StreamConfig::copy(parameters.clone(), time_base)?;
+    Ok(parameters)
+}
+
+fn replace_annex_b_parameters(parameters: &mut codec::Parameters, sets: &[&[u8]]) -> Result<()> {
     let length = sets.iter().try_fold(0_usize, |length, nal| {
         length
             .checked_add(4 + nal.len())
@@ -149,8 +220,49 @@ pub fn initial_video_parameters(
         raw.extradata = allocation;
         raw.extradata_size = length as i32;
     }
-    StreamConfig::copy(parameters.clone(), time_base)?;
-    Ok(parameters)
+    Ok(())
+}
+
+/// QuickTime RTP gives ALAC packets a timestamp but no duration. ALAC carries
+/// an optional explicit sample count, with a maximum frame length in its atom.
+/// Read the same header as the pinned decoder, including shorter final frames.
+#[cfg_attr(test, allow(dead_code))] // Also included by the camera-input boundary test.
+pub(crate) fn copy_packet_duration(
+    packet: &ffmpeg::Packet,
+    parameters: &codec::Parameters,
+    time_base: Rational,
+) -> Result<i64> {
+    if packet.duration() != 0 || parameters.id() != codec::Id::ALAC {
+        return Ok(packet.duration());
+    }
+    // SAFETY: Parameters owns this descriptor and its extradata allocation.
+    let raw = unsafe { &*parameters.as_ptr() };
+    if raw.extradata_size < 16 || raw.extradata.is_null() || raw.sample_rate <= 0 {
+        return Err("recording_parameters_invalid");
+    }
+    // SAFETY: The pointer is non-null and allocation size covers this prefix.
+    let extra = unsafe { std::slice::from_raw_parts(raw.extradata, 16) };
+    let max_samples = u32::from_be_bytes([extra[12], extra[13], extra[14], extra[15]]);
+    let data = packet.data().ok_or("recording_packet_invalid")?;
+    let &[a, b, c, ..] = data else {
+        return Err("recording_packet_invalid");
+    };
+    if !matches!(a >> 5, 0 | 1 | 3) {
+        return Err("recording_packet_invalid");
+    }
+    let samples = if c & 0x10 != 0 {
+        let &[_, _, _, d, e, f, g, ..] = data else {
+            return Err("recording_packet_invalid");
+        };
+        // Sample count occupies bits 23 through 54 of the compressed frame.
+        ((u64::from_be_bytes([0, a, b, c, d, e, f, g]) >> 1) & u64::from(u32::MAX)) as u32
+    } else {
+        max_samples
+    };
+    if samples == 0 || samples > max_samples || max_samples > 4096 * 4096 {
+        return Err("recording_packet_invalid");
+    }
+    Ok(i64::from(samples).rescale(Rational(1, raw.sample_rate), time_base))
 }
 
 pub struct EncodedPacket<'a> {
@@ -172,7 +284,16 @@ struct Stream {
     source_time_base: Rational,
     output_time_base: Rational,
     previous_dts: Option<i64>,
-    h264: Option<H264Config>,
+    repaired_dts: bool,
+    video: Option<VideoConfig>,
+    discard_leading: bool,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub enum DtsPolicy {
+    Strict,
+    Wallclock,
+    CompatibleStream,
 }
 
 pub struct Mp4Recorder {
@@ -181,6 +302,7 @@ pub struct Mp4Recorder {
     streams: Vec<Stream>,
     file: Option<File>,
     started: bool,
+    dts_policy: DtsPolicy,
     failure: Option<&'static str>,
 }
 
@@ -220,7 +342,9 @@ impl Mp4Recorder {
                 source_time_base: config.time_base,
                 output_time_base: config.time_base,
                 previous_dts: None,
-                h264: config.h264,
+                repaired_dts: false,
+                video: config.video,
+                discard_leading: false,
             });
         }
         // MP4 edit-list offsets use the movie clock, whose default 1000Hz
@@ -244,23 +368,44 @@ impl Mp4Recorder {
             streams,
             file: None,
             started: false,
+            dts_policy: DtsPolicy::Strict,
             failure: None,
         })
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn set_dts_policy(&mut self, policy: DtsPolicy) {
+        self.dts_policy = policy;
+    }
+
     pub fn push(&mut self, input: EncodedPacket<'_>) -> Result<WriteOutcome> {
+        if input.data.len() > MAX_PACKET_BYTES {
+            return Err(*self.failure.get_or_insert("recording_packet_invalid"));
+        }
+        let mut packet = ffmpeg::Packet::copy(input.data);
+        packet.set_pts(Some(input.pts));
+        packet.set_dts(Some(input.dts));
+        packet.set_duration(input.duration);
+        if input.keyframe {
+            packet.set_flags(codec::packet::Flags::KEY);
+        }
+        self.push_packet(input.track, packet)
+    }
+
+    /// Encoded AAC packets retain the encoder's priming information.
+    pub fn push_packet(&mut self, track: Track, packet: ffmpeg::Packet) -> Result<WriteOutcome> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        let result = self.write_packet(input);
+        let result = self.write_packet(track, packet);
         if let Err(error) = result {
             self.failure = Some(error);
         }
         result
     }
 
-    fn write_packet(&mut self, input: EncodedPacket<'_>) -> Result<WriteOutcome> {
-        let index = match input.track {
+    fn write_packet(&mut self, track: Track, mut packet: ffmpeg::Packet) -> Result<WriteOutcome> {
+        let index = match track {
             Track::Video => 0,
             Track::Audio => 1,
         };
@@ -268,43 +413,82 @@ impl Mp4Recorder {
             .streams
             .get_mut(index)
             .ok_or("recording_packet_invalid")?;
-        if input.data.is_empty()
-            || input.data.len() > MAX_PACKET_BYTES
-            || input.duration <= 0
-            || input.pts == i64::MIN
-            || input.dts == i64::MIN
-            || input.pts < input.dts
-        {
+        let data = packet.data().ok_or("recording_packet_invalid")?;
+        let pts = packet.pts().ok_or("recording_packet_invalid")?;
+        let dts = packet.dts().ok_or("recording_packet_invalid")?;
+        if data.is_empty() || data.len() > MAX_PACKET_BYTES || packet.duration() <= 0 || pts < dts {
             return Err("recording_packet_invalid");
         }
-        if let Some(h264) = &stream.h264 {
-            h264.validate_packet(input.data, input.keyframe)?;
+        let keyframe = packet.is_key();
+        if let Some(video) = &stream.video {
+            match video {
+                VideoConfig::H264(config) => config.validate_packet(data, keyframe)?,
+                VideoConfig::Hevc(config) => {
+                    let picture = config.validate_packet(data, keyframe)?;
+                    if !self.started && keyframe {
+                        stream.discard_leading = picture == Some(21);
+                        validate_keyframe(&config.parameters, &packet)?;
+                    } else if stream.discard_leading {
+                        if matches!(picture, Some(8 | 9)) {
+                            // RASL pictures may depend on the GOP before the first CRA.
+                            return Ok(WriteOutcome::WaitingForKeyframe);
+                        }
+                        if !matches!(picture, None | Some(6 | 7)) {
+                            stream.discard_leading = false;
+                        }
+                    }
+                }
+                VideoConfig::DecodeKeyframe(parameters) if !self.started && keyframe => {
+                    validate_keyframe(parameters, &packet)?;
+                }
+                VideoConfig::DecodeKeyframe(_) => {}
+            }
         }
         if !self.started {
-            if input.track != Track::Video || !input.keyframe {
+            if track != Track::Video || !keyframe {
                 return Ok(WriteOutcome::WaitingForKeyframe);
             }
             self.started = true;
         }
-        let mut packet = ffmpeg::Packet::copy(input.data);
-        packet.set_pts(Some(input.pts));
-        packet.set_dts(Some(input.dts));
-        packet.set_duration(input.duration);
         packet.rescale_ts(stream.source_time_base, stream.output_time_base);
         let pts = packet.pts().ok_or("recording_timestamp_invalid")?;
-        let dts = packet.dts().ok_or("recording_timestamp_invalid")?;
-        if pts < dts
-            || packet.duration() < 0
-            || (input.duration > 0 && packet.duration() == 0)
-            || stream.previous_dts.is_some_and(|previous| dts <= previous)
-        {
+        let mut dts = packet.dts().ok_or("recording_timestamp_invalid")?;
+        if pts < dts || packet.duration() <= 0 {
             return Err("recording_timestamp_invalid");
+        }
+        let regression = stream.previous_dts.filter(|previous| dts <= *previous);
+        if let Some(previous) = regression {
+            let corrected_dts = previous
+                .checked_add(1)
+                .ok_or("recording_timestamp_invalid")?;
+            let pts = match self.dts_policy {
+                // Wallclock discovery can produce equal DTS ticks. Match preflight.
+                DtsPolicy::Wallclock => pts.max(corrected_dts),
+                // A second consecutive regression fails even if it is small.
+                DtsPolicy::CompatibleStream if !stream.repaired_dts => {
+                    let limit = MAX_STREAM_DTS_REGRESSION_MS.rescale_with(
+                        (1, 1_000),
+                        stream.output_time_base,
+                        ffmpeg::Rounding::Down,
+                    );
+                    let shift = corrected_dts
+                        .checked_sub(dts)
+                        .filter(|shift| shift - 1 <= limit)
+                        .ok_or("recording_timestamp_invalid")?;
+                    // Move only this packet and preserve its composition offset.
+                    pts.checked_add(shift)
+                        .ok_or("recording_timestamp_invalid")?
+                }
+                DtsPolicy::Strict | DtsPolicy::CompatibleStream => {
+                    return Err("recording_timestamp_invalid");
+                }
+            };
+            dts = corrected_dts;
+            packet.set_dts(Some(dts));
+            packet.set_pts(Some(pts));
         }
         packet.set_position(-1);
         packet.set_stream(index);
-        if input.keyframe {
-            packet.set_flags(codec::packet::Flags::KEY);
-        }
         // MP4 accepts packets in the source's decode order. av_write_frame
         // avoids libavformat's additional interleaving queue: consumers cannot
         // accumulate waiting packets when the other track stalls.
@@ -312,6 +496,7 @@ impl Mp4Recorder {
             .write(&mut self.output)
             .map_err(|_| "recording_write_failed")?;
         stream.previous_dts = Some(dts);
+        stream.repaired_dts = regression.is_some();
         flush_output(&mut self.output)?;
         if self.write_failed.load(Ordering::Acquire) {
             return Err("recording_write_failed");
@@ -453,6 +638,137 @@ fn validate_tracks(video: &StreamConfig, audio: Option<&StreamConfig>) -> Result
         .checked_mul(audio_clock)
         .ok_or("recording_parameters_invalid")?;
     i32::try_from(common).map_err(|_| "recording_parameters_invalid")
+}
+
+fn valid_video_dimensions(width: i32, height: i32) -> bool {
+    (1..=8192).contains(&width) && (1..=8192).contains(&height)
+}
+
+enum VideoConfig {
+    H264(H264Config),
+    Hevc(HevcConfig),
+    DecodeKeyframe(codec::Parameters),
+}
+
+fn validate_keyframe(parameters: &codec::Parameters, packet: &ffmpeg::Packet) -> Result<()> {
+    let decoder = software_video_decoder(parameters.id()).ok_or("unsupported_recording_codec")?;
+    let mut context = codec::Context::from_parameters(parameters.clone())
+        .map_err(|_| "recording_parameters_invalid")?
+        .decoder();
+    context.check(codec::decoder::Check::EXPLODE);
+    context.set_threading(codec::threading::Config::count(1));
+    let mut decoder = context
+        .open_as(decoder)
+        .and_then(|opened| opened.video())
+        .map_err(|_| "unsupported_recording_codec")?;
+    decoder
+        .send_packet(packet)
+        .map_err(|_| "recording_packet_invalid")?;
+    let mut frame = ffmpeg::frame::Video::empty();
+    match decoder.receive_frame(&mut frame) {
+        Ok(()) => {}
+        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+            decoder.send_eof().map_err(|_| "recording_packet_invalid")?;
+            decoder
+                .receive_frame(&mut frame)
+                .map_err(|_| "recording_packet_invalid")?;
+        }
+        Err(_) => return Err("recording_packet_invalid"),
+    }
+    if !valid_video_dimensions(frame.width() as i32, frame.height() as i32) {
+        return Err("recording_packet_invalid");
+    }
+    Ok(())
+}
+
+struct HevcConfig {
+    parameters: codec::Parameters,
+    length_bytes: Option<usize>,
+    parameter_sets: Vec<Vec<u8>>,
+}
+
+impl HevcConfig {
+    fn new(parameters: codec::Parameters, extra: &[u8]) -> Result<Self> {
+        let length_bytes = if extra.first() == Some(&1) {
+            Some(usize::from(*extra.get(21).ok_or("recording_parameters_invalid")? & 3) + 1)
+        } else {
+            None
+        };
+        let nals = if length_bytes.is_some() {
+            hvcc_nals(extra)?
+        } else {
+            annex_b_nals(extra)?
+        };
+        let mut parameter_sets = Vec::new();
+        let mut found = [false; 3];
+        for nal in nals {
+            if let kind @ 32..=34 = hevc_type(nal)? {
+                found[usize::from(kind - 32)] = true;
+                parameter_sets.push(nal.to_vec());
+            }
+        }
+        if !found.into_iter().all(|present| present) {
+            return Err("recording_parameters_invalid");
+        }
+        Ok(Self {
+            parameters,
+            length_bytes,
+            parameter_sets,
+        })
+    }
+
+    fn validate_packet(&self, data: &[u8], keyframe: bool) -> Result<Option<u8>> {
+        let nals = match self.length_bytes {
+            Some(length_bytes) => length_prefixed_nals(data, length_bytes)?,
+            None => annex_b_nals(data)?,
+        };
+        let mut first_picture = None;
+        for nal in nals {
+            let kind = hevc_type(nal)?;
+            match kind {
+                0..=31 if nal[2] & 0x80 != 0 => first_picture = Some(kind),
+                32..=34 if !self.parameter_sets.iter().any(|set| set == nal) => {
+                    return Err("recording_parameters_changed");
+                }
+                _ => {}
+            }
+        }
+        if keyframe && !matches!(first_picture, Some(16..=21)) {
+            return Err("recording_packet_invalid");
+        }
+        Ok(first_picture)
+    }
+}
+
+fn hvcc_nals(extra: &[u8]) -> Result<Vec<&[u8]>> {
+    let header = extra.get(..23).ok_or("recording_parameters_invalid")?;
+    let mut data = &extra[23..];
+    let mut nals = Vec::new();
+    for _ in 0..header[22] {
+        let array = data.get(..3).ok_or("recording_parameters_invalid")?;
+        let count = u16::from_be_bytes([array[1], array[2]]);
+        if usize::from(count) + nals.len() > 1024 {
+            return Err("recording_parameters_invalid");
+        }
+        data = &data[3..];
+        for _ in 0..count {
+            let size = data.get(..2).ok_or("recording_parameters_invalid")?;
+            let size = usize::from(u16::from_be_bytes([size[0], size[1]]));
+            let nal = data
+                .get(2..2 + size)
+                .ok_or("recording_parameters_invalid")?;
+            nals.push(nal);
+            data = &data[2 + size..];
+        }
+    }
+    Ok(nals)
+}
+
+fn hevc_type(nal: &[u8]) -> Result<u8> {
+    if nal.len() < 3 || nal[0] & 0x80 != 0 || nal[1] & 7 == 0 {
+        return Err("recording_packet_invalid");
+    }
+    Ok((nal[0] >> 1) & 63)
 }
 
 struct H264Config {

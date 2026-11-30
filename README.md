@@ -109,9 +109,8 @@ For standard production usage without Docker Compose:
 
 1. **Prerequisites**:
    - Python 3.10+
-   - ffmpeg and ffprobe
    - PostgreSQL (running and accessible, with HomeSec's migrations applied)
-   - For enabled native media features, the separately built helper described in [native setup](docs/webrtc-preview.md#local-development-and-python-installations)
+   - The native helper for RTSP camera and preview execution. [Native setup](docs/webrtc-preview.md#local-development-and-python-installations)
 
 2. **Install**
    ```bash

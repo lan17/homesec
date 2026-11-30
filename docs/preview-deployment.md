@@ -36,10 +36,11 @@ preview:
   recording_policy: allow_during_recording
 ```
 
-HLS uses its own FFmpeg input rather than the shared Rust media input. Concurrent
-preview can consume an extra direct RTSP session to the camera. Camera preflight
-can refuse it when the session budget is insufficient. Use it only if your camera
-tolerates concurrent motion, recording, and preview consumers.
+HLS uses a dedicated Rust worker with the pinned FFmpeg libraries for RTSP input,
+encoding, and MPEG-TS output. Concurrent preview can consume an extra direct RTSP
+session to the camera. Camera preflight can refuse it when the session budget is
+insufficient. Use it only if your camera tolerates concurrent motion, recording,
+and preview consumers.
 
 After editing the configuration file, request a runtime reload through
 `POST /api/v1/runtime/reload` or restart HomeSec. Writing the file alone does not activate the new preview settings;

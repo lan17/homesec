@@ -141,7 +141,8 @@ fn serve_rtsp_camera(
     };
     let partial_idr = codec == "PARTIAL_IDR";
     let multislice = partial_idr || codec == "DAMAGED_IDR";
-    let hevc = codec == "H265_VALID";
+    let hevc = matches!(codec, "H265_VALID" | "H265_CLOCKED");
+    let av1 = codec == "AV1";
     let transport_stream = codec == "MP2T_EAC3";
     let nals = annex_b_nals(if hevc {
         include_bytes!("../fixtures/inspection/hevc.h265")
@@ -184,12 +185,15 @@ fn serve_rtsp_camera(
     let encoding = if codec == "H265" { "H265" } else { "H264" };
     let audio_only = codec == "AUDIO_ONLY";
     let broken_audio = codec == "H264_AAC_BROKEN";
+    let refuse_audio_setup = codec == "AUDIO_SETUP_REFUSED";
     let copied_audio = match codec {
         "H264_AC3" => Some("ac3"),
+        "H264_ALAC" => Some("alac"),
+        "H264_HE_AAC" => Some("he-aac"),
         "H264_MP2" => Some("mp2"),
         "H264_MP3" => Some("mp3"),
         "H264_PCMA" => Some("pcm_alaw"),
-        "H264_PCMU" => Some("pcm_mulaw"),
+        "H264_PCMU" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => Some("pcm_mulaw"),
         "H264_OPUS" => Some("libopus"),
         _ => None,
     };
@@ -198,7 +202,12 @@ fn serve_rtsp_camera(
         Some("pcm_alaw" | "pcm_mulaw") => 8_000,
         _ => 48_000,
     };
-    let audio = codec == "H264_AAC" || audio_only || broken_audio || copied_audio.is_some();
+    let audio = matches!(codec, "H264_AAC" | "H264_AAC_BURST")
+        || audio_only
+        || broken_audio
+        || refuse_audio_setup
+        || copied_audio.is_some();
+    let send_audio = audio && !refuse_audio_setup;
     let mut sdp = format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 101\r\na=rtpmap:101 {encoding}/90000\r\na=fmtp:101 packetization-mode=1;profile-level-id={:02x}{:02x}{:02x};sprop-parameter-sets={},{}\r\na=control:trackID=0\r\n",
         sps[1],
@@ -216,6 +225,9 @@ fn serve_rtsp_camera(
             base64_parameter(pps)
         );
     }
+    if av1 {
+        sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 101\r\na=rtpmap:101 AV1/90000\r\na=control:trackID=0\r\n".into();
+    }
     if transport_stream {
         sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic camera\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 33\r\na=rtpmap:33 MP2T/90000\r\na=control:trackID=0\r\n".into();
     }
@@ -232,6 +244,8 @@ fn serve_rtsp_camera(
     if let Some(audio) = copied_audio {
         sdp.push_str(match audio {
             "ac3" => "m=audio 0 RTP/AVP 102\r\na=rtpmap:102 ac3/48000/2\r\na=control:trackID=1\r\n",
+            "alac" => "m=audio 0 RTP/AVP 102\r\na=rtpmap:102 X-QT/48000/2\r\na=control:trackID=1\r\n",
+            "he-aac" => "m=audio 0 RTP/AVP 102\r\na=rtpmap:102 MPEG4-GENERIC/48000/2\r\na=fmtp:102 streamtype=5;mode=AAC-hbr;config=130856e598;SizeLength=13;IndexLength=3;IndexDeltaLength=3\r\na=control:trackID=1\r\n",
             "pcm_alaw" => {
                 "m=audio 0 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000/1\r\na=control:trackID=1\r\n"
             }
@@ -298,13 +312,13 @@ fn serve_rtsp_camera(
                 }
             }
         }
-        if method == "SETUP" {
-            if request
+        let setup_audio = method == "SETUP"
+            && request
                 .split_whitespace()
                 .nth(1)
-                .unwrap()
-                .ends_with("trackID=1")
-            {
+                .is_some_and(|uri| uri.ends_with("trackID=1"));
+        if method == "SETUP" {
+            if setup_audio {
                 audio_channel = channel;
             } else {
                 video_channel = channel;
@@ -315,10 +329,11 @@ fn serve_rtsp_camera(
             codec,
             "SESSION_LIMIT" | "SESSION_PHRASE" | "SESSION_MAX_CONNECTIONS" | "GENERIC_503"
         ) && method == "SETUP")
+            || (refuse_audio_setup && setup_audio)
             || (codec == "AUTH_FAILURE" && method == "DESCRIBE")
         {
             let status = match codec {
-                "SESSION_LIMIT" => "453 Not Enough Bandwidth",
+                "SESSION_LIMIT" | "AUDIO_SETUP_REFUSED" => "453 Not Enough Bandwidth",
                 "SESSION_PHRASE" => "503 Too Many Sessions",
                 "SESSION_MAX_CONNECTIONS" => "503 MaX NuMbEr Of CoNnEcTiOnS ReAcHeD",
                 "GENERIC_503" => "503 Service Unavailable",
@@ -328,6 +343,9 @@ fn serve_rtsp_camera(
                 format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
             let _ = writer.lock().unwrap().write_all(response.as_bytes());
             continue;
+        }
+        if codec == "SLOW_DESCRIBE" && method == "DESCRIBE" {
+            thread::sleep(Duration::from_millis(800));
         }
         if codec == "STALL" && method == "DESCRIBE" {
             continue;
@@ -342,9 +360,12 @@ fn serve_rtsp_camera(
             }
             "SETUP" => headers.push_str(&format!("Session: fixture;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved={channel}-{}\r\n", channel + 1)),
             "PLAY" => {
-                headers.push_str(&format!("Session: fixture\r\nRange: npt=0.000-\r\nRTP-Info: url={url}/trackID=0;seq=1;rtptime=0"));
-                if audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
-                headers.push_str("\r\n");
+                headers.push_str("Session: fixture\r\nRange: npt=0.000-\r\n");
+                if codec != "UNTIMED_INITIAL_IDR" {
+                    headers.push_str(&format!("RTP-Info: url={url}/trackID=0;seq=1;rtptime=0"));
+                    if send_audio { headers.push_str(&format!(",url={url}/trackID=1;seq=1;rtptime={}", audio_clock / 4)); }
+                    headers.push_str("\r\n");
+                }
             },
             "TEARDOWN" | "GET_PARAMETER" => headers.push_str("Session: fixture\r\n"),
             _ => panic!("Unexpected RTSP method: {method}"),
@@ -374,7 +395,7 @@ fn serve_rtsp_camera(
                     stream_mpegts(writer, stop, video_channel);
                     return;
                 }
-                let audio_worker = if audio {
+                let audio_worker = if send_audio {
                     // Both sender reports share one NTP epoch, while the first
                     // AAC sample deliberately begins 250ms after video time zero.
                     if !sender_report(&writer, video_channel + 1, 0x12345678)
@@ -398,8 +419,16 @@ fn serve_rtsp_camera(
                     while !stop.load(Ordering::Acquire) {
                         thread::sleep(Duration::from_millis(5));
                     }
+                } else if av1 {
+                    stream_av1(writer, Arc::clone(&stop), video_channel);
                 } else if hevc {
-                    stream_h265(writer, Arc::clone(&stop), video_channel, nals);
+                    stream_h265(
+                        writer,
+                        Arc::clone(&stop),
+                        video_channel,
+                        nals,
+                        codec == "H265_CLOCKED",
+                    );
                 } else {
                     stream_h264(
                         writer,
@@ -407,7 +436,7 @@ fn serve_rtsp_camera(
                         video_channel,
                         nals,
                         partial_idr,
-                        stale_pps || changing_preview,
+                        stale_pps || changing_preview || codec == "UNTIMED_INITIAL_IDR",
                         &codec,
                     );
                 }
@@ -443,15 +472,40 @@ fn stream_h264(
             _ => frames.last_mut().unwrap().push(nal),
         }
     }
+    if mode == "H264_AAC_BURST" {
+        // A valid user-data SEI exercises RTP fragmentation without needing a
+        // large encoded fixture or changing the decoded picture.
+        const SEI_SIZE: usize = 192 * 1024;
+        let mut sei = vec![0x06, 5];
+        sei.extend(std::iter::repeat_n(255, SEI_SIZE / 255));
+        sei.push((SEI_SIZE % 255) as u8);
+        sei.extend_from_slice(&[0x55; 16]);
+        sei.resize(sei.len() + SEI_SIZE - 16, 0x41);
+        sei.push(0x80);
+        for frame in &mut frames {
+            if let Some(index) = frame.iter().position(|nal| nal[0] & 31 == 5) {
+                frame.insert(index, sei.clone());
+            }
+        }
+    }
     let mut sequence = if partial_idr { 2_u16 } else { 1_u16 };
-    let mut timestamp = 0_u32;
+    let single_gop = mode == "UNTIMED_INITIAL_IDR";
+    let mut timestamp = if single_gop { 360_000_u32 } else { 0 };
     for (frame_index, frame) in frames.iter().cycle().enumerate() {
-        if stop.load(std::sync::atomic::Ordering::Acquire) {
+        if stop.load(std::sync::atomic::Ordering::Acquire)
+            || (single_gop && frame_index == frames.len())
+        {
             return;
         }
-        if mode == "LATE_CLOSE" && frame_index == 30 {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
-            return;
+        if frame_index == 30 {
+            match mode {
+                "LATE_CLOSE" | "H264_PCMU_LATE_CLOSE" => {
+                    let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                "H264_PCMU_LATE_STALL" => return,
+                _ => {}
+            }
         }
         if mode == "CLOCK_BACKWARDS" && frame_index == 30 {
             timestamp -= 18_000;
@@ -459,11 +513,18 @@ fn stream_h264(
         if mode == "CLOCK_RESET" && frame_index >= 30 {
             timestamp = 0;
         }
+        let packet_timestamp = match (mode, frame_index) {
+            ("CLOCK_REPEATED", 14) => timestamp - 9000,
+            ("CLOCK_REPEATED", 15) => timestamp - 18_000,
+            ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
+            _ => timestamp,
+        };
         let mut payloads = Vec::new();
         let first_slice = frame.iter().position(|nal| nal[0] & 31 == 5);
         for (index, original) in frame.iter().enumerate() {
             let mut nal = original.clone();
-            if mode == "NO_IDR" && nal[0] & 31 == 5 {
+            if (mode == "NO_IDR" || (mode == "DELAYED_IDR" && frame_index < 25)) && nal[0] & 31 == 5
+            {
                 continue;
             }
             if mode == "LEVEL_CHANGE" && frame_index >= 30 && nal[0] & 31 == 7 {
@@ -497,7 +558,7 @@ fn stream_h264(
                 101 | if index + 1 == payloads.len() { 0x80 } else { 0 },
             ];
             packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend_from_slice(&timestamp.to_be_bytes());
+            packet.extend_from_slice(&packet_timestamp.to_be_bytes());
             packet.extend_from_slice(&0x12345678_u32.to_be_bytes());
             packet.extend_from_slice(payload);
             let mut interleaved = vec![b'$', channel];
@@ -583,11 +644,46 @@ fn stream_aac(
     }
 }
 
+fn stream_av1(
+    writer: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    channel: u8,
+) {
+    let fixture = include_bytes!("../fixtures/inspection/av1-rtp.bin");
+    let mut remaining = fixture.as_slice();
+    let mut frames = Vec::new();
+    while let Some((length, payload)) = remaining.split_first_chunk::<2>() {
+        let (frame, tail) = payload.split_at(usize::from(u16::from_be_bytes(*length)));
+        frames.push(frame);
+        remaining = tail;
+    }
+    assert!(remaining.is_empty());
+    let mut sequence = 1_u16;
+    let mut timestamp = 0_u32;
+    for frame in frames.into_iter().cycle() {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut packet = vec![0x80, 0x80 | 101];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&0x12345678_u32.to_be_bytes());
+        packet.extend_from_slice(frame);
+        if !write_interleaved(&writer, channel, &packet) {
+            return;
+        }
+        sequence = sequence.wrapping_add(1);
+        timestamp = timestamp.wrapping_add(9_000);
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn stream_h265(
     writer: std::sync::Arc<std::sync::Mutex<std::net::TcpStream>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     nals: Vec<Vec<u8>>,
+    clocked: bool,
 ) {
     let mut frames = Vec::<Vec<Vec<u8>>>::new();
     for nal in nals {
@@ -600,12 +696,20 @@ fn stream_h265(
         }
         frames.last_mut().unwrap().push(nal);
     }
+    let schedule = clocked.then(|| hevc_presentation_times(frames.len()));
     let mut sequence = 1_u16;
-    let mut timestamp = 0_u32;
-    for frame in frames.iter().cycle() {
+    for (frame_index, frame) in frames.iter().cycle().enumerate() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        let timestamp = schedule.as_ref().map_or_else(
+            || (frame_index as u32).wrapping_mul(7500),
+            |(timestamps, period)| {
+                ((frame_index / frames.len()) as u32)
+                    .wrapping_mul(*period)
+                    .wrapping_add(timestamps[frame_index % frames.len()])
+            },
+        );
         let mut payloads = Vec::new();
         for nal in frame {
             if nal.len() <= 1000 {
@@ -639,9 +743,32 @@ fn stream_h265(
             }
             sequence = sequence.wrapping_add(1);
         }
-        timestamp = timestamp.wrapping_add(7500);
         thread::sleep(Duration::from_millis(83));
     }
+}
+
+fn hevc_presentation_times(packet_count: usize) -> (Vec<u32>, u32) {
+    use ffmpeg_next::{self as ffmpeg, Rational, Rescale, media};
+    ffmpeg::init().unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/inspection/hevc-aac.mp4");
+    let mut source = ffmpeg::format::input(&path).unwrap();
+    let video = source.streams().best(media::Type::Video).unwrap();
+    let index = video.index();
+    let time_base = video.time_base();
+    let mut period = 0;
+    let timestamps: Vec<_> = source
+        .packets()
+        .filter(|(stream, _)| stream.index() == index)
+        .map(|(_, packet)| {
+            let pts = packet.pts().unwrap();
+            let end = (pts + packet.duration()).rescale(time_base, Rational(1, 90_000));
+            period = period.max(u32::try_from(end).unwrap());
+            u32::try_from(pts.rescale(time_base, Rational(1, 90_000))).unwrap()
+        })
+        .collect();
+    assert_eq!(timestamps.len(), packet_count);
+    (timestamps, period)
 }
 
 /// Complete AC-3 frames (RFC 4184) and MPEG audio frames (RFC 2250).
@@ -657,11 +784,39 @@ fn stream_copy_audio(
         "pcm_alaw" | "pcm_mulaw" => 8_000,
         _ => 48_000,
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "tests/fixtures/inspection/h264-{codec}.{}",
-        if codec == "libopus" { "mp4" } else { "mov" }
-    ));
+    let fixture = match codec {
+        "he-aac" => "he-aac.m4a".to_owned(),
+        "libopus" => "h264-libopus.mp4".to_owned(),
+        _ => format!("h264-{codec}.mov"),
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/inspection")
+        .join(fixture);
     let mut input = ffmpeg_next::format::input(&path).unwrap();
+    let description = (codec == "alac").then(|| {
+        let source = std::fs::read(&path).unwrap();
+        let tag = source.windows(4).position(|tag| tag == b"alac").unwrap();
+        let size = u32::from_be_bytes(source[tag - 4..tag].try_into().unwrap()) as usize;
+        let entry = &source[tag - 4..tag - 4 + size];
+        let cookie = entry
+            .windows(8)
+            .position(|atom| atom == b"\0\0\0$alac")
+            .unwrap();
+        let mut sample = entry[..36].to_vec();
+        sample[16..18].fill(0);
+        sample.extend_from_slice(&entry[cookie..cookie + 36]);
+        let size = u32::try_from(sample.len()).unwrap().to_be_bytes();
+        sample[..4].copy_from_slice(&size);
+        let mut description = vec![0x0f, 0, 0, 0, 0x30, 0];
+        description.extend_from_slice(&u16::try_from(16 + sample.len()).unwrap().to_be_bytes());
+        description.extend_from_slice(b"soun");
+        description.extend_from_slice(&(clock as u32).to_be_bytes());
+        description.extend_from_slice(&u16::try_from(sample.len()).unwrap().to_be_bytes());
+        description.extend_from_slice(b"sd");
+        description.extend_from_slice(&sample);
+        description.resize(description.len().next_multiple_of(4), 0);
+        description
+    });
     let packets = input
         .packets()
         .filter_map(|(stream, packet)| {
@@ -705,7 +860,18 @@ fn stream_copy_audio(
         // FT=0, one complete frame.
         else if matches!(codec, "mp2" | "mp3") {
             packet.extend_from_slice(&[0; 4]);
-        } // MBZ and zero fragment offset.
+        } else if codec == "he-aac" {
+            assert!(access_unit.len() < 8192);
+            packet.extend_from_slice(&16_u16.to_be_bytes());
+            packet.extend_from_slice(&((access_unit.len() as u16) << 3).to_be_bytes());
+        }
+        if let Some(description) = &description {
+            if sequence == 1 {
+                packet.extend_from_slice(description);
+            } else {
+                packet.extend_from_slice(&[0x0e, 0, 0, 0]);
+            }
+        }
         packet.extend_from_slice(access_unit);
         if !write_interleaved(&writer, channel, &packet) {
             return;

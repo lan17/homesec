@@ -2,11 +2,13 @@
 
 #[path = "../src/recording.rs"]
 mod recording;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
 
 use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
-use recording::{EncodedPacket, Mp4Recorder, StreamConfig, Track, WriteOutcome};
+use recording::{DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, WriteOutcome};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -138,6 +140,111 @@ fn copied_audio_video_and_b_frame_timing_match_the_input() {
 }
 
 #[test]
+fn alac_copy_preserves_lossless_audio_and_timing() {
+    // Given: A local synthetic camera fixture provides the ALAC sample description.
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inspection/h264-alac.mov");
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("alac.mp4");
+    let (video, audio, packets) = media(&source);
+    // When: The recorder copies and finalizes both tracks.
+    let mut recorder = Mp4Recorder::create(&target, video, Some(audio)).unwrap();
+    for packet in &packets {
+        recorder.push(packet.borrowed()).unwrap();
+    }
+    recorder.finish().unwrap();
+    // Then: The selected track still decodes to the same lossless samples.
+    let input = ffmpeg::format::input(&target).unwrap();
+    let audio = input.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    assert_eq!(audio.parameters().id(), ffmpeg::codec::Id::ALAC);
+    assert_decode_matches(&target, &source, true);
+    assert_decode_matches(&target, &source, false);
+}
+
+#[test]
+fn alac_rtp_duration_matches_both_full_and_variable_frames() {
+    // Given: Actual ALAC frames have published durations in the file fixture.
+    ffmpeg::init().unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inspection/h264-alac.mov");
+    let mut input = ffmpeg::format::input(&fixture).unwrap();
+    let audio = input.streams().best(ffmpeg::media::Type::Audio).unwrap();
+    let (index, parameters, clock) = (audio.index(), audio.parameters().clone(), audio.time_base());
+    let mut observed = std::collections::HashSet::new();
+    // When: An RTP-style packet lacks duration, infer it from its ALAC header.
+    for (_, mut packet) in input
+        .packets()
+        .filter(|(stream, _)| stream.index() == index)
+    {
+        let expected = packet.duration();
+        packet.set_duration(0);
+        let inferred = recording::copy_packet_duration(&packet, &parameters, clock).unwrap();
+        // Then: Both a full packet and a shorter packet keep their exact length.
+        assert_eq!(inferred, expected);
+        observed.insert(inferred);
+    }
+    assert!(observed.len() >= 2);
+}
+
+#[test]
+fn other_mp4_video_copy_codecs_require_an_independently_decodable_start() {
+    // Given: Actual MPEG-4 and MJPEG streams whose first keyframe can be decoded.
+    ffmpeg::init().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for fixture in ["mpeg4.mov", "mjpeg.mov"] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/inspection")
+            .join(fixture);
+        let mut input = ffmpeg::format::input(&source).unwrap();
+        let video = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let parameters = video.parameters().clone();
+        let clock = video.time_base();
+        let packets = input
+            .packets()
+            .filter(|(stream, _)| stream.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|(_, packet)| packet)
+            .collect::<Vec<_>>();
+        let target = directory.path().join(fixture).with_extension("mp4");
+        // When: The recorder keeps the encoded stream in its original codec.
+        let mut recorder = Mp4Recorder::create(
+            &target,
+            StreamConfig::copy(parameters.clone(), clock).unwrap(),
+            None,
+        )
+        .unwrap();
+        for packet in &packets {
+            recorder.push_packet(Track::Video, packet.clone()).unwrap();
+        }
+        recorder.finish().unwrap();
+        // Then: The independent decoder plays the result and rejects a forged
+        // keyframe before a failing clip can be finalized.
+        assert_decode_matches(&target, &source, false);
+        let failed = directory
+            .path()
+            .join("failed")
+            .join(fixture)
+            .with_extension("mp4");
+        std::fs::create_dir_all(failed.parent().unwrap()).unwrap();
+        let mut recorder = Mp4Recorder::create(
+            &failed,
+            StreamConfig::copy(parameters, clock).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut malformed = ffmpeg::Packet::copy(&[1, 2, 3]);
+        malformed.set_pts(Some(0));
+        malformed.set_dts(Some(0));
+        malformed.set_duration(1);
+        malformed.set_flags(ffmpeg::codec::packet::Flags::KEY);
+        assert_eq!(
+            recorder.push_packet(Track::Video, malformed),
+            Err("recording_packet_invalid")
+        );
+        assert_eq!(recorder.finish(), Err("recording_packet_invalid"));
+    }
+}
+
+#[test]
 fn video_only_clips_finalize_independently_for_rotation() {
     // Given: Recording policy chooses video-only and owns two independent output paths.
     let directory = tempfile::tempdir().unwrap();
@@ -216,6 +323,81 @@ fn regressing_decode_timestamps_fail_the_clip_with_a_stable_reason() {
     );
     // Then: Finalization cannot report the failed clip as complete.
     assert_eq!(recorder.finish(), Err("recording_timestamp_invalid"));
+}
+
+#[test]
+fn isolated_small_dts_regression_preserves_audio_and_video_composition_offsets() {
+    // Given: A stream-clock recording copies H.264 B-frames and AAC.
+    let (video, audio, mut packets) = media(&fixture());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("repaired.mp4");
+    let mut recorder = Mp4Recorder::create(&path, video, Some(audio)).unwrap();
+    recorder.set_dts_policy(DtsPolicy::CompatibleStream);
+    let indices: Vec<_> = packets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, packet)| (packet.track == Track::Video).then_some(index))
+        .collect();
+    let (previous, late) = (indices[3], indices[4]);
+    let previous_dts = packets[previous].dts;
+    let composition = packets[late].pts - packets[late].dts;
+    assert!(composition > 0);
+
+    // When: One B-frame's decode clock arrives 25 ms behind its predecessor.
+    packets[late].dts = previous_dts - packets[late].duration / 4;
+    packets[late].pts = packets[late].dts + composition;
+    for packet in &packets {
+        assert_eq!(recorder.push(packet.borrowed()), Ok(WriteOutcome::Written));
+    }
+    recorder.finish().unwrap();
+
+    // Then: Only the late packet moves, carrying its exact PTS/DTS difference.
+    packets[late].dts = previous_dts + 1;
+    packets[late].pts = packets[late].dts + composition;
+    let (_, _, copied) = media(&path);
+    assert_eq!(packets.len(), copied.len());
+    for track in [Track::Video, Track::Audio] {
+        let actual = copied.iter().filter(|packet| packet.track == track);
+        let expected = packets.iter().filter(|packet| packet.track == track);
+        for (actual, expected) in actual.zip(expected) {
+            assert_eq!(actual.data, expected.data);
+            assert_eq!(actual.dts, expected.dts);
+            assert_eq!(actual.pts, expected.pts);
+        }
+    }
+    assert_decode_matches(&path, &fixture(), true);
+    assert_decode_matches(&path, &fixture(), false);
+}
+
+#[test]
+fn compatible_clock_rejects_large_or_consecutive_regressions() {
+    for large in [true, false] {
+        // Given: A compatible recorder has accepted its first video sample.
+        let (video, _, packets) = media(&fixture());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        let mut recorder = Mp4Recorder::create(&path, video, None).unwrap();
+        recorder.set_dts_policy(DtsPolicy::CompatibleStream);
+        let first = packets
+            .iter()
+            .find(|packet| packet.track == Track::Video)
+            .unwrap();
+        recorder.push(first.borrowed()).unwrap();
+
+        // When: The clock jumps back a second or repeats again after one correction.
+        let mut regressing = first.borrowed();
+        if large {
+            regressing.dts -= first.duration * 10;
+            regressing.pts -= first.duration * 10;
+        } else {
+            assert_eq!(recorder.push(first.borrowed()), Ok(WriteOutcome::Written));
+        }
+        let result = recorder.push(regressing);
+
+        // Then: An invalid clock still prevents the clip from finalizing.
+        assert_eq!(result, Err("recording_timestamp_invalid"));
+        assert_eq!(recorder.finish(), Err("recording_timestamp_invalid"));
+    }
 }
 
 #[test]

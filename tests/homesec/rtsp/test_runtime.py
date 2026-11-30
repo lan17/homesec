@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,7 +29,6 @@ from homesec.models.talk import (
 )
 from homesec.sources.rtsp.core import RTSPRunState, RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
-from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup
 from homesec.sources.rtsp.live_publisher import (
@@ -45,7 +42,7 @@ from homesec.sources.rtsp.preflight import (
     CameraPreflightOutcome,
     PreflightError,
 )
-from homesec.sources.rtsp.recorder import FfmpegRecorder, RecordingHandle
+from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import MotionProfile, build_default_recording_profile
 from homesec.sources.rtsp.talk.errors import RTSPAuthenticationError
 from homesec.sources.rtsp.talk.manager import TalkManagerError
@@ -1873,60 +1870,6 @@ def test_detect_fallback_activates_after_recording_stops(tmp_path: Path) -> None
     assert source._motion_rtsp_url == source.rtsp_url
 
 
-def test_frame_pipeline_retries_without_timeouts_when_unsupported(tmp_path: Path) -> None:
-    """Frame pipeline should retry without timeout options when unsupported."""
-    # Given: a frame pipeline with timeouts enabled
-    clock = FakeClock()
-    pipeline = FfmpegFramePipeline(
-        output_dir=tmp_path,
-        frame_queue_size=5,
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        ffmpeg_flags=[],
-        motion_profile=MotionProfile(input_url="rtsp://host/stream"),
-        hwaccel_config=HardwareAccelConfig(hwaccel=None),
-        hwaccel_failed=True,
-        on_frame=lambda: None,
-        clock=clock,
-    )
-
-    attempts: list[list[str]] = []
-
-    class FakeProc:
-        def __init__(self, returncode: int | None) -> None:
-            self.returncode = returncode
-
-        def poll(self) -> int | None:
-            return self.returncode
-
-    def fake_popen(  # type: ignore[no-untyped-def]
-        cmd: list[str],
-        stdout=None,
-        stderr=None,
-        bufsize=None,
-        **kwargs: object,
-    ):
-        assert kwargs.get("start_new_session") is True
-        attempts.append(cmd)
-        if len(attempts) == 1:
-            if stderr is not None:
-                stderr.write("Option rw_timeout not found.\n")
-                stderr.flush()
-            return FakeProc(returncode=1)
-        return FakeProc(returncode=None)
-
-    # When: starting the frame pipeline
-    with patch("homesec.sources.rtsp.frame_pipeline.subprocess.Popen", side_effect=fake_popen):
-        proc, stderr_handle, _width, _height = pipeline._get_frame_pipe("rtsp://host/stream")
-
-    # Then: it retries without timeout options and succeeds
-    assert proc.poll() is None
-    assert len(attempts) == 2
-    assert "-rw_timeout" in attempts[0]
-    assert "-rw_timeout" not in attempts[1]
-    stderr_handle.close()
-
-
 def test_recording_threshold_is_more_sensitive(tmp_path: Path) -> None:
     """Recording threshold should be lower than idle threshold."""
     # Given: a source with a 2x recording sensitivity factor
@@ -2118,37 +2061,6 @@ def test_recording_finalization_exception_refuses_clip_handoff(tmp_path: Path) -
     assert recorder.calls == ["start", "stop", "start"]
 
 
-def test_ffmpeg_recorder_retains_subprocess_stop_contract(tmp_path: Path) -> None:
-    # Given: a live subprocess owned by the legacy recorder
-    recorder = FfmpegRecorder(
-        rtsp_url="rtsp://host/stream",
-        ffmpeg_flags=[],
-        rtsp_connect_timeout_s=1.0,
-        rtsp_io_timeout_s=1.0,
-        clock=FakeClock(),
-    )
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    handle: RecordingHandle = process
-    try:
-        # When: the recorder checks and stops it through the generalized handle boundary
-        assert recorder.is_alive(handle)
-        outcome = recorder.stop(handle, tmp_path / "clip.mp4")
-
-        # Then: legacy stopping reaps its process and preserves the None finalization result
-        assert outcome is None
-        assert not recorder.is_alive(handle)
-        assert handle.returncode is not None
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=2)
-
-
 def test_stall_grace_applies_while_recording(tmp_path: Path) -> None:
     """Recording should enter stall grace window when frames are missing."""
     # Given: an active recording with recent motion
@@ -2226,101 +2138,6 @@ def test_recording_start_backoff_throttles_retries(tmp_path: Path) -> None:
 
     # Then: another attempt is made (still failing)
     assert recorder.start_calls == 2
-
-
-def test_recording_retries_without_timeouts_when_unsupported(tmp_path: Path) -> None:
-    """Recording should retry without timeout flags when ffmpeg rejects them."""
-    # Given: a recorder and a fake ffmpeg that rejects timeout flags
-    clock = FakeClock()
-    recorder = FfmpegRecorder(
-        rtsp_url="rtsp://host/stream",
-        ffmpeg_flags=[],
-        rtsp_connect_timeout_s=1.0,
-        rtsp_io_timeout_s=1.0,
-        clock=clock,
-    )
-    output_file = tmp_path / "clip.mp4"
-    stderr_log = tmp_path / "clip.log"
-    calls: list[list[str]] = []
-
-    class DummyPopen:
-        def __init__(self, returncode: int | None) -> None:
-            self._returncode = returncode
-            self.returncode = returncode
-            self.pid = 1234
-
-        def poll(self) -> int | None:
-            return self._returncode
-
-    def fake_popen(cmd: list[str], **kwargs: object) -> DummyPopen:
-        assert kwargs.get("start_new_session") is True
-        calls.append(list(cmd))
-        stderr = kwargs.get("stderr")
-        if "-rw_timeout" in cmd or "-stimeout" in cmd:
-            if hasattr(stderr, "write"):
-                stderr.write("Option rw_timeout not found.\n")
-                stderr.flush()
-            return DummyPopen(returncode=1)
-        return DummyPopen(returncode=None)
-
-    # When: starting a recording
-    with patch("homesec.sources.rtsp.recorder.subprocess.Popen", side_effect=fake_popen):
-        proc = recorder.start(output_file, stderr_log)
-
-    # Then: fallback removes timeout flags and succeeds
-    assert proc is not None
-    assert len(calls) == 2
-    assert "-rw_timeout" in calls[0] or "-stimeout" in calls[0]
-    assert "-rw_timeout" not in calls[1]
-
-
-def test_recording_disables_timeout_flags_after_first_unsupported(tmp_path: Path) -> None:
-    """Recording should stop trying timeout flags after unsupported detection."""
-    # Given: a recorder whose ffmpeg rejects timeout flags
-    clock = FakeClock()
-    recorder = FfmpegRecorder(
-        rtsp_url="rtsp://host/stream",
-        ffmpeg_flags=[],
-        rtsp_connect_timeout_s=1.0,
-        rtsp_io_timeout_s=1.0,
-        clock=clock,
-    )
-    output_file = tmp_path / "clip.mp4"
-    stderr_log = tmp_path / "clip.log"
-    calls: list[list[str]] = []
-
-    class DummyPopen:
-        def __init__(self, returncode: int | None) -> None:
-            self._returncode = returncode
-            self.returncode = returncode
-            self.pid = 1234
-
-        def poll(self) -> int | None:
-            return self._returncode
-
-    def fake_popen(cmd: list[str], **kwargs: object) -> DummyPopen:
-        assert kwargs.get("start_new_session") is True
-        calls.append(list(cmd))
-        stderr = kwargs.get("stderr")
-        if "-rw_timeout" in cmd or "-stimeout" in cmd:
-            if hasattr(stderr, "write"):
-                stderr.write("Unrecognized option 'stimeout'.\n")
-                stderr.flush()
-            return DummyPopen(returncode=1)
-        return DummyPopen(returncode=None)
-
-    # When: starting recordings twice
-    with patch("homesec.sources.rtsp.recorder.subprocess.Popen", side_effect=fake_popen):
-        _ = recorder.start(output_file, stderr_log)
-        _ = recorder.start(output_file, stderr_log)
-
-    # Then: second start skips timeout-option attempt
-    assert len(calls) == 3
-    assert "-rw_timeout" in calls[0] or "-stimeout" in calls[0]
-    assert "-rw_timeout" not in calls[1]
-    assert "-stimeout" not in calls[1]
-    assert "-rw_timeout" not in calls[2]
-    assert "-stimeout" not in calls[2]
 
 
 def test_recovery_metadata_uses_selected_native_helper(tmp_path: Path) -> None:

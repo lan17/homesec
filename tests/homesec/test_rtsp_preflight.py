@@ -689,7 +689,7 @@ def test_preflight_enables_wallclock_timestamps_when_baseline_is_unstable(
     )
 
     def _validate_profile(profile: RecordingProfile) -> RecordingValidationResult:
-        if profile.uses_wallclock_timestamps():
+        if profile.timestamp_mode == "wallclock":
             return RecordingValidationResult(
                 ok=True,
                 signals=RecordingValidationSignals(
@@ -719,7 +719,7 @@ def test_preflight_enables_wallclock_timestamps_when_baseline_is_unstable(
 
     # Then: wallclock timestamps are enabled for recording
     assert not isinstance(outcome, PreflightError)
-    assert outcome.recording_profile.uses_wallclock_timestamps()
+    assert outcome.recording_profile.timestamp_mode == "wallclock"
     assert outcome.diagnostics.selected_recording_profile == "mp4:v=copy:a=copy:ts=wallclock"
     assert "mp4:v=copy:a=copy:ts=wallclock" in outcome.diagnostics.negotiation_attempts
 
@@ -978,7 +978,9 @@ def test_native_timestamp_retry_retains_only_the_more_stable_success(
     )
     # Then: only a successful strictly better retry changes timestamp mode
     assert not isinstance(outcome, PreflightError)
-    assert outcome.recording_profile.uses_wallclock_timestamps() == (retry == "better")
+    assert outcome.recording_profile.timestamp_mode == (
+        "wallclock" if retry == "better" else "stream"
+    )
     assert [
         request["timestamp_mode"]
         for request in inspection_requests(tmp_path)

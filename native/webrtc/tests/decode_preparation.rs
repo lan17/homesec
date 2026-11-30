@@ -4,6 +4,8 @@
 mod decode;
 #[path = "support/ffmpeg_reference.rs"]
 mod ffmpeg_reference;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
 
 mod rtp {
     use std::sync::Arc;

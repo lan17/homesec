@@ -50,6 +50,7 @@ PNPM ?= pnpm
 WEBRTC_MANIFEST := native/webrtc/Cargo.toml
 CLIP_PREPARATION_MANIFEST := native/clip_preparation/Cargo.toml
 NATIVE_BUILD := $(PYTHON) native/webrtc/build_native.py $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
+CAMERA_BUILD_WITH_TOOLS := $(UV_RUN) --isolated --only-group native-build -- $(NATIVE_BUILD)
 PREPARATION_BUILD := $(UV_RUN) --isolated --only-group native-build -- $(PYTHON) native/webrtc/build_native.py --profile preparation $(if $(FFMPEG_JOBS),--jobs $(FFMPEG_JOBS)) --
 WEBRTC_RELEASE_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),$(CURDIR)/native/webrtc/target)/release
 
@@ -100,11 +101,7 @@ dev-setup:
 	@$(PYTHON) --version >/dev/null || { echo "Python 3 is required to build bundled native libraries."; exit 1; }
 	uv sync --locked
 	$(UV_RUN) python -c 'from homesec import _native_media'
-ifeq ($(shell uname -s),Linux)
-	$(MAKE) rust-build NATIVE_BUILD="$(UV_RUN) --isolated --only-group native-build -- $(NATIVE_BUILD)"
-else
-	$(MAKE) rust-build
-endif
+	$(MAKE) rust-build NATIVE_BUILD="$(CAMERA_BUILD_WITH_TOOLS)"
 	$(MAKE) ui-install
 	$(MAKE) ui-build
 	@echo "Developer setup complete. WebRTC helper: $(WEBRTC_RELEASE_DIR)/homesec-webrtc"
@@ -144,8 +141,8 @@ rust-build:
 
 rust-check: rust-clip-check
 	$(CARGO) fmt --manifest-path $(WEBRTC_MANIFEST) --all -- --check
-	$(NATIVE_BUILD) $(CARGO) clippy --manifest-path $(WEBRTC_MANIFEST) --all-targets --locked -- -D warnings
-	$(NATIVE_BUILD) $(CARGO) test --manifest-path $(WEBRTC_MANIFEST) --locked
+	$(CAMERA_BUILD_WITH_TOOLS) $(CARGO) clippy --manifest-path $(WEBRTC_MANIFEST) --all-targets --locked -- -D warnings
+	$(CAMERA_BUILD_WITH_TOOLS) $(CARGO) test --manifest-path $(WEBRTC_MANIFEST) --locked
 
 rust-clip-check:
 	$(CARGO) fmt --manifest-path $(CLIP_PREPARATION_MANIFEST) --all -- --check

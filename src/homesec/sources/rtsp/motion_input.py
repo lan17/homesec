@@ -1,4 +1,4 @@
-"""Source-private motion input contract and the existing FFmpeg/OpenCV adapter."""
+"""Source-private motion input contract and the adapter for caller-owned frames."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Protocol
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from homesec.sources.rtsp.frame_pipeline import FfmpegFramePipeline, FramePipeline
+from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.motion import MotionDetector
 from homesec.sources.rtsp.recording_profile import MotionProfile
 
@@ -40,7 +40,7 @@ class MotionInput(Protocol):
     def set_motion_profile(self, profile: MotionProfile) -> None: ...
 
 
-class FfmpegMotionInput:
+class FrameMotionInput:
     """Detect only frames consumed after the existing bounded raw-frame queue."""
 
     def __init__(self, frame_pipeline: FramePipeline, detector: MotionDetector) -> None:
@@ -82,5 +82,5 @@ class FfmpegMotionInput:
         return self._frame_pipeline.read_frame(timeout_s) is not None
 
     def set_motion_profile(self, profile: MotionProfile) -> None:
-        if isinstance(self._frame_pipeline, FfmpegFramePipeline):
-            self._frame_pipeline.set_motion_profile(profile)
+        # The injected frame provider owns its input profile.
+        pass

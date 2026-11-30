@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from homesec.sources.rtsp.motion import MotionDetector
-from homesec.sources.rtsp.motion_input import FfmpegMotionInput, MotionObservation
+from homesec.sources.rtsp.motion_input import FrameMotionInput, MotionObservation
 from homesec.sources.rtsp.rust_motion import build_motion_input
 
 
@@ -41,8 +41,8 @@ class QueuedFrames:
         return None if self.running else 0
 
 
-def make_input(frames: QueuedFrames) -> FfmpegMotionInput:
-    return FfmpegMotionInput(
+def make_input(frames: QueuedFrames) -> FrameMotionInput:
+    return FrameMotionInput(
         frames,
         MotionDetector(pixel_threshold=1, min_changed_pct=30.0, blur_kernel=0, debug=False),
     )

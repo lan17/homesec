@@ -45,6 +45,8 @@ RUN make rust-build \
         /app/x264-license/COPYING \
     && install -D -m 0644 /tmp/homesec-native-0/opus-*/COPYING \
         /app/opus-license/COPYING \
+    && install -D -m 0644 /tmp/homesec-native-0/dav1d-*/COPYING \
+        /app/dav1d-license/COPYING \
     && install -D -m 0644 /tmp/homesec-native-0/opencv-*/LICENSE \
         /app/opencv-license/LICENSE \
     && install -D -m 0644 /tmp/homesec-native-0/opencv-*/ZLIB-LICENSE \
@@ -66,6 +68,7 @@ RUN make rust-build \
         /app/native-source/x264.tar.gz \
     && install -D -m 0644 /tmp/homesec-native-0/opus-*.tar.gz \
         /app/native-source/opus.tar.gz \
+    && cp /tmp/homesec-native-0/dav1d-*.tar.xz /app/native-source/ \
     && install -D -m 0644 /tmp/homesec-native-0/opencv-*.tar.gz \
         /app/native-source/opencv.tar.gz \
     && cp /tmp/homesec-native-0/libdrm-*.tar.xz \
@@ -192,6 +195,7 @@ COPY --from=webrtc-builder /app/x264-license/ /usr/share/licenses/homesec-x264/
 COPY native/webrtc/X264-NOTICE.md /usr/share/licenses/homesec-x264/NOTICE.md
 COPY --from=webrtc-builder /app/opus-license/ /usr/share/licenses/homesec-opus/
 COPY native/webrtc/OPUS-NOTICE.md /usr/share/licenses/homesec-opus/NOTICE.md
+COPY --from=webrtc-builder /app/dav1d-license/ /usr/share/licenses/homesec-dav1d/
 COPY --from=webrtc-builder /app/native-source/ /usr/share/homesec-native/source/
 COPY --from=webrtc-builder /app/opencv-license/ /usr/share/licenses/homesec-opencv/
 COPY native/webrtc/OPENCV-NOTICE.md /usr/share/licenses/homesec-opencv/NOTICE.md
@@ -205,6 +209,8 @@ COPY native/clip_preparation/NOTICE.md /usr/share/licenses/homesec-clip-preparat
 # Check both artifacts for dynamic media dependencies without importing cv2
 # first. Then load the separate OpenCV and Torch wheels in either order.
 RUN homesec-webrtc --help > /dev/null \
+    && test -s /usr/share/licenses/homesec-dav1d/COPYING \
+    && test -s /usr/share/homesec-native/source/dav1d-1.5.5.tar.xz \
     && preparation_path="$(/app/.venv/bin/python -c 'from homesec import _native_media; print(_native_media.__file__)')" \
     && dependencies="$(ldd /usr/local/bin/homesec-webrtc "$preparation_path")" \
     && ! printf '%s\n' "$dependencies" \

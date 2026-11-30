@@ -99,9 +99,14 @@ fn wait_closed(camera: &RtspCamera, count: usize) {
 
 #[test]
 fn actual_helper_metadata_does_not_require_h264_or_a_first_idr() {
-    // Given: Independent fake cameras advertise ordinary H.264, HEVC, and no IDR.
+    // Given: Independent fake cameras advertise H.264, HEVC, AV1, and H.264 without an IDR.
     let mut helper = Helper::start();
-    for (mode, expected) in [("H264", "h264"), ("H265_VALID", "hevc"), ("NO_IDR", "h264")] {
+    for (mode, expected) in [
+        ("H264", "h264"),
+        ("H265_VALID", "hevc"),
+        ("AV1", "av1"),
+        ("NO_IDR", "h264"),
+    ] {
         let camera = RtspCamera::start(mode);
         // When: The actual executable performs metadata-only inspection.
         let reply = helper.request(camera_request("inspect_metadata", &camera));
@@ -111,20 +116,20 @@ fn actual_helper_metadata_does_not_require_h264_or_a_first_idr() {
         assert_eq!(reply["inspection"]["width"], 160);
         assert_eq!(reply["inspection"]["height"], 120);
         wait_closed(&camera, 1);
-        if expected == "hevc" {
+        if matches!(expected, "hevc" | "av1") {
             let mut decode = camera_request("inspect_decode", &camera);
             decode["backend"] = json!("software");
             decode["sample_frames"] = json!(5);
             let reply = helper.request(decode);
-            assert_eq!(reply["ok"], true, "HEVC decode: {reply}");
+            assert_eq!(reply["ok"], true, "{mode} decode: {reply}");
             let directory = tempfile::tempdir().unwrap();
             let mut recording = camera_request("inspect_recording", &camera);
             recording["audio_mode"] = json!("none");
             recording["timestamp_mode"] = json!("stream");
             recording["duration_s"] = json!(0.3);
-            recording["output_path"] = json!(directory.path().join("hevc.mp4"));
+            recording["output_path"] = json!(directory.path().join(format!("{expected}.mp4")));
             let reply = helper.request(recording);
-            assert_eq!(reply["ok"], true, "HEVC trial: {reply}");
+            assert_eq!(reply["ok"], true, "{mode} trial: {reply}");
             assert!(reply["inspection"]["video_packets"].as_u64().unwrap() > 0);
         }
     }
@@ -466,14 +471,15 @@ fn actual_helper_cannot_finalize_a_header_only_trial_from_stalled_input() {
 }
 
 #[test]
-fn actual_helper_copies_ac3_mp2_and_mp3_from_standard_rtp_payloads() {
-    // Given: Standard RFC 4184 AC-3 and RFC 2250 MPEG audio RTSP cameras.
+fn actual_helper_copies_audio_from_codec_specific_rtp_payloads() {
+    // Given: Standard AC-3 and MPEG audio plus QuickTime ALAC RTSP cameras.
     let directory = tempfile::tempdir().unwrap();
     let mut helper = Helper::start();
     for (mode, codec) in [
         ("H264_AC3", "ac3"),
         ("H264_MP2", "mp2"),
         ("H264_MP3", "mp3"),
+        ("H264_ALAC", "alac"),
     ] {
         let camera = RtspCamera::start(mode);
         let metadata = helper.request(camera_request("inspect_metadata", &camera));

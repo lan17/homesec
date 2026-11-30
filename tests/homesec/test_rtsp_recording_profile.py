@@ -32,27 +32,14 @@ def test_candidates_prefer_audio_copy_for_compatible_codec() -> None:
     assert [candidate.audio_mode for candidate in candidates] == ["copy", "aac", "none"]
 
 
-def test_candidates_include_passthrough_frame_timing_defaults() -> None:
-    """All generated recording profiles should default to passthrough timing mode."""
-    # Given: a stream with audio where all output profiles are generated
-    candidates = build_recording_profile_candidates(
-        input_url="rtsp://camera/front",
-        audio_codec="aac",
-    )
+def test_candidates_default_to_input_stream_timestamps() -> None:
+    # Given: an AAC stream eligible for all recording profiles.
+    input_url = "rtsp://camera/front"
 
-    # When/Then: each candidate preserves input frame timing without duplication or dropping
-    for candidate in candidates:
-        assert "-fps_mode" in candidate.ffmpeg_output_args
-        idx = candidate.ffmpeg_output_args.index("-fps_mode")
-        assert candidate.ffmpeg_output_args[idx + 1] == "passthrough"
+    # When: building startup candidates and the initial profile.
+    candidates = build_recording_profile_candidates(input_url=input_url, audio_codec="aac")
+    initial = build_default_recording_profile(input_url)
 
-
-def test_default_profile_includes_passthrough_frame_timing_defaults() -> None:
-    """Default recording profile should also preserve passthrough timing mode."""
-    # Given: default profile selection before preflight
-    profile = build_default_recording_profile("rtsp://camera/front")
-
-    # When/Then: default output args preserve input frame timing
-    assert "-fps_mode" in profile.ffmpeg_output_args
-    idx = profile.ffmpeg_output_args.index("-fps_mode")
-    assert profile.ffmpeg_output_args[idx + 1] == "passthrough"
+    # Then: preserve the stream clock unless preflight selects wall-clock timing.
+    assert all(profile.timestamp_mode == "stream" for profile in candidates)
+    assert initial == candidates[0]

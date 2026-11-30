@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Literal
@@ -18,14 +18,12 @@ import pytest
 from homesec.models.clip import Clip
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.models.preview import PreviewAnswer, PreviewOffer
-from homesec.sources.rtsp.capabilities import RTSPTimeoutCapabilities
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError
 from homesec.sources.rtsp.live_publisher import LivePublisherStartRefusal, LivePublisherState
 from homesec.sources.rtsp.motion_input import MotionObservation
 from homesec.sources.rtsp.preflight import CameraPreflightDiagnostics, CameraPreflightOutcome
-from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import (
     MotionProfile,
     RecordingProfile,
@@ -33,8 +31,8 @@ from homesec.sources.rtsp.recording_profile import (
 )
 from homesec.sources.rtsp.rust_motion import _MotionHelper, _MotionSettings, build_motion_input
 from homesec.sources.rtsp.shared_media import (
+    NativeRecorder,
     SharedMediaSession,
-    SharedRecorder,
     _SharedReply,
     _SharedRequest,
 )
@@ -45,7 +43,15 @@ from pathlib import Path
 
 mode = MODE
 trace = Path(__file__).with_suffix('.calls')
+if trace.exists() and mode in (
+    'reject_start', 'finish_failure', 'exit_on_status', 'lost_stop_reply',
+    'missing_stop_ownership', 'lost_start_and_stop_replies', 'unretirable',
+    'publish_then_exit', 'publish_during_teardown',
+):
+    mode = 'normal'
 recordings = {}
+completed_recordings = set()
+pending_recordings = set()
 peers = {}
 preview = False
 native_preview = False
@@ -57,7 +63,9 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
-      'native_preview': '--shared' in sys.argv and mode != 'legacy_preview'})
+      'recording_clock_selection': mode != 'legacy_clock',
+      'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
+      'isolated_preview': mode != 'legacy_isolation'})
 for line in sys.stdin:
     request = json.loads(line)
     with trace.open('a') as stream:
@@ -89,6 +97,12 @@ for line in sys.stdin:
     elif command == 'discard_frame':
         if motion_id is None or request.get('motion_id') != motion_id:
             reply.update(ok=False, error_code='motion_generation_mismatch')
+        elif mode == 'complete_during_reconnect':
+            for recording_id, path in list(recordings.items()):
+                path.with_name(path.name + '.partial').replace(path)
+                completed_recordings.add(recording_id)
+                del recordings[recording_id]
+            reply['frame_available'] = False
         else:
             reply['frame_available'] = True
     elif command == 'stop_motion':
@@ -105,15 +119,27 @@ for line in sys.stdin:
                 pending = None
     elif command == 'start_recording':
         if mode == 'reject_start':
-            reply.update(ok=False, error_code='unsupported_codec')
+            reply.update(ok=False, error_code='rtsp_keyframe_timeout')
+        elif mode == 'unsafe_recording_error':
+            reply.update(ok=False, error_code='rtsp://private-user:private-password@camera/main')
         else:
             path = Path(request['output_path'])
             if path.exists() or path.is_symlink():
                 emit({'request_id': request['request_id'], 'ok': False, 'error_code': 'recording_path_exists'})
                 continue
-            path.with_name(path.name + '.partial').write_bytes(b'container pending finish')
+            data = (
+                Path(FINALIZED_FIXTURE).read_bytes()
+                if mode == 'exit_after_finalized_status'
+                else b'container pending finish'
+            )
+            path.with_name(path.name + '.partial').write_bytes(data)
             recordings[request['recording_id']] = path
             reply['recording_active'] = True
+            if mode == 'pending_recording_start' or (
+                mode == 'pending_recording_rotation' and len(recordings) > 1
+            ):
+                pending_recordings.add(request['recording_id'])
+                continue
             if mode == 'publish_then_exit':
                 path.with_name(path.name + '.partial').replace(path)
                 sys.exit(0)
@@ -126,25 +152,39 @@ for line in sys.stdin:
             emit({'request_id': request['request_id'], 'ok': False, 'error_code': 'recording_failed'})
             continue
         path = recordings.pop(request['recording_id'], None)
-        if path is not None and mode != 'finish_failure':
+        if request['recording_id'] in pending_recordings:
+            pending_recordings.remove(request['recording_id'])
+            reply['recording_finalized'] = False
+        elif path is not None and mode != 'finish_failure':
             path.with_name(path.name + '.partial').replace(path)
             reply['recording_finalized'] = True
             if mode == 'publish_during_teardown':
                 sys.exit(0)
         elif path is not None:
             reply.update(ok=False, error_code='recording_finalize_failed')
+        elif request['recording_id'] in completed_recordings:
+            reply['recording_finalized'] = True
         reply['recording_active'] = False
     elif command == 'recording_status':
         if mode == 'exit_on_status':
             sys.exit(2)
+        if mode == 'exit_after_finalized_status':
+            path = recordings.pop(request['recording_id'])
+            path.with_name(path.name + '.partial').replace(path)
+            emit(dict(reply, recording_active=False, recording_finalized=True))
+            break
         reply['recording_active'] = request['recording_id'] in recordings
+        reply['recording_finalized'] = request['recording_id'] in completed_recordings
     elif command == 'start':
         if preview:
             reply.update(ok=False, error_code='preview_already_active')
         else:
             preview = True
-            native_preview = 'preview_settings' in request
-            if native_preview and mode in ('reject_native_preview', 'native_preview_detach_refused', 'native_preview_detach_lost'):
+            preview_options = request.get('preview_settings', {})
+            if mode == 'legacy_isolation' and 'isolated_input' in preview_options:
+                sys.exit(0)
+            native_preview = not preview_options.get('isolated_input', False)
+            if native_preview and mode in ('legacy_isolation', 'reject_native_preview', 'native_preview_detach_refused', 'native_preview_detach_lost'):
                 reply.update(ok=False, error_code='unsupported_codec')
             if native_preview and mode == 'lost_native_preview_start':
                 continue
@@ -174,9 +214,14 @@ for line in sys.stdin:
 """
 
 
-def helper_script(tmp_path: Path, mode: str = "normal") -> Path:
+def helper_script(
+    tmp_path: Path, mode: str = "normal", *, finalized_fixture: Path | None = None
+) -> Path:
     path = tmp_path / "shared-helper"
-    path.write_text(f"#!{sys.executable}\n" + _HELPER.replace("MODE", repr(mode)))
+    path.write_text(
+        f"#!{sys.executable}\n"
+        f"FINALIZED_FIXTURE = {str(finalized_fixture)!r}\n" + _HELPER.replace("MODE", repr(mode))
+    )
     path.chmod(0o700)
     return path
 
@@ -188,31 +233,6 @@ def requests(helper: Path) -> list[dict[str, object]]:
 
 def commands(helper: Path) -> list[str]:
     return [record["request"]["command"] for record in requests(helper)]
-
-
-@dataclass(frozen=True)
-class LegacyHandle:
-    pid: int = 1
-    returncode: int | None = None
-
-
-class LegacyRecorder:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, object]] = []
-        self.profiles: list[RecordingProfile] = []
-
-    def configure_profile(self, profile: RecordingProfile) -> None:
-        self.profiles.append(profile)
-
-    def start(self, output_file: Path, stderr_log: Path) -> LegacyHandle:
-        self.calls.append(("start", output_file))
-        return LegacyHandle()
-
-    def stop(self, handle: RecordingHandle, output_file: Path | None) -> None:
-        self.calls.append(("stop", output_file))
-
-    def is_alive(self, handle: RecordingHandle) -> bool:
-        return True
 
 
 class LegacyMotion:
@@ -253,10 +273,10 @@ def profile(audio_codec: str | None = "aac", audio_mode: str = "copy") -> Record
     )
 
 
-def recorder(session: SharedMediaSession, fallback: LegacyRecorder) -> SharedRecorder:
-    result = SharedRecorder(
+def recorder(session: SharedMediaSession, helper: Path) -> NativeRecorder:
+    result = NativeRecorder(
         session=session,
-        fallback=fallback,
+        helper_path=str(helper),
         connect_timeout_s=0.02,
         io_timeout_s=2.0,
     )
@@ -306,7 +326,6 @@ def preview(session: SharedMediaSession, config: WebRTCPreviewConfig) -> RustWeb
         recording_policy="allow_during_recording",
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=3.0,
-        timeout_capabilities=RTSPTimeoutCapabilities(),
         helper_factory=session.preview_client,
     )
 
@@ -359,7 +378,7 @@ def test_shared_preview_preserves_video_mode_and_discovered_audio(
         session.shutdown()
 
 
-def test_older_shared_helper_retains_compatible_preview_without_new_settings(
+def test_older_shared_helper_refuses_unsupported_native_conversion(
     tmp_path: Path,
 ) -> None:
     # Given: An installed shared helper predates the native transcoding capability.
@@ -372,18 +391,9 @@ def test_older_shared_helper_retains_compatible_preview_without_new_settings(
         # When: Default H.264 and audio preview activates.
         result = publisher.ensure_active()
 
-        # Then: Its established FFmpeg path receives one input and no unsupported new payload.
-        assert not isinstance(result, LivePublisherStartRefusal)
-        start = next(
-            record["request"]
-            for record in requests(helper)
-            if record["request"]["command"] == "start"
-        )
-        assert "preview_settings" not in start
-        assert "rtsp_url" not in start
-        assert start["ffmpeg_args"].count("-i") == 1
-        assert "libx264" in start["ffmpeg_args"]
-        assert "libopus" in start["ffmpeg_args"]
+        # Then: Unsupported conversion is refused without asking the helper to open media.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert "start" not in commands(helper)
     finally:
         publisher.shutdown()
         session.shutdown()
@@ -428,7 +438,7 @@ def test_shared_preview_rejects_invalid_input_before_dispatch(
 @pytest.mark.parametrize(
     "mode", ["reject_native_preview", "native_preview_media_failure", "lost_native_preview_start"]
 )
-def test_native_preview_failure_detaches_before_compatible_input_and_preserves_recording(
+def test_native_preview_failure_detaches_before_separate_input_and_preserves_recording(
     tmp_path: Path, mode: str
 ) -> None:
     # Given: A healthy native recorder and preview whose native media fails or loses startup.
@@ -437,7 +447,7 @@ def test_native_preview_failure_detaches_before_compatible_input_and_preserves_r
     session = SharedMediaSession(helper_path=str(helper), preview_config=config)
     publisher = preview(session, config)
     publisher.set_audio_available(True)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         handle = recording.start(output, tmp_path / "clip.log")
@@ -447,8 +457,11 @@ def test_native_preview_failure_detaches_before_compatible_input_and_preserves_r
         result = publisher.ensure_active()
         assert not isinstance(result, LivePublisherStartRefusal)
         deadline = time.monotonic() + 4
-        while not any("ffmpeg_args" in record["request"] for record in requests(helper)):
-            assert time.monotonic() < deadline, "Preview did not reach its compatible input"
+        while not any(
+            record["request"].get("preview_settings", {}).get("isolated_input")
+            for record in requests(helper)
+        ):
+            assert time.monotonic() < deadline, "Preview did not reach its separate native input"
             time.sleep(0.02)
         publisher.request_stop()
         restarted = publisher.negotiate(PreviewOffer(sdp="v=0"), time.time() + 10)
@@ -459,14 +472,41 @@ def test_native_preview_failure_detaches_before_compatible_input_and_preserves_r
         starts = [
             record["request"] for record in records if record["request"]["command"] == "start"
         ]
-        assert sum("preview_settings" in start for start in starts) == 1
-        assert sum("ffmpeg_args" in start for start in starts) == 2
+        assert len(starts) == 3
+        assert "isolated_input" not in starts[0]["preview_settings"]
+        assert all(start["preview_settings"]["isolated_input"] for start in starts[1:])
         operations = [record["request"]["command"] for record in records]
         first_start = operations.index("start")
         fallback_start = operations.index("start", first_start + 1)
         assert "stop_preview" in operations[first_start + 1 : fallback_start]
         assert "stop" not in operations
         assert len({record["pid"] for record in records}) == 1
+        assert recording.is_alive(handle)
+        assert recording.stop(handle, output)
+        assert output.exists()
+    finally:
+        publisher.shutdown()
+        session.shutdown()
+
+
+def test_preview_recovery_keeps_recording_when_old_helper_cannot_isolate(tmp_path: Path) -> None:
+    # Given: The previous shared helper accepts recording and native preview without isolation.
+    helper = helper_script(tmp_path, "legacy_isolation")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    publisher = preview(session, config)
+    recording = recorder(session, helper)
+    output = tmp_path / "clip.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "clip.log")
+        assert handle is not None
+
+        # When: The shared camera cannot start preview.
+        result = publisher.ensure_active()
+
+        # Then: The older helper remains alive and finalizes the clip.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert commands(helper).count("start") == 1
         assert recording.is_alive(handle)
         assert recording.stop(handle, output)
         assert output.exists()
@@ -484,7 +524,7 @@ def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_record
     config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
     session = SharedMediaSession(helper_path=str(helper), preview_config=config)
     publisher = preview(session, config)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         handle = recording.start(output, tmp_path / "clip.log")
@@ -513,8 +553,11 @@ def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_record
         session.shutdown()
 
 
-def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_path: Path) -> None:
-    # Given: independent motion, compressed recording, and video-only preview consumers
+@pytest.mark.parametrize("audio_codec", ["aac", "ac3"])
+def test_consumers_share_helper_and_detach_without_interrupting_rotation(
+    tmp_path: Path, audio_codec: str
+) -> None:
+    # Given: motion, a negotiated H.264 audio-copy recorder, and video-only preview
     helper = helper_script(tmp_path)
     config = WebRTCPreviewConfig(
         helper_path=str(helper),
@@ -523,9 +566,9 @@ def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_pat
         audio_enabled=False,
     )
     session = SharedMediaSession(helper_path=str(helper), preview_config=config)
-    legacy_recording = LegacyRecorder()
     legacy_motion = LegacyMotion()
-    recording = recorder(session, legacy_recording)
+    recording = recorder(session, helper)
+    recording.configure_profile(profile(audio_codec), video_codec="h264", audio_codec=audio_codec)
     detection = motion(session, helper, legacy_motion)
     publisher = preview(session, config)
     one_path, two_path = tmp_path / "one.mp4", tmp_path / "two.mp4"
@@ -577,7 +620,6 @@ def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_pat
         }
         assert one_path.read_bytes() == two_path.read_bytes() == b"container pending finish"
         assert not list(tmp_path.glob("*.partial"))
-        assert legacy_recording.calls == []
         assert not any(call[0] == "start" for call in legacy_motion.calls)
     finally:
         publisher.shutdown()
@@ -586,10 +628,15 @@ def test_consumers_share_helper_and_detach_without_interrupting_rotation(tmp_pat
     assert commands(helper)[-1] == "stop"
 
 
-@pytest.mark.parametrize("mode", ["normal", "finish_failure", "exit_on_status"])
+@pytest.mark.parametrize(
+    "mode", ["normal", "finish_failure", "exit_on_status", "complete_during_reconnect"]
+)
 @pytest.mark.parametrize("video_codec", ["copy", "h264"])
 def test_source_hands_off_only_finalized_native_files(
-    tmp_path: Path, mode: str, video_codec: Literal["copy", "h264"]
+    tmp_path: Path,
+    mode: str,
+    video_codec: Literal["copy", "h264"],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Given: the actual source wiring with a negotiated H264/AAC profile and helper boundary
     helper = helper_script(tmp_path, mode)
@@ -599,6 +646,7 @@ def test_source_hands_off_only_finalized_native_files(
             "detect_rtsp_url": "rtsp://camera/sub",
             "output_dir": str(tmp_path / "recordings"),
             "stream": {"disable_hwaccel": True},
+            "reconnect": {"max_attempts": 2},
             "__runtime_preview__": {
                 "enabled": True,
                 "backend": "webrtc",
@@ -639,21 +687,70 @@ def test_source_hands_off_only_finalized_native_files(
         offer = source.negotiate_preview(PreviewOffer(sdp="v=0"), time.time() + 10)
         assert isinstance(offer, PreviewAnswer)
         source.stop_preview()
-        if mode == "exit_on_status":
+        if mode == "complete_during_reconnect":
+            assert not source._reconnect_frame_pipeline(aggressive=True)
+        elif mode == "exit_on_status":
             assert not source.check_recording_health()
         else:
             assert source.check_recording_health()
             source.stop_recording()
 
-        # Then: incomplete bytes stay outside replay paths and never reach the clip callback
-        assert len(clips) == int(mode == "normal")
+        # Then: only finalized bytes reach the clip callback, even when motion stays down
+        finalized = mode in ("normal", "complete_during_reconnect")
+        assert len(clips) == int(finalized)
         final_files = list((tmp_path / "recordings").glob("*.mp4"))
         partial_files = list((tmp_path / "recordings").glob("*.partial"))
-        assert len(final_files) == int(mode == "normal")
-        assert len(partial_files) == int(mode != "normal")
+        assert len(final_files) == int(finalized)
+        assert len(partial_files) == int(not finalized)
+        if mode == "complete_during_reconnect":
+            media_requests = requests(helper)
+            recording_pid = next(
+                record["pid"]
+                for record in media_requests
+                if record["request"]["command"] == "start_recording"
+            )
+            media_commands = [
+                record["request"]["command"]
+                for record in media_requests
+                if record["pid"] == recording_pid
+            ]
+            status_checks = [
+                offset
+                for offset, command in enumerate(media_commands)
+                if command == "recording_status"
+            ]
+            assert len(status_checks) == 2
+            assert status_checks[0] < media_commands.index("discard_frame") < status_checks[1]
+            assert "stop_recording" not in media_commands
+            assert "stop" not in media_commands
+            assert "recording_process_died" not in {
+                getattr(record, "event_type", None) for record in caplog.records
+            }
         if clips:
             assert clips[0].local_path == final_files[0]
-        assert len({record["pid"] for record in requests(helper)}) == 1
+        assert (
+            len(
+                {
+                    record["pid"]
+                    for record in requests(helper)
+                    if record["request"]["command"]
+                    in (
+                        "start_recording",
+                        "recording_status",
+                        "stop_recording",
+                        "offer",
+                        "stop_preview",
+                    )
+                }
+            )
+            == 1
+        )
+        start_recording = next(
+            record["request"]
+            for record in requests(helper)
+            if record["request"]["command"] == "start_recording"
+        )
+        assert "repair_small_stream_dts" not in start_recording
         preview_start = next(
             record["request"]
             for record in requests(helper)
@@ -668,64 +765,256 @@ def test_source_hands_off_only_finalized_native_files(
         source.cleanup()
 
 
-@pytest.mark.parametrize(
-    ("video_codec", "audio_codec", "audio_mode", "input_args", "output_extra"),
-    [
-        ("hevc", "aac", "copy", [], []),
-        ("h264", "ac3", "copy", [], []),
-        ("h264", "pcm_mulaw", "aac", [], []),
-        ("h264", "aac", "copy", ["-use_wallclock_as_timestamps", "1"], []),
-        ("h264", "aac", "copy", [], ["-movflags", "+faststart"]),
-    ],
-)
-def test_unsupported_profiles_preserve_legacy_recording(
-    tmp_path: Path,
-    video_codec: str,
-    audio_codec: str,
-    audio_mode: str,
-    input_args: list[str],
-    output_extra: list[str],
-) -> None:
-    # Given: a negotiated profile whose codec, audio, or timing behavior is not native-compatible
-    helper = helper_script(tmp_path)
-    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    selected = profile(audio_codec, audio_mode).model_copy(
-        update={
-            "ffmpeg_input_args": input_args,
-            "ffmpeg_output_args": [
-                *profile(audio_codec, audio_mode).ffmpeg_output_args,
-                *output_extra,
-            ],
+def _source_with_compatible_recording(helper: Path, output_dir: Path) -> RTSPSource:
+    url = "rtsp://camera/main"
+    config = RTSPSourceConfig.model_validate(
+        {
+            "rtsp_url": url,
+            "output_dir": str(output_dir),
+            "stream": {"disable_hwaccel": True, "connect_timeout_s": 2.0, "io_timeout_s": 2.0},
+            "__runtime_preview__": {"enabled": False, "config": {"helper_path": str(helper)}},
         }
     )
-    recording = recorder(session, fallback)
-    recording.configure_profile(selected, video_codec=video_codec, audio_codec=audio_codec)
-    output = tmp_path / "clip.mp4"
-    try:
-        # When: recording starts and stops through the same source-owned interface
-        handle = recording.start(output, tmp_path / "clip.log")
-        assert handle is not None
-        result = recording.stop(handle, output)
+    source = RTSPSource(config, camera_name="front")
+    source._apply_preflight_outcome(
+        CameraPreflightOutcome(
+            camera_key="synthetic-camera",
+            motion_profile=MotionProfile(input_url=url),
+            recording_profile=profile("pcm_mulaw", "aac"),
+            diagnostics=CameraPreflightDiagnostics(attempted_urls=[url], probes=[]),
+        )
+    )
+    return source
 
-        # Then: fallback receives the exact negotiated profile, including audio and workaround flags
-        assert result is None
-        assert fallback.profiles[-1] == selected
-        assert fallback.calls == [("start", output), ("stop", output)]
-        assert requests(helper) == []
+
+def test_source_keeps_native_finalization_receipt_after_helper_exit(tmp_path: Path) -> None:
+    # Given: An independent recorder will publish a complete clip before acknowledging status.
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "native/webrtc/tests/fixtures/recording/h264-aac-bframes.mp4"
+    )
+    helper = helper_script(tmp_path, "exit_after_finalized_status", finalized_fixture=fixture)
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    clips: list[Clip] = []
+    source.register_callback(clips.append)
+
+    try:
+        # When: The helper acknowledges finalization and exits before another request.
+        source.start_recording()
+        assert not source.check_recording_health()
+
+        # Then: The confirmed playable file is handed off once without another stop RPC.
+        assert commands(helper) == ["start_recording", "recording_status"]
+        assert len(clips) == 1
+        assert clips[0].local_path.read_bytes() == fixture.read_bytes()
+    finally:
+        source.cleanup()
+    assert len(clips) == 1
+
+
+@pytest.mark.asyncio
+async def test_source_shutdown_cancels_unacknowledged_recording_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A source whose independent helper accepts a writer but awaits the first keyframe.
+    helper = helper_script(tmp_path, "pending_recording_start")
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    cleaned_up = Event()
+
+    def recording_worker() -> None:
+        try:
+            source.start_recording()
+        finally:
+            source.cleanup()
+            cleaned_up.set()
+
+    monkeypatch.setattr(source, "_run", recording_worker)
+    await source.start()
+    try:
+        async with asyncio.timeout(2.0):
+            while commands(helper).count("start_recording") != 1:
+                await asyncio.sleep(0.01)
+
+        # When: The source shuts down before the recorder acknowledges playable media.
+        await source.shutdown(timeout=1.0)
+
+        # Then: Cleanup stopped its exact pending writer and reaped the helper before returning.
+        assert cleaned_up.is_set()
+        calls = [entry["request"] for entry in requests(helper)]
+        assert [entry["command"] for entry in calls] == [
+            "start_recording",
+            "stop_recording",
+            "stop",
+        ]
+        assert calls[0]["recording_id"] == calls[1]["recording_id"]
+        assert not list((tmp_path / "recordings").glob("*.mp4"))
+        with pytest.raises(ProcessLookupError):
+            os.kill(requests(helper)[0]["pid"], 0)
+    finally:
+        await asyncio.to_thread(cleaned_up.wait, 12)
+
+
+def test_cancelled_rotation_detaches_only_the_pending_writer(tmp_path: Path) -> None:
+    # Given: A confirmed clip and a new writer awaiting its first keyframe on the same helper.
+    helper = helper_script(tmp_path, "pending_recording_rotation")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    stop = Event()
+    recording = NativeRecorder(
+        session=session,
+        helper_path=str(helper),
+        connect_timeout_s=2.0,
+        io_timeout_s=2.0,
+        stop_event=stop,
+    )
+    recording.configure_profile(profile(), video_codec="h264", audio_codec="aac")
+    first = tmp_path / "old.mp4"
+    next_clip = tmp_path / "next.mp4"
+    try:
+        handle = recording.start(first, tmp_path / "old.log")
+        assert handle is not None
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(recording.start, next_clip, tmp_path / "next.log")
+            try:
+                deadline = time.monotonic() + 2.0
+                while commands(helper).count("start_recording") != 2:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+            finally:
+                # When: The source cancels the pending start.
+                stop.set()
+            assert pending.result(timeout=1) is None
+
+        # Then: Only the new writer is detached; ordinary cleanup can still finalize the old clip.
+        calls = [entry["request"] for entry in requests(helper)]
+        assert [entry["command"] for entry in calls] == [
+            "start_recording",
+            "start_recording",
+            "stop_recording",
+        ]
+        assert calls[1]["recording_id"] == calls[2]["recording_id"] != calls[0]["recording_id"]
+        assert recording.is_alive(handle)
+        assert recording.stop(handle, first)
+        assert first.exists()
+        assert not next_clip.exists()
     finally:
         session.shutdown()
 
 
 @pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("reject_start", "rtsp_keyframe_timeout"),
+        ("unsafe_recording_error", "recording_start_failed"),
+    ],
+)
+def test_native_recording_logs_typed_reason_without_a_fake_stderr_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: str, reason: str
+) -> None:
+    # Given: A native recorder refuses a requested profile over its typed control channel.
+    helper = helper_script(tmp_path, mode)
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    try:
+        # When: Starting the selected recording fails.
+        source.start_recording()
+
+        # Then: Telemetry carries a safe reason and no nonexistent FFmpeg log or camera credentials.
+        failures = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_type", None) == "recording_start_error"
+        ]
+        assert len(failures) == 1
+        assert failures[0].__dict__["reason"] == reason
+        assert "stderr_log" not in failures[0].__dict__
+        assert "private-password" not in caplog.text
+        assert not list((tmp_path / "recordings").glob("*.log"))
+    finally:
+        source.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("video_codec", "audio_codec", "audio_mode", "timestamp_mode"),
+    [
+        ("hevc", "aac", "copy", "stream"),
+        ("h264", "mp3", "copy", "stream"),
+        ("h264", "pcm_mulaw", "aac", "stream"),
+        ("h264", "aac", "copy", "wallclock"),
+        ("h264", "ac3", "copy", "wallclock"),
+    ],
+)
+def test_compatible_profiles_use_separate_native_recording(
+    tmp_path: Path,
+    video_codec: str,
+    audio_codec: str,
+    audio_mode: str,
+    timestamp_mode: str,
+) -> None:
+    # Given: An active shared helper and a profile that requires a separate input.
+    helper = helper_script(tmp_path)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    selected = profile(audio_codec, audio_mode).model_copy(
+        update={"timestamp_mode": timestamp_mode}
+    )
+    recording = recorder(session, helper)
+    recording.configure_profile(selected, video_codec=video_codec, audio_codec=audio_codec)
+    output = tmp_path / "clip.mp4"
+    control = session.motion_client(lambda _: None)
+    assert control.request("status").ok
+    try:
+        # When: The source starts the negotiated recording profile.
+        handle = recording.start(output, tmp_path / "clip.log")
+
+        # Then: A separate helper uses the negotiated audio mode and timing, then exits.
+        assert handle is not None
+        assert handle.pid != control.process.pid
+        assert recording.stop(handle, output) is True
+        records = requests(helper)
+        start = next(
+            record["request"]
+            for record in records
+            if record["request"]["command"] == "start_recording"
+        )
+        assert start["audio_mode"] == audio_mode
+        assert start["timestamp_mode"] == timestamp_mode
+        assert start.get("repair_small_stream_dts") is (
+            True if timestamp_mode == "stream" else None
+        )
+        assert output.exists()
+        with pytest.raises(ProcessLookupError):
+            os.kill(handle.pid, 0)
+        assert control.request("status").ok
+    finally:
+        session.shutdown()
+
+
+def test_wallclock_profile_refuses_an_older_recording_worker(tmp_path: Path) -> None:
+    # Given: A wall-clock profile and a helper that can only use stream timestamps.
+    helper = helper_script(tmp_path, "legacy_clock")
+    recorder = NativeRecorder(
+        session=None, helper_path=str(helper), connect_timeout_s=2.0, io_timeout_s=3.0
+    )
+    selected = profile().model_copy(update={"timestamp_mode": "wallclock"})
+    recorder.configure_profile(selected, video_codec="h264", audio_codec="aac")
+
+    # When: The source attempts to start recording.
+    output = tmp_path / "wallclock.mp4"
+    assert recorder.start(output, tmp_path / "wallclock.log") is None
+
+    # Then: The old worker is stopped without silently recording with a different clock.
+    assert commands(helper) == ["stop"]
+    assert not output.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(requests(helper)[0]["pid"], 0)
+
+
+@pytest.mark.parametrize(
     "mode", ["lost_start_reply", "lost_start_and_stop_replies", "reject_start"]
 )
-def test_uncertain_native_start_cannot_race_legacy_overwrite(tmp_path: Path, mode: str) -> None:
+def test_uncertain_shared_start_cannot_race_separate_recording(tmp_path: Path, mode: str) -> None:
     # Given: a helper whose startup reply is lost or whose supported stream cannot be opened
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         # When: the recorder resolves writer ownership before choosing the compatibility path
@@ -736,11 +1025,9 @@ def test_uncertain_native_start_cannot_race_legacy_overwrite(tmp_path: Path, mod
         if mode == "lost_start_reply":
             assert handle is not None
             assert recording.stop(handle, output) is True
-            assert fallback.calls == []
             assert output.exists()
         elif mode == "lost_start_and_stop_replies":
             assert handle is None
-            assert fallback.calls == []
             assert not output.exists()
             assert output.with_name(output.name + ".partial").exists()
             retired_pid = requests(helper)[0]["pid"]
@@ -748,11 +1035,11 @@ def test_uncertain_native_start_cannot_race_legacy_overwrite(tmp_path: Path, mod
                 os.kill(retired_pid, 0)
             retry_path = tmp_path / "retry.mp4"
             retry = recording.start(retry_path, tmp_path / "retry.log")
-            assert isinstance(retry, LegacyHandle)
-            assert fallback.calls == [("start", retry_path)]
+            assert retry is not None and retry.pid != retired_pid
+            assert recording.stop(retry, retry_path)
         else:
-            assert isinstance(handle, LegacyHandle)
-            assert fallback.calls == [("start", output)]
+            assert handle is not None and handle.pid != requests(helper)[0]["pid"]
+            assert recording.stop(handle, output)
     finally:
         session.shutdown()
 
@@ -764,8 +1051,7 @@ def test_lost_reply_preserves_final_clip_published_before_helper_death(
     # Given: an executable publishes its final clip but exits before startup or teardown replies
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     output = tmp_path / "published.mp4"
     try:
         # When: native recovery and a later policy retry encounter that same completed path
@@ -775,25 +1061,24 @@ def test_lost_reply_preserves_final_clip_published_before_helper_death(
         # Then: completed bytes remain replayable and fallback starts only at a fresh filename
         assert output.read_bytes() == b"container pending finish"
         assert not output.with_name(output.name + ".partial").exists()
-        assert fallback.calls == []
         assert commands(helper).count("start_recording") == 1
         fresh_output = tmp_path / "fresh.mp4"
-        assert isinstance(recording.start(fresh_output, tmp_path / "fresh.log"), LegacyHandle)
-        assert fallback.calls == [("start", fresh_output)]
+        fresh = recording.start(fresh_output, tmp_path / "fresh.log")
+        assert fresh is not None and fresh.pid != requests(helper)[0]["pid"]
+        assert recording.stop(fresh, fresh_output)
         assert output.read_bytes() == b"container pending finish"
     finally:
         session.shutdown()
 
 
 @pytest.mark.parametrize("existing_kind", ["file", "dangling_symlink"])
-def test_native_path_collision_never_routes_occupied_output_to_legacy_recorder(
+def test_native_path_collision_never_opens_an_occupied_output(
     tmp_path: Path, existing_kind: str
 ) -> None:
     # Given: native recording refuses an occupied final pathname
     helper = helper_script(tmp_path)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     output = tmp_path / "occupied.mp4"
     target = tmp_path / "absent-target.mp4"
     if existing_kind == "file":
@@ -805,9 +1090,8 @@ def test_native_path_collision_never_routes_occupied_output_to_legacy_recorder(
         assert recording.start(output, tmp_path / "occupied.log") is None
         assert recording.start(output, tmp_path / "occupied.log") is None
 
-        # Then: fallback cannot truncate prior media or follow the existing directory entry
-        assert fallback.calls == []
-        assert commands(helper).count("start_recording") == 1
+        # Then: Neither worker opens the occupied path or follows the directory entry.
+        assert commands(helper) == []
         if existing_kind == "file":
             assert output.read_bytes() == b"previous completed clip"
         else:
@@ -821,8 +1105,7 @@ def test_motion_cancellation_preserves_active_recording(tmp_path: Path) -> None:
     # Given: an active writer and a motion read waiting on the same helper process
     helper = helper_script(tmp_path, "pending_motion")
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     detection = motion(session, helper, LegacyMotion())
     try:
         detection.start("rtsp://camera/main")
@@ -901,7 +1184,7 @@ def test_delayed_old_motion_read_cannot_advance_successor_baseline(
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     legacy_motion = LegacyMotion()
     detection = motion(session, helper, legacy_motion)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     paused, release = Event(), Event()
     original_request = HelperClient.request
 
@@ -974,7 +1257,7 @@ def test_failed_motion_detach_blocks_replacement_and_preserves_recording(
     # Given: a healthy writer and motion consumer whose detach cannot be confirmed
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         handle = recording.start(output, tmp_path / "clip.log")
@@ -1028,7 +1311,7 @@ def test_delayed_old_offer_cannot_attach_viewer_to_successor(
     # Given: an authorized offer paused at the control-transport boundary before executable dispatch
     helper = helper_script(tmp_path)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     paused, release, replacement_entered = Event(), Event(), Event()
     original_request = HelperClient.request
 
@@ -1101,7 +1384,7 @@ def test_native_process_death_never_marks_partial_file_complete(tmp_path: Path) 
     # Given: a writer has only created its excluded partial path
     helper = helper_script(tmp_path)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         handle = recording.start(output, tmp_path / "clip.log")
@@ -1130,8 +1413,7 @@ def test_native_failure_pins_compatible_recording_for_unchanged_profile(
     # Given: a native startup, finalization, or runtime failure under a negotiated profile
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     first_output = tmp_path / "one.mp4"
     try:
         first = recording.start(first_output, tmp_path / "one.log")
@@ -1149,12 +1431,18 @@ def test_native_failure_pins_compatible_recording_for_unchanged_profile(
         retry = recording.start(retry_output, tmp_path / "two.log")
 
         # Then: recording proceeds through the compatible path rather than losing every native clip
-        assert isinstance(retry, LegacyHandle)
-        assert fallback.calls[-1] == ("start", retry_output)
-        assert commands(helper).count("start_recording") == native_start_count
+        assert retry is not None and retry.pid != first.pid
+        assert recording.stop(retry, retry_output)
+        assert commands(helper).count("start_recording") == native_start_count + 1
         if mode == "finish_failure":
-            assert "stop" not in commands(helper)
+            assert all(
+                record["request"]["command"] != "stop"
+                for record in requests(helper)
+                if record["pid"] == first.pid
+            )
             os.kill(first.pid, 0)
+        if mode == "reject_start":
+            assert recording.stop(first, first_output)
     finally:
         session.shutdown()
 
@@ -1163,8 +1451,7 @@ def test_negotiated_video_only_profile_stays_video_only_in_native_recorder(tmp_p
     # Given: preflight selected video-only recording rather than an audio conversion
     helper = helper_script(tmp_path)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     selected = profile(None, "none")
     recording.configure_profile(selected, video_codec="h264", audio_codec=None)
     output = tmp_path / "clip.mp4"
@@ -1181,7 +1468,6 @@ def test_negotiated_video_only_profile_stays_video_only_in_native_recorder(tmp_p
             if record["request"]["command"] == "start_recording"
         )
         assert start["audio_mode"] == "none"
-        assert fallback.calls == []
         assert output.exists()
     finally:
         session.shutdown()
@@ -1194,8 +1480,7 @@ def test_unknown_writer_stop_retires_owner_before_rotation_fallback(
     # Given: old and new rotation writers share a process that cannot confirm writer teardown
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     old_output, new_output = tmp_path / "old.mp4", tmp_path / "new.mp4"
     try:
         old = recording.start(old_output, tmp_path / "old.log")
@@ -1213,9 +1498,9 @@ def test_unknown_writer_stop_retires_owner_before_rotation_fallback(
             os.kill(old.pid, 0)
         assert not recording.is_alive(old)
         assert recording.stop(old, old_output) is False
-        assert isinstance(retry, LegacyHandle)
-        assert fallback.calls == [("start", retry_output)]
-        assert commands(helper).count("start_recording") == 2
+        assert retry is not None and retry.pid != old.pid
+        assert recording.stop(retry, retry_output)
+        assert commands(helper).count("start_recording") == 3
         assert not old_output.exists() and not new_output.exists()
     finally:
         session.shutdown()
@@ -1227,8 +1512,7 @@ def test_unconfirmed_owner_death_retains_recording_id_and_blocks_fallback(
     # Given: the operating-system boundary cannot retire an unresponsive owned helper
     helper = helper_script(tmp_path, "unretirable")
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    fallback = LegacyRecorder()
-    recording = recorder(session, fallback)
+    recording = recorder(session, helper)
     original_killpg = os.killpg
 
     def refuse_owned_group(group: int, requested_signal: int) -> None:
@@ -1244,7 +1528,6 @@ def test_unconfirmed_owner_death_retains_recording_id_and_blocks_fallback(
         assert recording.start(tmp_path / "two.mp4", tmp_path / "two.log") is None
 
         # Then: the original writer remains owned and no second recorder or writer starts
-        assert fallback.calls == []
         assert commands(helper).count("start_recording") == 1
         owned_pid = requests(helper)[0]["pid"]
         os.kill(owned_pid, 0)
@@ -1255,8 +1538,8 @@ def test_unconfirmed_owner_death_retains_recording_id_and_blocks_fallback(
         recovered = recording.start(retry_output, tmp_path / "three.log")
 
         # Then: fallback begins only after that same retained owner has died
-        assert isinstance(recovered, LegacyHandle)
-        assert fallback.calls == [("start", retry_output)]
+        assert recovered is not None and recovered.pid != owned_pid
+        assert recording.stop(recovered, retry_output)
         with pytest.raises(ProcessLookupError):
             os.kill(owned_pid, 0)
     finally:
@@ -1271,7 +1554,7 @@ def test_failed_preview_detach_blocks_replacement_and_preserves_recording(
     # Given: a healthy writer and native preview that will refuse or lose its detach confirmation
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
-    recording = recorder(session, LegacyRecorder())
+    recording = recorder(session, helper)
     output = tmp_path / "clip.mp4"
     try:
         handle = recording.start(output, tmp_path / "clip.log")

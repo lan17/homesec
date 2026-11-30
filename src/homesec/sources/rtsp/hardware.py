@@ -31,11 +31,9 @@ class HardwareAccelConfig:
 
 @dataclass(frozen=True, slots=True)
 class H264HardwareEncoder:
-    """Preview H.264 encoder derived from an ffmpeg hardware backend."""
+    """H.264 encoder selected for the detected libav hardware device."""
 
     ffmpeg_encoder: str
-    ffmpeg_global_args: tuple[str, ...] = ()
-    requires_hwupload: bool = False
 
 
 class HardwareAccelDetector:
@@ -127,14 +125,7 @@ class HardwareAccelDetector:
 
         match hwaccel:
             case "vaapi":
-                ffmpeg_global_args: tuple[str, ...] = ()
-                if config.hwaccel_device:
-                    ffmpeg_global_args = ("-vaapi_device", config.hwaccel_device)
-                return H264HardwareEncoder(
-                    ffmpeg_encoder="h264_vaapi",
-                    ffmpeg_global_args=ffmpeg_global_args,
-                    requires_hwupload=True,
-                )
+                return H264HardwareEncoder(ffmpeg_encoder="h264_vaapi")
             case "cuda":
                 return H264HardwareEncoder(ffmpeg_encoder="h264_nvenc")
             case "videotoolbox":

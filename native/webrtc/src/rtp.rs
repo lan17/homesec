@@ -28,6 +28,7 @@ pub struct Packet<'a> {
     pub payload: &'a [u8],
 }
 
+#[cfg(test)]
 impl<'a> Packet<'a> {
     pub fn parse(data: &'a [u8]) -> Option<Self> {
         if data.len() < 12 || data[0] >> 6 != 2 {
@@ -61,6 +62,7 @@ impl<'a> Packet<'a> {
 }
 
 pub struct Frame {
+    #[cfg(test)]
     pub timestamp: u32,
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -159,6 +161,7 @@ impl H264Assembler {
         }
         output.extend_from_slice(&data);
         Some(Frame {
+            #[cfg(test)]
             timestamp: packet.timestamp,
             keyframe,
             data: output,

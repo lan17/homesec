@@ -1,9 +1,10 @@
 //! Always-on camera motion input. Pixels stay here; Python consumes typed observations.
+use crate::camera_input::InspectionInput;
 use crate::decode::{GrayDecoder, GrayFrame};
+use crate::inspection_hardware;
 use crate::motion::{MotionConfig, MotionDetector};
 use crate::protocol::{Control, controls, output};
-use crate::rtp::Event;
-use crate::rtsp::RtspSource;
+use ffmpeg_next::{Packet, Rational, Rescale};
 use mio::{Events, Poll, Token, Waker};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -13,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const MAX_UNTIMED_PREFIX: usize = 8;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,15 +32,47 @@ struct Request {
     operation: Operation,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    #[default]
+    Software,
+    Vaapi,
+    Cuda,
+    Qsv,
+    Videotoolbox,
+}
+
+impl Backend {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Vaapi => "vaapi",
+            Self::Cuda => "cuda",
+            Self::Qsv => "qsv",
+            Self::Videotoolbox => "videotoolbox",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Input {
+    rtsp_url: String,
+    connect_timeout_s: f64,
+    io_timeout_s: f64,
+    #[serde(default)]
+    backend: Backend,
+    device: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Operation {
     Start {
-        rtsp_url: String,
+        #[serde(flatten)]
+        input: Input,
         motion_config: Settings,
         frame_queue_size: usize,
-        connect_timeout_s: f64,
-        io_timeout_s: f64,
     },
     ReadMotion {
         threshold: f64,
@@ -69,6 +103,8 @@ struct Reply {
     error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     observation: Option<Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motion_hardware_decode: Option<bool>,
     frame_available: bool,
 }
 
@@ -124,15 +160,13 @@ struct Worker {
 
 impl Worker {
     fn start(
-        url: String,
+        input: Input,
         settings: Settings,
         capacity: usize,
-        connect: f64,
-        io: f64,
         waker: Arc<Waker>,
     ) -> std::result::Result<Self, &'static str> {
         if capacity == 0
-            || [connect, io]
+            || [input.connect_timeout_s, input.io_timeout_s]
                 .iter()
                 .any(|v| !v.is_finite() || *v <= 0.0 || *v > 120.0)
         {
@@ -160,15 +194,14 @@ impl Worker {
             .name("motion-decode".into())
             .spawn(move || {
                 let result = prepare(
-                    url,
+                    input,
                     capacity,
-                    Duration::from_secs_f64(connect),
-                    Duration::from_secs_f64(io),
                     &thread_frames,
-                    &thread_stop,
+                    Arc::clone(&thread_stop),
                     &waker,
                 );
                 if let Err(code) = result
+                    && !thread_stop.load(Ordering::Acquire)
                     && let Ok(mut frames) = thread_frames.lock()
                 {
                     frames.failure = Some(code);
@@ -246,48 +279,144 @@ impl Drop for Worker {
     }
 }
 
-fn prepare(
-    url: String,
-    capacity: usize,
-    connect: Duration,
-    io: Duration,
-    frames: &Mutex<Frames>,
-    stop: &AtomicBool,
-    main_waker: &Waker,
-) -> std::result::Result<(), &'static str> {
-    let mut poll = Poll::new().map_err(|_| "motion_worker_failed")?;
-    let waker =
-        Arc::new(Waker::new(poll.registry(), Token(0)).map_err(|_| "motion_worker_failed")?);
-    let source = RtspSource::start(url, connect, io, waker)?;
-    let mut decoder = GrayDecoder::new()?;
-    let mut events = Events::with_capacity(4);
-    while !stop.load(Ordering::Acquire) {
-        // Bound each batch so an always-readable camera cannot starve cancellation.
-        for _ in 0..32 {
-            if stop.load(Ordering::Acquire) {
+struct MotionClock {
+    fallback_duration: i64,
+    pending: Vec<Packet>,
+    next: Option<i64>,
+}
+
+impl MotionClock {
+    fn new(rate: Rational, time_base: Rational) -> std::result::Result<Self, &'static str> {
+        if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
+            return Err("motion_timestamp_invalid");
+        }
+        let period = if rate.numerator() > 0 && rate.denominator() > 0 {
+            rate.invert()
+        } else {
+            Rational(1, 10)
+        };
+        Ok(Self {
+            fallback_duration: 1_i64.rescale(period, time_base).max(1),
+            pending: Vec::new(),
+            next: None,
+        })
+    }
+
+    fn push(
+        &mut self,
+        packet: Packet,
+        mut deliver: impl FnMut(&Packet) -> std::result::Result<(), &'static str>,
+    ) -> std::result::Result<(), &'static str> {
+        if self.next.is_none() {
+            let timestamp = packet.dts().or(packet.pts());
+            if timestamp.is_none() && self.pending.len() < MAX_UNTIMED_PREFIX {
+                self.pending.push(packet);
                 return Ok(());
             }
-            match source.try_recv()? {
-                Some(Event::Frame(frame)) => {
-                    let mut failed = false;
-                    decoder.push(&frame, |frame| {
-                        if let Ok(mut frames) = frames.lock() {
-                            frames.push(frame, capacity);
-                        } else {
-                            failed = true;
-                        }
-                        let _ = main_waker.wake();
-                    })?;
-                    if failed {
-                        return Err("motion_worker_failed");
-                    }
-                }
-                Some(Event::Info { .. } | Event::Audio { .. }) => {}
-                None => break,
-            }
+            // The first RTP access unit can be a valid IDR with no clock. Place
+            // the bounded prefix before the first timestamped packet so motion
+            // sees that image and keeps the original capture cadence.
+            let first = self
+                .pending
+                .iter()
+                .try_fold(timestamp.unwrap_or(0), |time, packet| {
+                    time.checked_sub(packet_duration(packet, self.fallback_duration))
+                        .ok_or("motion_timestamp_invalid")
+                })?;
+            self.next = Some(first);
         }
-        poll.poll(&mut events, Some(Duration::from_millis(20)))
-            .map_err(|_| "motion_worker_failed")?;
+        for mut packet in self.pending.drain(..).chain([packet]) {
+            let timestamp = packet
+                .dts()
+                .or(packet.pts())
+                .or(self.next)
+                .ok_or("motion_timestamp_invalid")?;
+            if packet.pts().is_none() && packet.dts().is_none() {
+                packet.set_pts(Some(timestamp));
+                packet.set_dts(Some(timestamp));
+            }
+            self.next = Some(
+                timestamp
+                    .checked_add(packet_duration(&packet, self.fallback_duration))
+                    .ok_or("motion_timestamp_invalid")?,
+            );
+            deliver(&packet)?;
+        }
+        Ok(())
+    }
+}
+
+fn packet_duration(packet: &Packet, fallback: i64) -> i64 {
+    if packet.duration() > 0 {
+        packet.duration()
+    } else {
+        fallback
+    }
+}
+
+fn prepare(
+    input: Input,
+    capacity: usize,
+    frames: &Mutex<Frames>,
+    stop: Arc<AtomicBool>,
+    main_waker: &Waker,
+) -> std::result::Result<(), &'static str> {
+    let mut source = InspectionInput::open_runtime(
+        &input.rtsp_url,
+        Duration::from_secs_f64(input.connect_timeout_s),
+        Duration::from_secs_f64(input.io_timeout_s),
+        Arc::clone(&stop),
+        false,
+    )?;
+    let (index, parameters, time_base, frame_rate) = {
+        let video = source
+            .input
+            .as_ref()
+            .ok_or("rtsp_source_failed")?
+            .streams()
+            .find(|stream| stream.parameters().medium() == ffmpeg_next::media::Type::Video)
+            .ok_or("motion_video_unavailable")?;
+        let rate =
+            if video.avg_frame_rate().numerator() > 0 && video.avg_frame_rate().denominator() > 0 {
+                video.avg_frame_rate()
+            } else {
+                video.rate()
+            };
+        (
+            video.index(),
+            video.parameters().clone(),
+            video.time_base(),
+            rate,
+        )
+    };
+    let decoder = inspection_hardware::open_video_decoder(
+        &parameters,
+        input.backend.name(),
+        input.device.as_deref(),
+    )?;
+    let mut decoder =
+        GrayDecoder::from_decoder(decoder, !matches!(input.backend, Backend::Software));
+    let mut clock = MotionClock::new(frame_rate, time_base)?;
+    while !stop.load(Ordering::Acquire) {
+        let packet = source.read()?.ok_or("rtsp_source_failed")?;
+        if packet.stream() != index {
+            continue;
+        }
+        clock.push(packet, |packet| {
+            let mut failed = false;
+            decoder.push_packet(packet, time_base, |frame| {
+                if let Ok(mut frames) = frames.lock() {
+                    frames.push(frame, capacity);
+                } else {
+                    failed = true;
+                }
+                let _ = main_waker.wake();
+            })?;
+            if failed {
+                return Err("motion_worker_failed");
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -311,6 +440,7 @@ pub fn run() -> Result<()> {
     output(&Reply {
         event: Some("ready"),
         ok: true,
+        motion_hardware_decode: Some(true),
         ..Reply::default()
     })?;
     loop {
@@ -326,21 +456,17 @@ pub fn run() -> Result<()> {
             let id = request.request_id;
             match request.operation {
                 Operation::Start {
-                    rtsp_url,
+                    input,
                     motion_config,
                     frame_queue_size,
-                    connect_timeout_s,
-                    io_timeout_s,
                 } => {
                     if worker.is_some() {
                         output(&Reply::error(id, "motion_already_started"))?;
                     } else {
                         match Worker::start(
-                            rtsp_url,
+                            input,
                             motion_config,
                             frame_queue_size,
-                            connect_timeout_s,
-                            io_timeout_s,
                             Arc::clone(&waker),
                         ) {
                             Ok(value) => {

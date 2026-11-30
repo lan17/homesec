@@ -37,16 +37,6 @@ def preview_playlist_path(storage_dir: Path, camera_name: str) -> Path:
     return preview_camera_dir(storage_dir, camera_name) / "playlist.m3u8"
 
 
-def preview_ffmpeg_log_path(storage_dir: Path, camera_name: str) -> Path:
-    """Return the camera-scoped ffmpeg stderr log path."""
-    return preview_camera_dir(storage_dir, camera_name) / "preview_ffmpeg.log"
-
-
-def preview_segment_filename_pattern(storage_dir: Path, camera_name: str) -> Path:
-    """Return the ffmpeg segment filename pattern for a camera."""
-    return preview_camera_dir(storage_dir, camera_name) / "segment_%06d.ts"
-
-
 def preview_segment_path(storage_dir: Path, camera_name: str, segment_name: str) -> Path:
     """Return the path for a validated segment file."""
     if not is_preview_segment_name(segment_name):

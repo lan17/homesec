@@ -1,10 +1,9 @@
 //! Camera-local media worker with bounded media buffers. str0m owns the WebRTC protocols.
-#[cfg(test)]
-#[path = "../tests/support/burst_rtp.rs"]
-mod burst_rtp;
 mod camera_input;
 mod decode;
 mod engine;
+mod hls_hardware;
+mod hls_worker;
 mod inspection;
 mod inspection_hardware;
 mod motion;
@@ -12,20 +11,21 @@ mod motion_worker;
 mod preview;
 mod protocol;
 mod recording;
+mod recording_audio;
 mod rtp;
-mod rtp_receiver;
 mod rtsp;
 #[cfg(test)]
 #[path = "../tests/support/rtsp_camera.rs"]
 mod rtsp_camera;
 mod shared_worker;
+mod video_decoder;
 
 use clap::Parser;
 use std::net::IpAddr;
 
 #[derive(Parser)]
 struct Options {
-    #[arg(long, required_unless_present_any = ["motion", "shared", "inspect"])]
+    #[arg(long, required_unless_present_any = ["motion", "shared", "inspect", "hls"])]
     advertised_ip: Option<IpAddr>,
     #[arg(long)]
     motion: bool,
@@ -33,6 +33,8 @@ struct Options {
     shared: bool,
     #[arg(long, conflicts_with_all = ["motion", "shared"])]
     inspect: bool,
+    #[arg(long, conflicts_with_all = ["motion", "shared", "inspect"])]
+    hls: bool,
     #[arg(long, default_value_t = 8189)]
     udp_port_start: u16,
     #[arg(long, default_value_t = 8199)]
@@ -53,6 +55,8 @@ fn main() {
         inspection::run()
     } else if options.motion {
         motion_worker::run()
+    } else if options.hls {
+        hls_worker::run()
     } else {
         engine::run(options)
     };

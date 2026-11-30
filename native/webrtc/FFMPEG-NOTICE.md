@@ -1,10 +1,10 @@
 # Bundled FFmpeg notice
 
-The HomeSec native helper statically links FFmpeg 8.1.3, x264 and libopus for
+The HomeSec native helper statically links FFmpeg 8.1.3, x264, libopus, and dav1d 1.5.5 for
 camera demuxing, decoding, motion preparation, recording and preview encoding.
 The pinned software build enables FFmpeg's built-in decoders and parsers, AAC encoding,
-MP4-compatible audio copy inputs, G.711/Opus decoding, and audio resampling for
-inspection trials. Linux hardware adapters and their source/license obligations
+MP4-compatible audio copy inputs, G.711/Opus decoding, audio resampling, and
+MPEG-TS/HLS muxing. Software AV1 decoding uses dav1d. Linux hardware adapters and their source/license obligations
 are described in [`HARDWARE-NOTICE.md`](HARDWARE-NOTICE.md); macOS uses the
 system VideoToolbox framework. Compiled support is separate from available
 devices and successful decode evidence.
@@ -32,19 +32,22 @@ SHA-256: `7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3`
 `native/webrtc/build_native.py` in the corresponding
 [HomeSec source revision](https://github.com/lan17/homesec) contains the complete
 configure/build recipe and the narrow HomeSec changes to
-`libavformat/rtsp.c`, `libavformat/rtspcodes.h`, and `libavcodec/h264_parser.c`.
-Those changes bound RTSP control messages and incomplete H.264 access units,
-and preserve explicit RTSP 453 capacity rejection or bounded explicit session-limit
-reason phrases as a private error tag
-without parsing logs or colliding with generic system errors; the source is not
-unmodified upstream FFmpeg.
+`libavformat/rtsp.c`, `libavformat/rtsp.h`, `libavformat/rtspdec.c`,
+`libavformat/rtspcodes.h`, `libavformat/rtpdec_qt.c`, and
+`libavcodec/h264_parser.c`. The patches bound RTSP control messages and incomplete
+H.264 access units, map explicit RTSP session limits to a private error tag, and
+preserve ALAC codec metadata from QuickTime RTP during stream probing. The
+RTSP demuxer also supports separate TCP handshake and media I/O deadlines.
 
 From that checkout, run `make rust-build` to verify the source archives,
 reapply the source changes, build the private static libraries and rebuild the
 helper. Downloads and build workspaces use an owned temporary cache; immutable
 installations retain the license texts. Docker installs this notice and the
-FFmpeg license texts under `/usr/share/licenses/homesec-ffmpeg/`.
-The Docker image also contains the verified FFmpeg/x264/Opus/OpenCV/hardware-adapter source
+FFmpeg license texts under `/usr/share/licenses/homesec-ffmpeg/`. The dav1d BSD
+license is installed at `/usr/share/licenses/homesec-dav1d/COPYING`. The camera
+and clip-preparation builds share the same pinned dav1d source archive and
+SHA-256 in `native/webrtc/build_native.py`.
+The Docker image contains the verified FFmpeg/x264/Opus/OpenCV/dav1d/hardware-adapter source
 archives and the corresponding HomeSec native source/build recipe under
 `/usr/share/homesec-native/source/`. Extract `homesec-native-source.tar.gz`
 to obtain the helper's source, Cargo manifest/lockfile, vendored Retina changes,

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread, current_thread
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,7 @@ from tests.homesec.inspection_helpers import inspection_helper, inspection_reque
 
 from homesec.sources.rtsp.discovery import CameraProbeResult, ProbeStreamInfo
 from homesec.sources.rtsp.hardware import H264HardwareEncoder, HardwareAccelConfig
+from homesec.sources.rtsp.hls_client import HlsOptions, HlsWorker, _HlsReply
 from homesec.sources.rtsp.live_publisher import (
     CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON,
     HLSLivePublisher,
@@ -23,6 +25,62 @@ from homesec.sources.rtsp.live_publisher import (
     LivePublisherState,
     LivePublisherStatus,
 )
+
+
+def test_classifies_session_limit_when_reply_drains_during_worker_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A worker exits after emitting a terminal message still on its pipe.
+    helper = tmp_path / "hls-worker"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "print(json.dumps({'event': 'ready', 'ok': True}), flush=True)\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'request_id': request['request_id'], 'ok': True}), flush=True)\n"
+        "print(json.dumps({'event': 'hls_failed', 'error_code': 'session_limit'}), flush=True)\n"
+    )
+    helper.chmod(0o700)
+    cleanup_started = Event()
+    on_message = HlsWorker._on_message
+    stop = HlsWorker.stop
+
+    def wait_for_cleanup(worker: HlsWorker, message: _HlsReply) -> None:
+        if message.event == "hls_failed":
+            cleanup_started.wait(timeout=2.0)
+        on_message(worker, message)
+
+    def release_reply(worker: HlsWorker) -> None:
+        cleanup_started.set()
+        stop(worker)
+
+    monkeypatch.setattr(HlsWorker, "_on_message", wait_for_cleanup)
+    monkeypatch.setattr(HlsWorker, "stop", release_reply)
+    publisher = HLSLivePublisher(
+        camera_name="entrance",
+        rtsp_url="rtsp://camera.test/front",
+        storage_dir=tmp_path / "hls",
+        segment_duration_ms=500,
+        live_window_segments=3,
+        idle_timeout_s=30,
+        audio_enabled=False,
+        video_codec="copy",
+        rtsp_connect_timeout_s=2,
+        rtsp_io_timeout_s=2,
+        inspection_helper_path=str(helper),
+        background_maintenance=False,
+    )
+
+    # When: Preview observes worker exit and reaps the child.
+    try:
+        result = publisher.ensure_active()
+
+        # Then: The typed camera refusal reaches its caller.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert result.reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
+        assert publisher.status().last_error == "session_limit"
+    finally:
+        publisher.shutdown()
 
 
 class FakeClock:
@@ -90,6 +148,7 @@ class FakeProc:
     def __init__(self, *, pid: int, returncode: int | None = None) -> None:
         self.pid = pid
         self.returncode = returncode
+        self.error_code: str | None = None
         self.terminate_calls = 0
         self.kill_calls = 0
         self.wait_timeouts: list[float | None] = []
@@ -110,10 +169,31 @@ class FakeProc:
         self.returncode = -9
 
 
-class _Writable(Protocol):
-    def write(self, text: str) -> object: ...
+class FakeWorker:
+    def __init__(self, start: Callable[[HlsOptions], FakeProc]) -> None:
+        self._start = start
+        self.proc: FakeProc | None = None
 
-    def flush(self) -> None: ...
+    @property
+    def error_code(self) -> str | None:
+        return self.proc.error_code if self.proc is not None else None
+
+    def start(self, options: HlsOptions) -> None:
+        self.proc = self._start(options)
+
+    def poll(self) -> int | None:
+        return self.proc.poll() if self.proc is not None else None
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+
+
+def _worker_factory(start: Callable[[HlsOptions], FakeProc]) -> Callable[[str], FakeWorker]:
+    def construct(_helper_path: str) -> FakeWorker:
+        return FakeWorker(start)
+
+    return construct
 
 
 def _write_live_output(*, playlist_path: Path, segment_pattern: Path) -> None:
@@ -180,58 +260,48 @@ def _make_publisher(
     )
 
 
-def _fake_popen_factory(
+def _fake_start_factory(
     calls: list[dict[str, object]],
     *,
     make_output: bool = True,
     returncode: int | None = None,
-    stderr_text: str = "",
-    on_spawn: Callable[[FakeProc, list[str]], None] | None = None,
-) -> Callable[..., FakeProc]:
-    # Use an implausibly high PID so test cleanup never risks signaling a real process group.
-    next_pid = 900_000_000
-
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
-        nonlocal next_pid
-        proc = FakeProc(pid=next_pid, returncode=returncode)
-        next_pid += 1
-
-        calls.append(
-            {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
-                "proc": proc,
-            }
-        )
-
+    error_code: str | None = None,
+    on_spawn: Callable[[FakeProc, HlsOptions], None] | None = None,
+) -> Callable[[HlsOptions], FakeProc]:
+    def start(options: HlsOptions) -> FakeProc:
+        proc = FakeProc(pid=900_000_000 + len(calls), returncode=returncode)
+        proc.error_code = error_code
+        calls.append({"options": options, "proc": proc})
         if on_spawn is not None:
-            on_spawn(proc, list(cmd))
-
-        if stderr_text and hasattr(stderr, "write") and hasattr(stderr, "flush"):
-            stderr_handle = cast(_Writable, stderr)
-            stderr_handle.write(stderr_text)
-            stderr_handle.flush()
-
+            on_spawn(proc, options)
         if make_output:
-            playlist_path = Path(cmd[-1])
-            segment_pattern = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+            output_dir = Path(options.output_dir)
             _write_live_output(
-                playlist_path=playlist_path,
-                segment_pattern=segment_pattern,
+                playlist_path=output_dir / "playlist.m3u8",
+                segment_pattern=output_dir / "segment_%06d.ts",
             )
-
         return proc
 
-    return fake_popen
+    return start
+
+
+def _fake_worker_factory(
+    calls: list[dict[str, object]],
+    *,
+    make_output: bool = True,
+    returncode: int | None = None,
+    error_code: str | None = None,
+    on_spawn: Callable[[FakeProc, HlsOptions], None] | None = None,
+) -> Callable[[str], FakeWorker]:
+    return _worker_factory(
+        _fake_start_factory(
+            calls,
+            make_output=make_output,
+            returncode=returncode,
+            error_code=error_code,
+            on_spawn=on_spawn,
+        )
+    )
 
 
 def test_ensure_active_is_idempotent_and_cleans_stale_window(tmp_path: Path) -> None:
@@ -247,13 +317,13 @@ def test_ensure_active_is_idempotent_and_cleans_stale_window(tmp_path: Path) -> 
 
     # When: Activating preview twice
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first = publisher.ensure_active()
         second = publisher.ensure_active()
 
-    # Then: ffmpeg starts once and the live window is recreated in the camera-scoped path
+    # Then: HLS worker starts once and the live window is recreated in the camera-scoped path
     assert first == LivePublisherStatus(
         state=LivePublisherState.READY,
         viewer_count=0,
@@ -261,14 +331,12 @@ def test_ensure_active_is_idempotent_and_cleans_stale_window(tmp_path: Path) -> 
     )
     assert second == first
     assert len(calls) == 1
-    assert calls[0]["start_new_session"] is True
     assert not stale_file.exists()
     assert (stale_dir / "playlist.m3u8").exists()
     assert (stale_dir / "segment_000000.ts").exists()
-    cmd = cast(list[str], calls[0]["cmd"])
-    assert "-f" in cmd
-    assert "hls" in cmd
-    assert "delete_segments+append_list+omit_endlist+program_date_time+temp_file" in cmd
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.segment_duration_ms == 1000
+    assert options.live_window_segments == 4
 
 
 def test_ensure_active_refuses_when_stale_window_cannot_be_cleaned(tmp_path: Path) -> None:
@@ -289,13 +357,13 @@ def test_ensure_active_refuses_when_stale_window_cannot_be_cleaned(tmp_path: Pat
             side_effect=OSError("device busy"),
         ),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls, make_output=False),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls, make_output=False),
         ),
     ):
         result = publisher.ensure_active()
 
-    # Then: Startup is refused before ffmpeg spawn instead of reusing stale readiness signals
+    # Then: Startup is refused before HLS worker spawn instead of reusing stale readiness signals
     assert isinstance(result, LivePublisherStartRefusal)
     assert result.reason == LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
     assert calls == []
@@ -317,22 +385,20 @@ def test_auto_codec_prefers_copy_for_h264_and_aac(tmp_path: Path) -> None:
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         result = publisher.ensure_active()
 
-    # Then: The HLS ffmpeg path copy-remuxes both tracks
+    # Then: The HLS HLS worker path copy-remuxes both tracks
     assert result == LivePublisherStatus(
         state=LivePublisherState.READY,
         viewer_count=0,
         idle_shutdown_at=5.0,
     )
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "copy"
-    assert cmd[cmd.index("-c:a") + 1] == "copy"
-    assert "libx264" not in cmd
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "copy"
+    assert options.audio_mode == "copy"
 
 
 def test_auto_codec_transcodes_mp4_safe_but_hls_unsafe_audio(tmp_path: Path) -> None:
@@ -346,8 +412,8 @@ def test_auto_codec_transcodes_mp4_safe_but_hls_unsafe_audio(tmp_path: Path) -> 
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         result = publisher.ensure_active()
 
@@ -357,11 +423,9 @@ def test_auto_codec_transcodes_mp4_safe_but_hls_unsafe_audio(tmp_path: Path) -> 
         viewer_count=0,
         idle_shutdown_at=5.0,
     )
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "copy"
-    assert cmd[cmd.index("-c:a") + 1] == "aac"
-    assert cmd[cmd.index("-b:a") + 1] == "128k"
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "copy"
+    assert options.audio_mode == "aac"
 
 
 def test_h264_codec_copies_already_h264_video(tmp_path: Path) -> None:
@@ -377,8 +441,8 @@ def test_h264_codec_copies_already_h264_video(tmp_path: Path) -> None:
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         result = publisher.ensure_active()
 
@@ -388,12 +452,9 @@ def test_h264_codec_copies_already_h264_video(tmp_path: Path) -> None:
         viewer_count=0,
         idle_shutdown_at=5.0,
     )
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "copy"
-    assert cmd[cmd.index("-c:a") + 1] == "aac"
-    assert "libx264" not in cmd
-    assert "-preset" not in cmd
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "copy"
+    assert options.audio_mode == "aac"
 
 
 def test_auto_codec_transcodes_non_browser_safe_source(tmp_path: Path) -> None:
@@ -407,22 +468,20 @@ def test_auto_codec_transcodes_non_browser_safe_source(tmp_path: Path) -> None:
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         result = publisher.ensure_active()
 
-    # Then: The HLS ffmpeg path transcodes to H.264 video and AAC audio
+    # Then: The HLS HLS worker path transcodes to H.264 video and AAC audio
     assert result == LivePublisherStatus(
         state=LivePublisherState.READY,
         viewer_count=0,
         idle_shutdown_at=5.0,
     )
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "libx264"
-    assert cmd[cmd.index("-c:a") + 1] == "aac"
-    assert cmd[cmd.index("-b:a") + 1] == "128k"
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "libx264"
+    assert options.audio_mode == "aac"
 
 
 def test_transcode_prefers_matching_hardware_encoder_when_available(tmp_path: Path) -> None:
@@ -442,8 +501,8 @@ def test_transcode_prefers_matching_hardware_encoder_when_available(tmp_path: Pa
             return_value=H264HardwareEncoder(ffmpeg_encoder="h264_videotoolbox"),
         ),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ),
     ):
         result = publisher.ensure_active()
@@ -454,10 +513,8 @@ def test_transcode_prefers_matching_hardware_encoder_when_available(tmp_path: Pa
         viewer_count=0,
         idle_shutdown_at=5.0,
     )
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "h264_videotoolbox"
-    assert "libx264" not in cmd
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "h264_videotoolbox"
 
 
 def test_hardware_transcode_falls_back_to_software_when_encoder_startup_fails(
@@ -471,38 +528,19 @@ def test_hardware_transcode_falls_back_to_software_when_encoder_startup_fails(
         hwaccel_config=HardwareAccelConfig(hwaccel="cuda"),
     )
     calls: list[dict[str, object]] = []
-    hardware_spawn = _fake_popen_factory(
+    hardware_spawn = _fake_start_factory(
         calls,
         make_output=False,
         returncode=1,
-        stderr_text="Error initializing output stream",
+        error_code="preview_encoder_unavailable",
     )
-    software_spawn = _fake_popen_factory(calls)
+    software_spawn = _fake_start_factory(calls)
 
-    def _fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **kwargs: object,
-    ) -> FakeProc:
-        video_encoder = cmd[cmd.index("-c:v") + 1]
+    def fake_start(options: HlsOptions) -> FakeProc:
+        video_encoder = options.video_mode
         if video_encoder == "h264_nvenc":
-            return hardware_spawn(
-                cmd,
-                stdout=stdout,
-                stderr=stderr,
-                start_new_session=start_new_session,
-                **kwargs,
-            )
-        return software_spawn(
-            cmd,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=start_new_session,
-            **kwargs,
-        )
+            return hardware_spawn(options)
+        return software_spawn(options)
 
     # When: Activating preview
     with (
@@ -511,8 +549,8 @@ def test_hardware_transcode_falls_back_to_software_when_encoder_startup_fails(
             return_value=H264HardwareEncoder(ffmpeg_encoder="h264_nvenc"),
         ),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen,
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_worker_factory(fake_start),
         ),
     ):
         result = publisher.ensure_active()
@@ -524,12 +562,10 @@ def test_hardware_transcode_falls_back_to_software_when_encoder_startup_fails(
         idle_shutdown_at=5.0,
     )
     assert len(calls) == 2
-    first_cmd = calls[0]["cmd"]
-    second_cmd = calls[1]["cmd"]
-    assert isinstance(first_cmd, list)
-    assert isinstance(second_cmd, list)
-    assert first_cmd[first_cmd.index("-c:v") + 1] == "h264_nvenc"
-    assert second_cmd[second_cmd.index("-c:v") + 1] == "libx264"
+    first = cast(HlsOptions, calls[0]["options"])
+    second = cast(HlsOptions, calls[1]["options"])
+    assert first.video_mode == "h264_nvenc"
+    assert second.video_mode == "libx264"
 
 
 def test_hardware_transcode_does_not_retry_software_on_session_budget_exhaustion(
@@ -551,12 +587,12 @@ def test_hardware_transcode_does_not_retry_software_on_session_budget_exhaustion
             return_value=H264HardwareEncoder(ffmpeg_encoder="h264_nvenc"),
         ),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(
                 calls,
                 make_output=False,
                 returncode=1,
-                stderr_text="Too many clients already connected",
+                error_code="session_limit",
             ),
         ),
     ):
@@ -566,19 +602,18 @@ def test_hardware_transcode_does_not_retry_software_on_session_budget_exhaustion
     assert isinstance(result, LivePublisherStartRefusal)
     assert result.reason == LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
     assert len(calls) == 1
-    cmd = calls[0]["cmd"]
-    assert isinstance(cmd, list)
-    assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    options = cast(HlsOptions, calls[0]["options"])
+    assert options.video_mode == "h264_nvenc"
 
 
 def test_request_stop_terminates_process_and_removes_live_window(tmp_path: Path) -> None:
-    """Explicit stop should terminate ffmpeg and remove playlist and segments."""
+    """Explicit stop should terminate HLS worker and remove playlist and segments."""
     # Given: An active preview publisher
     publisher = _make_publisher(tmp_path)
     calls: list[dict[str, object]] = []
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         _ = publisher.ensure_active()
 
@@ -589,20 +624,20 @@ def test_request_stop_terminates_process_and_removes_live_window(tmp_path: Path)
     # When: Force-stopping preview
     publisher.request_stop()
 
-    # Then: ffmpeg is terminated and the live files are cleaned up
+    # Then: HLS worker is terminated and the live files are cleaned up
     assert proc.terminate_calls == 1
     assert not camera_dir.exists()
     assert publisher.status() == LivePublisherStatus(state=LivePublisherState.IDLE, viewer_count=0)
 
 
 def test_request_stop_reports_error_when_process_does_not_stop_cleanly(tmp_path: Path) -> None:
-    """Explicit stop should fail closed when ffmpeg teardown does not complete."""
-    # Given: An active preview publisher whose ffmpeg stop path reports failure
+    """Explicit stop should fail closed when HLS worker teardown does not complete."""
+    # Given: An active preview publisher whose HLS worker stop path reports failure
     publisher = _make_publisher(tmp_path)
     calls: list[dict[str, object]] = []
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         _ = publisher.ensure_active()
 
@@ -612,16 +647,18 @@ def test_request_stop_reports_error_when_process_does_not_stop_cleanly(tmp_path:
     with patch.object(
         publisher,
         "_terminate_process",
-        return_value="Preview ffmpeg could not be stopped cleanly",
+        return_value="Preview HLS worker could not be stopped cleanly",
     ):
         publisher.request_stop()
 
     # Then: The publisher surfaces the stop failure instead of reporting a clean idle stop
-    assert not camera_dir.exists()
+    assert camera_dir.exists()
+    assert isinstance(publisher.ensure_active(), LivePublisherStartRefusal)
+    assert len(calls) == 1
     assert publisher.status() == LivePublisherStatus(
         state=LivePublisherState.ERROR,
         viewer_count=0,
-        last_error="Preview ffmpeg could not be stopped cleanly",
+        last_error="Preview HLS worker could not be stopped cleanly",
     )
 
 
@@ -631,8 +668,8 @@ def test_request_stop_reports_error_when_live_window_cleanup_fails(tmp_path: Pat
     publisher = _make_publisher(tmp_path)
     calls: list[dict[str, object]] = []
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         _ = publisher.ensure_active()
 
@@ -667,8 +704,8 @@ def test_request_stop_allows_maintenance_thread_to_exit(tmp_path: Path) -> None:
     )
     calls: list[dict[str, object]] = []
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         _ = publisher.ensure_active()
 
@@ -692,8 +729,8 @@ def test_idle_shutdown_stops_preview_after_viewers_go_inactive(tmp_path: Path) -
     publisher = _make_publisher(tmp_path, clock=clock, idle_timeout_s=5.0)
     calls: list[dict[str, object]] = []
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         _ = publisher.ensure_active()
     publisher.note_viewer_activity("viewer-1")
@@ -732,8 +769,8 @@ def test_recording_priority_sheds_active_preview_and_refuses_restart(
     calls: list[dict[str, object]] = []
     with caplog.at_level(logging.INFO, logger="homesec.sources.rtsp.live_publisher"):
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ):
             _ = publisher.ensure_active()
         proc = calls[0]["proc"]
@@ -769,8 +806,8 @@ def test_allow_during_recording_keeps_active_preview_and_allows_restart(
     with (
         caplog.at_level(logging.INFO, logger="homesec.sources.rtsp.live_publisher"),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ),
     ):
         first = publisher.ensure_active()
@@ -809,8 +846,8 @@ def test_allow_during_recording_allows_start_while_recording_is_active(tmp_path:
 
     # When: Activating preview during recording
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         result = publisher.ensure_active()
 
@@ -834,8 +871,8 @@ def test_concurrent_preview_downgrade_blocks_only_while_recording(tmp_path: Path
 
     # When: Preview starts while the camera is not recording
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         started = publisher.ensure_active()
         proc = calls[0]["proc"]
@@ -879,12 +916,12 @@ def test_downgraded_preview_crash_reports_error_when_not_recording(tmp_path: Pat
     calls: list[dict[str, object]] = []
     publisher.downgrade_concurrent_preview(reason)
 
-    # When: Preview starts because recording is inactive, then ffmpeg exits unexpectedly
+    # When: Preview starts because recording is inactive, then HLS worker exits unexpectedly
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
-            stderr_text="Encoder died after startup.\n",
+            error_code="hls_write_failed",
         ),
     ):
         started = publisher.ensure_active()
@@ -900,7 +937,7 @@ def test_downgraded_preview_crash_reports_error_when_not_recording(tmp_path: Pat
         state=LivePublisherState.ERROR,
         viewer_count=0,
         degraded_reason=reason,
-        last_error="Encoder died after startup.",
+        last_error="hls_write_failed",
     )
 
 
@@ -909,7 +946,7 @@ def test_repeated_start_failures_while_recording_downgrade_concurrent_preview(
     caplog,
 ) -> None:
     """Two preview startup failures during recording should trigger a runtime downgrade."""
-    # Given: A concurrent-preview publisher whose ffmpeg start fails while recording is active
+    # Given: A concurrent-preview publisher whose HLS worker start fails while recording is active
     publisher = _make_publisher(tmp_path, recording_policy="allow_during_recording")
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
@@ -918,12 +955,12 @@ def test_repeated_start_failures_while_recording_downgrade_concurrent_preview(
     with (
         caplog.at_level(logging.WARNING, logger="homesec.sources.rtsp.live_publisher"),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(
                 calls,
                 make_output=False,
                 returncode=1,
-                stderr_text="Too many clients already connected.\n",
+                error_code="session_limit",
             ),
         ),
     ):
@@ -959,14 +996,7 @@ def test_temporary_start_failures_while_recording_do_not_downgrade_concurrent_pr
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         call_index = len(calls)
         proc = FakeProc(
             pid=905_000_000 + call_index,
@@ -974,17 +1004,14 @@ def test_temporary_start_failures_while_recording_do_not_downgrade_concurrent_pr
         )
         calls.append(
             {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
+                "options": options,
                 "proc": proc,
             }
         )
         if call_index < 2:
             return proc
-        playlist_path = Path(cmd[-1])
-        segment_pattern = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+        playlist_path = Path(options.output_dir) / "playlist.m3u8"
+        segment_pattern = Path(options.output_dir) / "segment_%06d.ts"
         _write_live_output(
             playlist_path=playlist_path,
             segment_pattern=segment_pattern,
@@ -992,7 +1019,9 @@ def test_temporary_start_failures_while_recording_do_not_downgrade_concurrent_pr
         return proc
 
     # When: Preview startup fails twice without a session-budget signal, then succeeds
-    with patch("homesec.sources.rtsp.live_publisher.subprocess.Popen", side_effect=fake_popen):
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_worker_factory(fake_start)
+    ):
         first = publisher.ensure_active()
         second = publisher.ensure_active()
         third = publisher.ensure_active()
@@ -1014,14 +1043,7 @@ def test_successful_start_resets_recording_failure_counter(tmp_path: Path) -> No
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         call_index = len(calls)
         proc = FakeProc(
             pid=910_000_000 + call_index,
@@ -1029,28 +1051,25 @@ def test_successful_start_resets_recording_failure_counter(tmp_path: Path) -> No
         )
         calls.append(
             {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
+                "options": options,
                 "proc": proc,
             }
         )
         if call_index == 1:
-            playlist_path = Path(cmd[-1])
-            segment_pattern = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+            playlist_path = Path(options.output_dir) / "playlist.m3u8"
+            segment_pattern = Path(options.output_dir) / "segment_%06d.ts"
             _write_live_output(
                 playlist_path=playlist_path,
                 segment_pattern=segment_pattern,
             )
-        elif hasattr(stderr, "write") and hasattr(stderr, "flush"):
-            stderr_handle = cast(_Writable, stderr)
-            stderr_handle.write("Too many clients already connected.\n")
-            stderr_handle.flush()
+        else:
+            proc.error_code = "session_limit"
         return proc
 
     # When: A start failure is separated from the next failure by a successful preview
-    with patch("homesec.sources.rtsp.live_publisher.subprocess.Popen", side_effect=fake_popen):
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_worker_factory(fake_start)
+    ):
         first = publisher.ensure_active()
         second = publisher.ensure_active()
         publisher.request_stop()
@@ -1066,7 +1085,7 @@ def test_successful_start_resets_recording_failure_counter(tmp_path: Path) -> No
     assert publisher.status() == LivePublisherStatus(
         state=LivePublisherState.ERROR,
         viewer_count=0,
-        last_error="Too many clients already connected.",
+        last_error="session_limit",
     )
     assert len(calls) == 3
 
@@ -1079,39 +1098,28 @@ def test_intervening_temporary_start_failure_resets_recording_failure_counter(
     publisher = _make_publisher(tmp_path, recording_policy="allow_during_recording")
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
-    stderr_by_call = [
-        "Too many clients already connected.\n",
-        "Encoder failed before producing the first segment.\n",
-        "Too many clients already connected.\n",
+    error_by_call = [
+        "session_limit",
+        "hls_header_failed",
+        "session_limit",
     ]
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         call_index = len(calls)
         proc = FakeProc(pid=916_000_000 + call_index, returncode=1)
         calls.append(
             {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
+                "options": options,
                 "proc": proc,
             }
         )
-        if hasattr(stderr, "write") and hasattr(stderr, "flush"):
-            stderr_handle = cast(_Writable, stderr)
-            stderr_handle.write(stderr_by_call[call_index])
-            stderr_handle.flush()
+        proc.error_code = error_by_call[call_index]
         return proc
 
     # When: A generic preview failure lands between two session-budget failures
-    with patch("homesec.sources.rtsp.live_publisher.subprocess.Popen", side_effect=fake_popen):
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_worker_factory(fake_start)
+    ):
         first = publisher.ensure_active()
         second = publisher.ensure_active()
         third = publisher.ensure_active()
@@ -1126,7 +1134,7 @@ def test_intervening_temporary_start_failure_resets_recording_failure_counter(
     assert publisher.status() == LivePublisherStatus(
         state=LivePublisherState.ERROR,
         viewer_count=0,
-        last_error="Too many clients already connected.",
+        last_error="session_limit",
     )
     assert len(calls) == 3
 
@@ -1140,14 +1148,7 @@ def test_successful_start_separates_start_failure_from_early_exit(
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         call_index = len(calls)
         proc = FakeProc(
             pid=915_000_000 + call_index,
@@ -1155,20 +1156,15 @@ def test_successful_start_separates_start_failure_from_early_exit(
         )
         calls.append(
             {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
+                "options": options,
                 "proc": proc,
             }
         )
-        if call_index == 0 and hasattr(stderr, "write") and hasattr(stderr, "flush"):
-            stderr_handle = cast(_Writable, stderr)
-            stderr_handle.write("Too many clients already connected.\n")
-            stderr_handle.flush()
+        if call_index == 0:
+            proc.error_code = "session_limit"
         elif call_index == 1:
-            playlist_path = Path(cmd[-1])
-            segment_pattern = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+            playlist_path = Path(options.output_dir) / "playlist.m3u8"
+            segment_pattern = Path(options.output_dir) / "segment_%06d.ts"
             _write_live_output(
                 playlist_path=playlist_path,
                 segment_pattern=segment_pattern,
@@ -1176,7 +1172,9 @@ def test_successful_start_separates_start_failure_from_early_exit(
         return proc
 
     # When: The successful preview exits early after the initial start failure
-    with patch("homesec.sources.rtsp.live_publisher.subprocess.Popen", side_effect=fake_popen):
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_worker_factory(fake_start)
+    ):
         first = publisher.ensure_active()
         second = publisher.ensure_active()
         second_proc = calls[1]["proc"]
@@ -1203,12 +1201,12 @@ def test_repeated_early_exits_while_recording_downgrade_concurrent_preview(
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
 
-    # When: Two started preview ffmpeg processes exit early while recording is active
+    # When: Two started preview HLS worker processes exit early while recording is active
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
-            stderr_text="Too many clients already connected.\n",
+            error_code="session_limit",
         ),
     ):
         first_start = publisher.ensure_active()
@@ -1238,7 +1236,7 @@ def test_repeated_early_exits_while_recording_downgrade_concurrent_preview(
         state=LivePublisherState.IDLE,
         viewer_count=0,
         degraded_reason=CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON,
-        last_error="Too many clients already connected.",
+        last_error="session_limit",
     )
     assert isinstance(after_downgrade, LivePublisherStartRefusal)
     assert after_downgrade.reason == LivePublisherRefusalReason.RECORDING_PRIORITY
@@ -1257,17 +1255,17 @@ def test_non_session_early_exits_while_recording_do_not_downgrade_concurrent_pre
     tmp_path: Path,
 ) -> None:
     """Early exits without session-limit signals should not force recording-priority mode."""
-    # Given: A concurrent-preview publisher whose preview exits early with local ffmpeg errors
+    # Given: A concurrent-preview publisher whose preview exits early with local HLS worker errors
     publisher = _make_publisher(tmp_path, recording_policy="allow_during_recording")
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
 
-    # When: Two started preview ffmpeg processes exit early for non-session reasons
+    # When: Two started preview HLS worker processes exit early for non-session reasons
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
-            stderr_text="Encoder failed before producing the next segment.\n",
+            error_code="hls_write_failed",
         ),
     ):
         first_start = publisher.ensure_active()
@@ -1306,37 +1304,24 @@ def test_intervening_non_session_early_exit_resets_recording_failure_counter(
     publisher = _make_publisher(tmp_path, recording_policy="allow_during_recording")
     calls: list[dict[str, object]] = []
     publisher.sync_recording_active(True)
-    stderr_by_call = [
-        "Too many clients already connected.\n",
-        "Encoder failed after startup.\n",
-        "Too many clients already connected.\n",
+    error_by_call = [
+        "session_limit",
+        "hls_write_failed",
+        "session_limit",
     ]
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **_: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         call_index = len(calls)
         proc = FakeProc(pid=925_000_000 + call_index)
         calls.append(
             {
-                "cmd": list(cmd),
-                "stdout": stdout,
-                "stderr": stderr,
-                "start_new_session": start_new_session,
+                "options": options,
                 "proc": proc,
             }
         )
-        if hasattr(stderr, "write") and hasattr(stderr, "flush"):
-            stderr_handle = cast(_Writable, stderr)
-            stderr_handle.write(stderr_by_call[call_index])
-            stderr_handle.flush()
-        playlist_path = Path(cmd[-1])
-        segment_pattern = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+        proc.error_code = error_by_call[call_index]
+        playlist_path = Path(options.output_dir) / "playlist.m3u8"
+        segment_pattern = Path(options.output_dir) / "segment_%06d.ts"
         _write_live_output(
             playlist_path=playlist_path,
             segment_pattern=segment_pattern,
@@ -1344,7 +1329,9 @@ def test_intervening_non_session_early_exit_resets_recording_failure_counter(
         return proc
 
     # When: A generic early exit lands between two session-budget early exits
-    with patch("homesec.sources.rtsp.live_publisher.subprocess.Popen", side_effect=fake_popen):
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_worker_factory(fake_start)
+    ):
         first_start = publisher.ensure_active()
         first_proc = calls[0]["proc"]
         assert isinstance(first_proc, FakeProc)
@@ -1395,10 +1382,10 @@ def test_recording_activation_starts_early_exit_window_for_existing_preview(
 
     # When: recording starts after the preview is stable, then two previews exit immediately
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
-            stderr_text="Too many clients already connected.\n",
+            error_code="session_limit",
         ),
     ):
         first_start = publisher.ensure_active()
@@ -1426,7 +1413,7 @@ def test_recording_activation_starts_early_exit_window_for_existing_preview(
         state=LivePublisherState.IDLE,
         viewer_count=0,
         degraded_reason=CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON,
-        last_error="Too many clients already connected.",
+        last_error="session_limit",
     )
     assert len(calls) == 2
 
@@ -1447,8 +1434,8 @@ def test_later_preview_exits_while_recording_do_not_downgrade_concurrent_preview
 
     # When: Two preview processes exit after they have been stable for a while
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first_start = publisher.ensure_active()
         first_proc = calls[0]["proc"]
@@ -1481,19 +1468,19 @@ def test_later_preview_exits_while_recording_do_not_downgrade_concurrent_preview
 
 
 def test_start_failure_maps_session_budget_refusal_and_cleans_storage(tmp_path: Path) -> None:
-    """Immediate ffmpeg failure with session-limit hints should return a session-budget refusal."""
-    # Given: A publisher whose ffmpeg start fails with a session-limit error
+    """A typed session-limit failure should return a session-budget refusal."""
+    # Given: A publisher whose HLS worker start fails with a session-limit error
     publisher = _make_publisher(tmp_path)
     calls: list[dict[str, object]] = []
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             returncode=1,
-            stderr_text="Too many clients already connected.\n",
+            error_code="session_limit",
         ),
     ):
         result = publisher.ensure_active()
@@ -1504,14 +1491,20 @@ def test_start_failure_maps_session_budget_refusal_and_cleans_storage(tmp_path: 
     status = publisher.status()
     assert status.state == LivePublisherState.ERROR
     assert status.last_error is not None
-    assert "Too many clients" in status.last_error
+    assert status.last_error == "session_limit"
     assert not (tmp_path / "homesec" / "Front_Door_1").exists()
 
 
-def test_timeout_retry_aborts_when_failed_start_teardown_cannot_clean_up(tmp_path: Path) -> None:
-    """Timeout-option fallback should stop retrying when failed-start cleanup leaves stale state."""
+def test_hardware_fallback_aborts_when_failed_start_teardown_cannot_clean_up(
+    tmp_path: Path,
+) -> None:
+    """Hardware fallback should preserve ownership when failed-start cleanup is incomplete."""
     # Given: A publisher whose failed start cannot fully clean its live window
-    publisher = _make_publisher(tmp_path)
+    publisher = _make_publisher(
+        tmp_path,
+        discovery=FakeDiscovery(_probe_stream(video_codec="hevc", audio_codec="aac")),
+        hwaccel_config=HardwareAccelConfig(hwaccel="cuda"),
+    )
     calls: list[dict[str, object]] = []
     cleanup_calls = 0
     original_cleanup = publisher._cleanup_live_dir_locked
@@ -1523,50 +1516,53 @@ def test_timeout_retry_aborts_when_failed_start_teardown_cannot_clean_up(tmp_pat
             return False
         return original_cleanup()
 
-    # When: Activating preview with ffmpeg rejecting timeout options
+    # When: The hardware worker exits before readiness and cleanup fails
     with (
+        patch(
+            "homesec.sources.rtsp.hardware.HardwareAccelDetector.select_h264_encoder",
+            return_value=H264HardwareEncoder(ffmpeg_encoder="h264_nvenc"),
+        ),
         patch.object(
             publisher,
             "_cleanup_live_dir_locked",
             side_effect=cleanup_with_failed_stop,
         ),
         patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(
                 calls,
                 make_output=False,
                 returncode=1,
-                stderr_text="Unrecognized option 'rw_timeout'.\n",
+                error_code="hls_write_failed",
             ),
         ),
     ):
         result = publisher.ensure_active()
 
-    # Then: Startup fails closed instead of retrying a second ffmpeg launch
+    # Then: Startup reports cleanup failure and does not launch the software worker
     assert isinstance(result, LivePublisherStartRefusal)
     assert result.reason == LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
     assert len(calls) == 1
     status = publisher.status()
     assert status.state == LivePublisherState.ERROR
     assert status.last_error is not None
-    assert "rw_timeout" in status.last_error
     assert "Preview live output could not be removed" in status.last_error
 
 
-def test_non_session_limit_failure_does_not_map_generic_too_many_text(tmp_path: Path) -> None:
-    """Non-session ffmpeg errors should not be misclassified as session-budget refusals."""
-    # Given: A publisher whose ffmpeg start fails with a non-session "too many" error
+def test_media_write_failure_does_not_report_session_budget_exhaustion(tmp_path: Path) -> None:
+    """Non-session HLS worker errors should not be misclassified as session-budget refusals."""
+    # Given: A publisher whose HLS worker start fails with a generic write error
     publisher = _make_publisher(tmp_path)
     calls: list[dict[str, object]] = []
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             returncode=1,
-            stderr_text="Too many packets buffered for output stream 0:1.\n",
+            error_code="hls_write_failed",
         ),
     ):
         result = publisher.ensure_active()
@@ -1578,8 +1574,8 @@ def test_non_session_limit_failure_does_not_map_generic_too_many_text(tmp_path: 
 
 
 def test_startup_requires_running_process_when_ready_deadline_expires(tmp_path: Path) -> None:
-    """Startup should refuse readiness when ffmpeg exits before the deadline check completes."""
-    # Given: A publisher whose ffmpeg produces HLS files but exits at the startup deadline
+    """Startup should refuse readiness when HLS worker exits before the deadline check completes."""
+    # Given: A publisher whose HLS worker produces HLS files but exits at the startup deadline
     calls: list[dict[str, object]] = []
     spawn: dict[str, FakeProc | Path] = {}
 
@@ -1605,15 +1601,15 @@ def test_startup_requires_running_process_when_ready_deadline_expires(tmp_path: 
     clock = FakeClock(on_sleep=on_sleep)
     publisher = _make_publisher(tmp_path, clock=clock)
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         spawn["proc"] = proc
-        spawn["playlist_path"] = Path(cmd[-1])
-        spawn["segment_pattern"] = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+        spawn["playlist_path"] = Path(options.output_dir) / "playlist.m3u8"
+        spawn["segment_pattern"] = Path(options.output_dir) / "segment_%06d.ts"
 
     # When: Activating preview
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             on_spawn=on_spawn,
@@ -1621,12 +1617,12 @@ def test_startup_requires_running_process_when_ready_deadline_expires(tmp_path: 
     ):
         result = publisher.ensure_active()
 
-    # Then: Startup fails closed instead of reporting READY for a dead ffmpeg process
+    # Then: Startup fails closed instead of reporting READY for a dead HLS worker process
     assert isinstance(result, LivePublisherStartRefusal)
     assert result.reason == LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
     status = publisher.status()
     assert status.state == LivePublisherState.ERROR
-    assert status.last_error == "Preview publisher exited before producing HLS output"
+    assert status.last_error == "hls_worker_exited"
     assert not (tmp_path / "homesec" / "Front_Door_1").exists()
 
 
@@ -1655,15 +1651,15 @@ def test_slow_startup_arms_idle_timeout_from_ready_time(tmp_path: Path) -> None:
     clock = FakeClock(on_sleep=on_sleep)
     publisher = _make_publisher(tmp_path, clock=clock, idle_timeout_s=5.0)
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         spawn["proc"] = proc
-        spawn["playlist_path"] = Path(cmd[-1])
-        spawn["segment_pattern"] = Path(cmd[cmd.index("-hls_segment_filename") + 1])
+        spawn["playlist_path"] = Path(options.output_dir) / "playlist.m3u8"
+        spawn["segment_pattern"] = Path(options.output_dir) / "segment_%06d.ts"
 
     # When: Activating preview after a slow HLS startup
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             on_spawn=on_spawn,
@@ -1698,7 +1694,7 @@ def test_slow_startup_arms_idle_timeout_from_ready_time(tmp_path: Path) -> None:
 def test_waiting_activation_does_not_return_ready_until_start_completes(tmp_path: Path) -> None:
     """Concurrent callers should queue behind startup (even after spawn) and share its result."""
 
-    # Given: A publisher whose ffmpeg spawns but never produces HLS output
+    # Given: A publisher whose HLS worker spawns but never produces HLS output
     class _ThreadClock:
         def now(self) -> float:
             return time.monotonic()
@@ -1712,9 +1708,9 @@ def test_waiting_activation_does_not_return_ready_until_start_completes(tmp_path
     spawned = Event()
     start_results: dict[str, LivePublisherStatus | LivePublisherStartRefusal] = {}
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         _ = proc
-        _ = cmd
+        _ = options
         spawned.set()
 
     def run_ensure_active(name: str) -> None:
@@ -1722,8 +1718,8 @@ def test_waiting_activation_does_not_return_ready_until_start_completes(tmp_path
 
     # When: A second caller arrives while the first startup is still waiting for readiness
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             on_spawn=on_spawn,
@@ -1748,7 +1744,7 @@ def test_waiting_activation_does_not_return_ready_until_start_completes(tmp_path
 
 
 def test_waiting_activation_restarts_when_process_exits_before_waiter_wakes(tmp_path: Path) -> None:
-    """Queued activation callers should not return a stale READY after ffmpeg has already exited."""
+    """Queued activation callers should not return a stale READY after HLS worker has already exited."""
 
     # Given: A publisher whose first startup is slow enough for a second caller to queue behind it
     class _ControlledClock:
@@ -1775,43 +1771,30 @@ def test_waiting_activation_restarts_when_process_exits_before_waiter_wakes(tmp_
     first_proc: FakeProc | None = None
     start_results: dict[str, LivePublisherStatus | LivePublisherStartRefusal] = {}
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
-        _ = cmd
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
+        _ = options
         nonlocal first_proc
         if first_proc is None:
             first_proc = proc
             spawned.set()
 
-    first_spawn = _fake_popen_factory(
+    first_spawn = _fake_start_factory(
         calls,
         make_output=False,
         on_spawn=on_spawn,
     )
-    second_spawn = _fake_popen_factory(calls)
+    second_spawn = _fake_start_factory(calls)
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **kwargs: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         factory = first_spawn if len(calls) == 0 else second_spawn
-        return factory(
-            cmd,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=start_new_session,
-            **kwargs,
-        )
+        return factory(options)
 
     def run_ensure_active(name: str) -> None:
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=fake_popen,
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_worker_factory(fake_start),
     ):
         starter_thread = Thread(
             target=run_ensure_active,
@@ -1865,7 +1848,7 @@ def test_waiting_activation_restarts_when_process_exits_before_waiter_wakes(tmp_
 def test_request_stop_preempts_slow_startup_without_error(tmp_path: Path) -> None:
     """Explicit stop should cancel a slow startup instead of surfacing preview failure."""
 
-    # Given: A publisher whose ffmpeg process stays alive but never produces HLS output
+    # Given: A publisher whose HLS worker process stays alive but never produces HLS output
     class _ThreadClock:
         def now(self) -> float:
             return time.monotonic()
@@ -1879,15 +1862,15 @@ def test_request_stop_preempts_slow_startup_without_error(tmp_path: Path) -> Non
     spawned = Event()
     start_result: dict[str, LivePublisherStatus | LivePublisherStartRefusal] = {}
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         _ = proc
-        _ = cmd
+        _ = options
         spawned.set()
 
     def run_ensure_active() -> None:
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(
                 calls,
                 make_output=False,
                 on_spawn=on_spawn,
@@ -1916,7 +1899,7 @@ def test_request_stop_preempts_slow_startup_without_error(tmp_path: Path) -> Non
 def test_recording_priority_preempts_slow_startup(tmp_path: Path, caplog) -> None:
     """Recording activation should preempt a slow preview startup without blocking."""
 
-    # Given: A publisher whose ffmpeg process stays alive but never produces HLS output
+    # Given: A publisher whose HLS worker process stays alive but never produces HLS output
     class _ThreadClock:
         def now(self) -> float:
             return time.monotonic()
@@ -1930,15 +1913,15 @@ def test_recording_priority_preempts_slow_startup(tmp_path: Path, caplog) -> Non
     spawned = Event()
     start_result: dict[str, LivePublisherStatus | LivePublisherStartRefusal] = {}
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         _ = proc
-        _ = cmd
+        _ = options
         spawned.set()
 
     def run_ensure_active() -> None:
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(
                 calls,
                 make_output=False,
                 on_spawn=on_spawn,
@@ -2004,9 +1987,9 @@ def test_request_stop_clears_racing_start_failure_error(tmp_path: Path) -> None:
 
     original_set_error_locked = publisher._set_error_locked
 
-    def on_spawn(proc: FakeProc, cmd: list[str]) -> None:
+    def on_spawn(proc: FakeProc, options: HlsOptions) -> None:
         _ = proc
-        _ = cmd
+        _ = options
         spawned.set()
 
     def delayed_set_error_locked(
@@ -2026,8 +2009,8 @@ def test_request_stop_clears_racing_start_failure_error(tmp_path: Path) -> None:
     def run_ensure_active() -> None:
         with (
             patch(
-                "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-                side_effect=_fake_popen_factory(
+                "homesec.sources.rtsp.live_publisher.HlsWorker",
+                side_effect=_fake_worker_factory(
                     calls,
                     make_output=False,
                     on_spawn=on_spawn,
@@ -2068,7 +2051,7 @@ def test_request_stop_clears_racing_start_failure_error(tmp_path: Path) -> None:
 
 
 def test_request_stop_preempts_slow_probe_before_spawn(tmp_path: Path) -> None:
-    """Explicit stop should cancel startup before ffmpeg spawn when probing is slow."""
+    """Explicit stop should cancel startup before HLS worker spawn when probing is slow."""
 
     # Given: A publisher whose codec probe is still in flight
     class _ThreadClock:
@@ -2085,8 +2068,8 @@ def test_request_stop_preempts_slow_probe_before_spawn(tmp_path: Path) -> None:
 
     def run_ensure_active() -> None:
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ):
             start_result["result"] = publisher.ensure_active()
 
@@ -2099,7 +2082,7 @@ def test_request_stop_preempts_slow_probe_before_spawn(tmp_path: Path) -> None:
     discovery.release.set()
     ensure_thread.join(timeout=0.3)
 
-    # Then: Startup finishes idle without spawning preview ffmpeg
+    # Then: Startup finishes idle without spawning preview HLS worker
     assert not ensure_thread.is_alive()
     result = start_result["result"]
     assert result == LivePublisherStatus(state=LivePublisherState.IDLE, viewer_count=0)
@@ -2132,8 +2115,8 @@ def test_request_stop_cancels_waiting_activation_queue(tmp_path: Path) -> None:
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
         second_thread = Thread(target=run_ensure_active, args=("second",))
@@ -2148,7 +2131,7 @@ def test_request_stop_cancels_waiting_activation_queue(tmp_path: Path) -> None:
         first_thread.join(timeout=1.0)
         second_thread.join(timeout=1.0)
 
-    # Then: Both in-flight activation calls resolve idle and no new ffmpeg process is spawned
+    # Then: Both in-flight activation calls resolve idle and no new HLS worker process is spawned
     assert not first_thread.is_alive()
     assert not second_thread.is_alive()
     assert start_results["first"] == LivePublisherStatus(
@@ -2188,8 +2171,8 @@ def test_request_stop_cancels_activation_that_queued_after_stop(tmp_path: Path) 
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
         second_thread = Thread(target=run_ensure_active, args=("second",))
@@ -2205,7 +2188,7 @@ def test_request_stop_cancels_activation_that_queued_after_stop(tmp_path: Path) 
         first_thread.join(timeout=1.0)
         second_thread.join(timeout=1.0)
 
-    # Then: The late-queued activation also resolves idle and does not restart ffmpeg
+    # Then: The late-queued activation also resolves idle and does not restart HLS worker
     assert not first_thread.is_alive()
     assert not second_thread.is_alive()
     assert start_results["first"] == LivePublisherStatus(
@@ -2247,8 +2230,8 @@ def test_request_stop_keeps_cancelled_queue_from_observing_later_restart(tmp_pat
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
         second_thread = Thread(target=run_ensure_active, args=("second",))
@@ -2313,12 +2296,12 @@ def test_waiting_activation_inherits_failed_start_result(tmp_path: Path) -> None
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(
             calls,
             make_output=False,
             returncode=1,
-            stderr_text="Too many clients already connected.\n",
+            error_code="session_limit",
         ),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
@@ -2333,7 +2316,7 @@ def test_waiting_activation_inherits_failed_start_result(tmp_path: Path) -> None
         first_thread.join(timeout=1.0)
         second_thread.join(timeout=1.0)
 
-    # Then: The waiting caller receives the same refusal without starting ffmpeg again
+    # Then: The waiting caller receives the same refusal without starting HLS worker again
     assert not first_thread.is_alive()
     assert not second_thread.is_alive()
     first_result = start_results["first"]
@@ -2367,37 +2350,24 @@ def test_waiting_activation_keeps_failed_result_after_later_restart(tmp_path: Pa
     publisher = _make_publisher(tmp_path, clock=clock, discovery=discovery)
     calls: list[dict[str, object]] = []
     start_results: dict[str, LivePublisherStatus | LivePublisherStartRefusal] = {}
-    failed_start = _fake_popen_factory(
+    failed_start = _fake_start_factory(
         calls,
         make_output=False,
         returncode=1,
-        stderr_text="Too many clients already connected.\n",
+        error_code="session_limit",
     )
-    successful_restart = _fake_popen_factory(calls)
+    successful_restart = _fake_start_factory(calls)
 
     def run_ensure_active(name: str) -> None:
         start_results[name] = publisher.ensure_active()
 
-    def fake_popen(
-        cmd: list[str],
-        *,
-        stdout: object = None,
-        stderr: object = None,
-        start_new_session: bool = False,
-        **kwargs: object,
-    ) -> FakeProc:
+    def fake_start(options: HlsOptions) -> FakeProc:
         factory = failed_start if len(calls) == 0 else successful_restart
-        return factory(
-            cmd,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=start_new_session,
-            **kwargs,
-        )
+        return factory(options)
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=fake_popen,
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_worker_factory(fake_start),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
         second_thread = Thread(target=run_ensure_active, args=("second",))
@@ -2434,7 +2404,7 @@ def test_waiting_activation_keeps_failed_result_after_later_restart(tmp_path: Pa
 
 
 def test_recording_priority_preempts_slow_probe_before_spawn(tmp_path: Path) -> None:
-    """Recording activation should interrupt startup before ffmpeg spawn when probing is slow."""
+    """Recording activation should interrupt startup before HLS worker spawn when probing is slow."""
 
     # Given: A publisher whose codec probe is still in flight
     class _ThreadClock:
@@ -2451,8 +2421,8 @@ def test_recording_priority_preempts_slow_probe_before_spawn(tmp_path: Path) -> 
 
     def run_ensure_active() -> None:
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ):
             start_result["result"] = publisher.ensure_active()
 
@@ -2474,7 +2444,7 @@ def test_recording_priority_preempts_slow_probe_before_spawn(tmp_path: Path) -> 
     discovery.release.set()
     ensure_thread.join(timeout=0.3)
 
-    # Then: Recording-priority preemption finishes without spawning preview ffmpeg
+    # Then: Recording-priority preemption finishes without spawning preview HLS worker
     assert sync_completed.is_set()
     assert not sync_thread.is_alive()
     assert not ensure_thread.is_alive()
@@ -2505,8 +2475,8 @@ def test_recording_priority_cancels_stale_probe_when_recording_ends_before_relea
 
     def run_ensure_active() -> None:
         with patch(
-            "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-            side_effect=_fake_popen_factory(calls),
+            "homesec.sources.rtsp.live_publisher.HlsWorker",
+            side_effect=_fake_worker_factory(calls),
         ):
             start_result["result"] = publisher.ensure_active()
 
@@ -2558,8 +2528,8 @@ def test_recording_priority_cancels_waiting_activation_after_recording_window(
         start_results[name] = publisher.ensure_active()
 
     with patch(
-        "homesec.sources.rtsp.live_publisher.subprocess.Popen",
-        side_effect=_fake_popen_factory(calls),
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls),
     ):
         first_thread = Thread(target=run_ensure_active, args=("first",))
         second_thread = Thread(target=run_ensure_active, args=("second",))

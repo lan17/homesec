@@ -6,8 +6,10 @@
 //! consumers, never this network thread. Errors contain no camera diagnostics.
 
 use crate::recording::{StreamConfig, Track, initial_video_parameters};
-use ffmpeg::{Rational, codec, format, media};
+use ffmpeg::{Rational, Rescale, codec, ffi, format, media};
 use ffmpeg_next as ffmpeg;
+use std::ffi::CString;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -15,6 +17,8 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PROBE_PACKETS: usize = 64;
+pub(crate) const PREVIEW_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_TIMEOUT: Duration = Duration::from_millis(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 // The bundled libav RTSP status patch reserves this FFERRTAG for response 453.
@@ -39,6 +43,106 @@ pub enum Event {
         track: Track,
         packet: ffmpeg::Packet,
     },
+    ReadEnded(MediaReadEnd),
+}
+
+#[derive(Clone, Copy)]
+pub enum MediaReadEnd {
+    Eof,
+    Timeout,
+}
+
+impl MediaReadEnd {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Eof => "rtsp_source_failed",
+            Self::Timeout => "rtsp_timeout",
+        }
+    }
+
+    fn report(
+        self,
+        media_started: bool,
+        publish: &mut impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        if media_started {
+            publish(Event::ReadEnded(self))?;
+        }
+        Err(self.code())
+    }
+}
+
+pub(crate) struct VideoStart {
+    can_recover_clock: bool,
+    keyframe: Option<ffmpeg::Packet>,
+    ready: bool,
+}
+
+impl VideoStart {
+    pub(crate) fn new(parameters: &codec::Parameters) -> Self {
+        // SAFETY: The owned stream parameters outlive this read.
+        let can_recover_clock = unsafe { (*parameters.as_ptr()).video_delay == 0 };
+        Self {
+            can_recover_clock,
+            keyframe: None,
+            ready: false,
+        }
+    }
+
+    pub(crate) fn accept(&mut self, packet: ffmpeg::Packet) -> [Option<ffmpeg::Packet>; 2] {
+        if self.ready {
+            return [Some(packet), None];
+        }
+        // The demuxer can leave the first RTP access unit untimed. Retain at
+        // most one complete keyframe until its immediate successor establishes
+        // the clock. Never guess presentation order for streams with B-frames.
+        if let Some(mut keyframe) = self.keyframe.take()
+            && Self::recover_clock(&mut keyframe, &packet)
+        {
+            self.ready = true;
+            return [Some(keyframe), Some(packet)];
+        }
+        if packet.is_key() {
+            if packet.pts().is_some() && packet.dts().is_some() {
+                self.ready = true;
+                return [Some(packet), None];
+            }
+            if self.can_recover_clock {
+                self.keyframe = Some(packet);
+            }
+        }
+        [None, None]
+    }
+
+    fn recover_clock(keyframe: &mut ffmpeg::Packet, next: &ffmpeg::Packet) -> bool {
+        let duration = if keyframe.duration() > 0 {
+            keyframe.duration()
+        } else {
+            next.duration()
+        };
+        let Some(next_pts) = next.pts().filter(|pts| Some(*pts) == next.dts()) else {
+            return false;
+        };
+        let Some(first_pts) = next_pts.checked_sub(duration).filter(|_| duration > 0) else {
+            return false;
+        };
+        if keyframe.pts().is_some_and(|pts| pts != first_pts)
+            || keyframe.dts().is_some_and(|dts| dts != first_pts)
+        {
+            return false;
+        }
+        keyframe.set_pts(Some(first_pts));
+        keyframe.set_dts(Some(first_pts));
+        keyframe.set_duration(duration);
+        true
+    }
+}
+
+#[derive(Default)]
+struct StartupOptions {
+    readiness_deadline: Option<Instant>,
+    recover_initial_video_clock: bool,
+    video_only: bool,
 }
 
 struct Interruption {
@@ -46,6 +150,8 @@ struct Interruption {
     closing: AtomicBool,
     deadline: Mutex<Instant>,
     overall_deadline: Option<Instant>,
+    readiness_deadline: Option<Instant>,
+    recover_initial_video_clock: bool,
     external_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -64,8 +170,20 @@ impl Interruption {
                 .map_or(true, |deadline| Instant::now() >= *deadline)
     }
 
+    fn media_deadline_elapsed(&self) -> bool {
+        !self.cancel.load(Ordering::Acquire)
+            && self
+                .deadline
+                .lock()
+                .is_ok_and(|deadline| Instant::now() >= *deadline)
+    }
+
     fn refresh(&self, timeout: Duration) -> Result<()> {
-        *self.deadline.lock().map_err(|_| "rtsp_source_failed")? = Instant::now() + timeout;
+        self.set_deadline(Instant::now() + timeout)
+    }
+
+    fn set_deadline(&self, deadline: Instant) -> Result<()> {
+        *self.deadline.lock().map_err(|_| "rtsp_source_failed")? = deadline;
         Ok(())
     }
 }
@@ -86,7 +204,61 @@ impl CameraInput {
         publish: impl FnMut(Event) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         validate_rtsp_url(&url)?;
-        Self::spawn(url, audio_enabled, connect_timeout, io_timeout, publish)
+        Self::spawn(
+            url,
+            audio_enabled,
+            connect_timeout,
+            io_timeout,
+            false,
+            StartupOptions::default(),
+            publish,
+        )
+    }
+
+    pub fn start_recording(
+        url: String,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        wallclock_timestamps: bool,
+        readiness_timeout: Duration,
+        publish: impl FnMut(Event) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        validate_rtsp_url(&url)?;
+        Self::spawn(
+            url,
+            false,
+            connect_timeout,
+            io_timeout,
+            wallclock_timestamps,
+            StartupOptions {
+                readiness_deadline: Some(Instant::now() + readiness_timeout),
+                ..StartupOptions::default()
+            },
+            publish,
+        )
+    }
+
+    pub fn start_preview(
+        url: String,
+        audio: bool,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        publish: impl FnMut(Event) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        validate_rtsp_url(&url)?;
+        Self::spawn(
+            url,
+            false,
+            connect_timeout,
+            io_timeout,
+            false,
+            StartupOptions {
+                readiness_deadline: Some(Instant::now() + PREVIEW_STARTUP_TIMEOUT),
+                recover_initial_video_clock: true,
+                video_only: !audio,
+            },
+            publish,
+        )
     }
 
     fn spawn(
@@ -94,6 +266,8 @@ impl CameraInput {
         audio_enabled: bool,
         connect_timeout: Duration,
         io_timeout: Duration,
+        wallclock_timestamps: bool,
+        startup: StartupOptions,
         mut publish: impl FnMut(Event) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         if [connect_timeout, io_timeout]
@@ -102,11 +276,18 @@ impl CameraInput {
         {
             return Err("invalid_rtsp_timeout");
         }
+        let connect_deadline = Instant::now() + connect_timeout;
         let interruption = Arc::new(Interruption {
             cancel: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            deadline: Mutex::new(Instant::now() + connect_timeout),
+            deadline: Mutex::new(
+                startup
+                    .readiness_deadline
+                    .map_or(connect_deadline, |end| end.min(connect_deadline)),
+            ),
             overall_deadline: None,
+            readiness_deadline: startup.readiness_deadline,
+            recover_initial_video_clock: startup.recover_initial_video_clock,
             external_cancel: None,
         });
         let failure = Arc::new(Mutex::new(None));
@@ -119,7 +300,9 @@ impl CameraInput {
                 let result = ingest(
                     &url,
                     audio_enabled,
+                    wallclock_timestamps,
                     io_timeout,
+                    startup.video_only,
                     &worker_interruption,
                     &mut publish,
                 );
@@ -165,15 +348,23 @@ impl Drop for CameraInput {
 fn ingest(
     url: &str,
     audio_enabled: bool,
+    wallclock_timestamps: bool,
     io_timeout: Duration,
+    video_only: bool,
     interruption: &Arc<Interruption>,
     publish: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<()> {
-    let mut input =
-        open_input(url, io_timeout, interruption, false).map_err(|reason| match reason {
-            "authentication_failed" | "session_limit" => "rtsp_connection_failed",
-            other => other,
-        })?;
+    let mut input = open_input(
+        url,
+        io_timeout,
+        interruption,
+        wallclock_timestamps,
+        video_only,
+    )
+    .map_err(|reason| match reason {
+        "authentication_failed" | "session_limit" => "rtsp_connection_failed",
+        other => other,
+    })?;
     let result = consume_input(&mut input, audio_enabled, io_timeout, interruption, publish);
     close_input(input, interruption);
     result
@@ -195,14 +386,19 @@ fn open_input(
     io_timeout: Duration,
     interruption: &Arc<Interruption>,
     wallclock_timestamps: bool,
+    video_only: bool,
 ) -> Result<format::context::Input> {
     ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Quiet);
     ffmpeg::init().map_err(|_| "rtsp_source_failed")?;
     let mut options = ffmpeg::Dictionary::new();
     options.set("rtsp_transport", "tcp");
+    if video_only {
+        // Independent silent preview has no consumer for the camera's audio track.
+        options.set("allowed_media_types", "video");
+    }
     options.set("probesize", "262144");
     options.set("analyzeduration", "1000000");
-    options.set("max_probe_packets", "64");
+    options.set("max_probe_packets", &MAX_PROBE_PACKETS.to_string());
     options.set("reorder_queue_size", "0");
     options.set("rw_timeout", &io_timeout.as_micros().to_string());
     options.set("max_streams", "16");
@@ -213,22 +409,85 @@ fn open_input(
         options.set("format_whitelist", "rtsp");
         options.set("protocol_whitelist", "tcp,udp,rtp");
     }
-    let interrupt = Arc::clone(interruption);
-    format::input_with_interrupt_and_dictionary(&url, move || interrupt.interrupted(), options)
-        .map_err(|error| {
-            if interruption.interrupted() {
-                "rtsp_timeout"
-            } else if error == ffmpeg::Error::from(RTSP_SESSION_LIMIT) {
-                "session_limit"
-            } else if matches!(
-                error,
-                ffmpeg::Error::HttpUnauthorized | ffmpeg::Error::HttpForbidden
-            ) {
-                "authentication_failed"
-            } else {
-                "rtsp_connection_failed"
-            }
-        })
+    let input = if let Some(deadline) = interruption.readiness_deadline {
+        // Probing needs the first media frames. Keep the transport handshake
+        // deadline, then allow active RTSP traffic to reach the next keyframe.
+        let handshake_timeout = interruption
+            .deadline
+            .lock()
+            .map_err(|_| "rtsp_source_failed")?
+            .saturating_duration_since(Instant::now());
+        options.set("timeout", &handshake_timeout.as_micros().max(1).to_string());
+        // The pinned RTSP demuxer switches the established TCP socket's
+        // timeout after PLAY so probing can enforce idle media I/O separately.
+        options.set(
+            "homesec_media_timeout",
+            &io_timeout.as_micros().max(1).to_string(),
+        );
+        open_and_probe_media(url, options, interruption, deadline)
+    } else {
+        let interrupt = Arc::clone(interruption);
+        format::input_with_interrupt_and_dictionary(&url, move || interrupt.interrupted(), options)
+    };
+    input.map_err(|error| {
+        if interruption.interrupted() {
+            "rtsp_timeout"
+        } else if error == ffmpeg::Error::from(RTSP_SESSION_LIMIT) {
+            "session_limit"
+        } else if matches!(
+            error,
+            ffmpeg::Error::HttpUnauthorized | ffmpeg::Error::HttpForbidden
+        ) {
+            "authentication_failed"
+        } else {
+            "rtsp_connection_failed"
+        }
+    })
+}
+
+fn open_and_probe_media(
+    url: &str,
+    options: ffmpeg::Dictionary<'_>,
+    interruption: &Arc<Interruption>,
+    readiness_deadline: Instant,
+) -> std::result::Result<format::context::Input, ffmpeg::Error> {
+    let url = CString::new(url).map_err(|_| ffmpeg::Error::InvalidData)?;
+    let callback = Arc::clone(interruption);
+    let interrupt = ffmpeg::util::interrupt::new(Box::new(move || callback.interrupted()));
+    // SAFETY: libav owns a successfully allocated context and frees it on an
+    // open error. On success the wrapper owns the context and interrupt guard.
+    // The remaining dictionary entries are reclaimed after the open call.
+    let mut input = unsafe {
+        let mut context = ffi::avformat_alloc_context();
+        if context.is_null() {
+            return Err(ffmpeg::Error::Bug);
+        }
+        (*context).interrupt_callback = interrupt.interrupt;
+        let mut options = options.disown();
+        let opened = ffi::avformat_open_input(
+            &raw mut context,
+            url.as_ptr(),
+            ptr::null_mut(),
+            &raw mut options,
+        );
+        drop(ffmpeg::Dictionary::own(options));
+        if opened < 0 {
+            return Err(ffmpeg::Error::from(opened));
+        }
+        format::context::Input::wrap_with_interrupt(context, interrupt.guard)
+    };
+    if interruption.interrupted() {
+        return Err(ffmpeg::Error::Exit);
+    }
+    interruption
+        .set_deadline(readiness_deadline)
+        .map_err(|_| ffmpeg::Error::Bug)?;
+    // SAFETY: the wrapper keeps both the format context and its callback alive.
+    let probed = unsafe { ffi::avformat_find_stream_info(input.as_mut_ptr(), ptr::null_mut()) };
+    if probed < 0 {
+        return Err(ffmpeg::Error::from(probed));
+    }
+    Ok(input)
 }
 
 fn close_input(input: format::context::Input, interruption: &Arc<Interruption>) {
@@ -241,8 +500,7 @@ fn close_input(input: format::context::Input, interruption: &Arc<Interruption>) 
     drop(input);
 }
 
-/// Lower-level demuxer for short-lived inspection. Unlike CameraInput this
-/// never applies recorder codec eligibility or waits for the first IDR.
+/// Bounded demuxer without recorder codec eligibility or a first-IDR wait.
 #[cfg_attr(test, allow(dead_code))] // Also compiled by recorder-only boundary targets.
 pub(crate) struct InspectionInput {
     pub input: Option<format::context::Input>,
@@ -279,17 +537,58 @@ impl InspectionInput {
         cancel: Arc<AtomicBool>,
         wallclock_timestamps: bool,
     ) -> Result<Self> {
+        Self::open_bounded(
+            url,
+            connect_timeout,
+            io_timeout,
+            Some(deadline),
+            cancel,
+            wallclock_timestamps,
+        )
+    }
+
+    pub fn open_runtime(
+        url: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        wallclock_timestamps: bool,
+    ) -> Result<Self> {
+        validate_rtsp_url(url)?;
+        Self::open_bounded(
+            url,
+            connect_timeout,
+            io_timeout,
+            None,
+            cancel,
+            wallclock_timestamps,
+        )
+    }
+
+    fn open_bounded(
+        url: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+        cancel: Arc<AtomicBool>,
+        wallclock_timestamps: bool,
+    ) -> Result<Self> {
+        let connect_deadline = Instant::now() + connect_timeout;
         let interruption = Arc::new(Interruption {
             cancel: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            deadline: Mutex::new((Instant::now() + connect_timeout).min(deadline)),
-            overall_deadline: Some(deadline),
+            deadline: Mutex::new(
+                overall_deadline.map_or(connect_deadline, |end| end.min(connect_deadline)),
+            ),
+            overall_deadline,
+            readiness_deadline: None,
+            recover_initial_video_clock: false,
             external_cancel: Some(cancel),
         });
         if interruption.interrupted() {
             return Err("rtsp_timeout");
         }
-        let input = open_input(url, io_timeout, &interruption, wallclock_timestamps)?;
+        let input = open_input(url, io_timeout, &interruption, wallclock_timestamps, false)?;
         // find_stream_info may return a partially described input when its
         // interrupt callback fired. Never turn that deadline into invalid
         // camera metadata or refresh it into another successful operation.
@@ -347,13 +646,35 @@ fn consume_input(
         .find(|stream| stream.parameters().medium() == media::Type::Video)
         .ok_or("unsupported_codec")?;
     let video_index = video.index();
+    // AV1 depacketization can leave packet duration unset even when stream
+    // discovery knows the rate. Keep camera PTS/DTS and supply the nominal
+    // frame duration for MP4's final sample, which has no next DTS.
+    let av1_duration = if video.parameters().id() == codec::Id::AV1 {
+        [video.avg_frame_rate(), video.rate()]
+            .into_iter()
+            .find(|rate| rate.numerator() > 0 && rate.denominator() > 0)
+            .map(|rate| 1_i64.rescale(rate.invert(), video.time_base()))
+            .filter(|duration| *duration > 0)
+    } else {
+        None
+    };
     let video = TrackInfo {
         parameters: video.parameters().clone(),
         time_base: video.time_base(),
     };
-    // This checks codec, dimensions and actual SPS/PPS before any consumer can
-    // allocate a decoder or report native recording eligibility.
-    StreamConfig::copy(video.parameters.clone(), video.time_base)?;
+    if video.parameters.id() == codec::Id::H264 {
+        // Preserve H.264 validation for existing native consumers.
+        StreamConfig::copy(video.parameters.clone(), video.time_base)?;
+    } else {
+        // SAFETY: video.parameters owns the descriptor and this borrow is local.
+        let raw = unsafe { &*video.parameters.as_ptr() };
+        if !(1..=8192).contains(&raw.width)
+            || !(1..=8192).contains(&raw.height)
+            || codec::decoder::find(video.parameters.id()).is_none()
+        {
+            return Err("unsupported_codec");
+        }
+    }
     let audio = input
         .streams()
         .find(|stream| stream.parameters().medium() == media::Type::Audio);
@@ -368,25 +689,41 @@ fn consume_input(
     }
     // Discover audio even for a motion-only owner. A later recording consumer
     // can join the same selected stream without opening another RTSP PLAY.
+    let mut preview_start = interruption
+        .recover_initial_video_clock
+        .then(|| VideoStart::new(&video.parameters));
     let mut metadata = Some(Metadata { video, audio });
-    let startup_deadline = Instant::now() + io_timeout;
+    let startup_deadline = interruption
+        .readiness_deadline
+        .unwrap_or_else(|| Instant::now() + io_timeout);
     interruption.refresh(io_timeout)?;
     let mut video_clock_started = false;
     loop {
+        let media_started = metadata.is_none();
         if interruption.interrupted() {
+            if interruption.media_deadline_elapsed() {
+                return MediaReadEnd::Timeout.report(media_started, publish);
+            }
             return Err("rtsp_timeout");
         }
-        if metadata.is_some() && Instant::now() >= startup_deadline {
+        if !media_started && Instant::now() >= startup_deadline {
             return Err("rtsp_keyframe_timeout");
         }
         let mut packet = ffmpeg::Packet::empty();
-        packet.read(input).map_err(|_| {
-            if interruption.interrupted() {
-                "rtsp_timeout"
-            } else {
-                "rtsp_source_failed"
+        match packet.read(input) {
+            Ok(()) => {}
+            Err(ffmpeg::Error::Eof) => return MediaReadEnd::Eof.report(media_started, publish),
+            Err(ffmpeg::Error::Other {
+                errno: ffmpeg::error::ETIMEDOUT,
+            }) => {
+                return MediaReadEnd::Timeout.report(media_started, publish);
             }
-        })?;
+            Err(ffmpeg::Error::Exit) if interruption.media_deadline_elapsed() => {
+                return MediaReadEnd::Timeout.report(media_started, publish);
+            }
+            Err(_) if interruption.interrupted() => return Err("rtsp_timeout"),
+            Err(_) => return Err("rtsp_source_failed"),
+        }
         let track = if packet.stream() == video_index {
             Track::Video
         } else if Some(packet.stream()) == audio_index {
@@ -398,34 +735,49 @@ fn consume_input(
             return Err("rtsp_packet_invalid");
         }
         if track == Track::Video {
-            // RTP startup can produce an incomplete first access unit without
-            // any camera clock. Discard that prefix; never invent DTS for
-            // streams with reordered pictures. A later clock loss is terminal.
+            // A later clock loss is terminal. Only independent preview may
+            // recover an untimed initial keyframe from its next access unit.
             if packet.pts().is_none() || packet.dts().is_none() {
-                if !video_clock_started {
+                if video_clock_started {
+                    return Err("rtsp_timestamp_invalid");
+                }
+                let Some(start) = &mut preview_start else {
+                    continue;
+                };
+                if validate_packet_integrity(&packet).is_err() {
+                    start.keyframe = None;
                     continue;
                 }
-                return Err("rtsp_timestamp_invalid");
+            } else {
+                video_clock_started = true;
+                interruption.refresh(io_timeout)?;
             }
-            video_clock_started = true;
-            interruption.refresh(io_timeout)?;
+            if packet.duration() == 0
+                && let Some(duration) = av1_duration
+            {
+                packet.set_duration(duration);
+            }
         }
-        // Preserve the untimestamped startup-prefix discard above, but never
-        // fan out demuxer-recognized corruption to recording or other consumers.
         validate_packet_integrity(&packet)?;
-        if metadata.is_some() {
-            if track != Track::Video || !packet.is_key() {
-                continue;
+        let packets = match (track, &mut preview_start) {
+            (Track::Video, Some(start)) => start.accept(packet),
+            _ => [Some(packet), None],
+        };
+        for packet in packets.into_iter().flatten() {
+            if metadata.is_some() {
+                if track != Track::Video || !packet.is_key() {
+                    continue;
+                }
+                let mut initial = metadata.take().ok_or("rtsp_source_failed")?;
+                initial.video.parameters = initial_video_parameters(
+                    initial.video.parameters,
+                    initial.video.time_base,
+                    &packet,
+                )?;
+                publish(Event::Ready(initial))?;
             }
-            let mut initial = metadata.take().ok_or("rtsp_source_failed")?;
-            initial.video.parameters = initial_video_parameters(
-                initial.video.parameters,
-                initial.video.time_base,
-                &packet,
-            )?;
-            publish(Event::Ready(initial))?;
+            publish(Event::Packet { track, packet })?;
         }
-        publish(Event::Packet { track, packet })?;
     }
 }
 
@@ -510,6 +862,8 @@ mod tests {
             false,
             Duration::from_secs(3),
             Duration::from_secs(1),
+            false,
+            StartupOptions::default(),
             move |event| {
                 capture
                     .lock()
@@ -522,6 +876,10 @@ mod tests {
         // When: The input reaches EOF without opening another source for recording audio.
         assert_eq!(wait_for_failure(&input), "rtsp_source_failed");
         let events = events.lock().unwrap();
+        let Some(Event::ReadEnded(end)) = events.last() else {
+            panic!("the established input reports why the packet stream ended");
+        };
+        assert!(matches!(end, MediaReadEnd::Eof));
         let Some(Event::Ready(metadata)) = events.first() else {
             panic!("metadata precedes packets");
         };
@@ -859,6 +1217,71 @@ mod tests {
         assert_eq!(camera.count("PLAY"), 1);
         assert_eq!(camera.count("SETUP"), 2);
         assert_session_closed(&camera);
+    }
+
+    #[test]
+    fn media_read_timeout_does_not_shorten_the_rtsp_handshake() {
+        // Given: DESCRIBE takes longer than I/O, then the camera sends video continuously.
+        let camera = RtspCamera::start("SLOW_DESCRIBE");
+        let (sender, ready) = mpsc::sync_channel(1);
+
+        // When: Recording uses a long enough handshake timeout and a short I/O timeout.
+        let _input = CameraInput::start_recording(
+            camera.url.clone(),
+            Duration::from_secs(2),
+            Duration::from_millis(250),
+            false,
+            Duration::from_secs(8),
+            move |event| {
+                if matches!(event, Event::Ready(_)) {
+                    let _ = sender.try_send(());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Then: The configured handshake budget allows media to start.
+        ready.recv_timeout(Duration::from_secs(4)).unwrap();
+    }
+
+    #[test]
+    fn stream_probe_uses_media_read_timeout_after_play() {
+        // Given: The camera responds to PLAY but sends no media packets.
+        let camera = RtspCamera::start("STALL_PLAY");
+
+        // When: Standalone preview configures a short media I/O timeout.
+        let input = CameraInput::start_preview(
+            camera.url.clone(),
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(250),
+            |_| panic!("stalled camera cannot publish"),
+        )
+        .unwrap();
+
+        // Then: Failure is reported before the longer connect or readiness budgets.
+        wait_for_failure(&input);
+        assert_eq!(camera.count("PLAY"), 1);
+    }
+
+    #[test]
+    fn standalone_preview_keeps_the_rtsp_handshake_deadline() {
+        // Given: A camera blocks DESCRIBE and sends no media.
+        let camera = RtspCamera::start("STALL");
+
+        // When: Standalone preview offers a longer time to find a first frame.
+        let input = CameraInput::start_preview(
+            camera.url.clone(),
+            false,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            |_| panic!("stalled camera cannot publish"),
+        )
+        .unwrap();
+
+        // Then: The connection still times out before the separate first-frame deadline.
+        assert_eq!(wait_for_failure(&input), "rtsp_timeout");
     }
 
     #[test]

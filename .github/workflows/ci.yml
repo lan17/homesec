@@ -156,8 +156,8 @@ jobs:
         run: |
           make rust-build
           dependencies="$(ldd native/webrtc/target/release/homesec-webrtc)"
-          if printf '%s\n' "$dependencies" | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus)\.so'; then
-            echo "The native helper must use bundled static FFmpeg, OpenCV, x264 and Opus libraries." >&2
+          if printf '%s\n' "$dependencies" | grep -E 'lib(opencv_[^[:space:]]*|avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|x264|opus|dav1d)\.so'; then
+            echo "The native helper must use bundled static FFmpeg, OpenCV, x264, Opus and dav1d libraries." >&2
             exit 1
           fi
       - name: Publish helper for this workflow run

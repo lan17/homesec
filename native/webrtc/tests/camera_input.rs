@@ -6,3 +6,5 @@ mod camera_input;
 mod recording;
 #[path = "support/rtsp_camera.rs"]
 mod rtsp_camera;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
