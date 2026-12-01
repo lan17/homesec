@@ -49,6 +49,7 @@ from homesec.runtime.subprocess_protocol import (
     WorkerCommandType,
 )
 from homesec.sources.rtsp.live_publisher import (
+    HLSLivePublisher,
     LivePublisherRefusalReason,
     LivePublisherStartRefusal,
     LivePublisherState,
@@ -1354,26 +1355,7 @@ def test_runtime_worker_create_sources_wires_rtsp_preview_publisher(
 ) -> None:
     """RTSP source creation should inject the configured live preview publisher."""
 
-    class _FakeLivePublisher:
-        def status(self) -> LivePublisherStatus:
-            return LivePublisherStatus(state=LivePublisherState.READY, viewer_count=1)
-
-        def ensure_active(self) -> LivePublisherStatus | LivePublisherStartRefusal:
-            return LivePublisherStatus(state=LivePublisherState.READY, viewer_count=1)
-
-        def request_stop(self) -> None:
-            return None
-
-        def note_viewer_activity(self, viewer_id: str | None = None) -> None:
-            _ = viewer_id
-
-        def sync_recording_active(self, recording_active: bool) -> None:
-            _ = recording_active
-
-        def shutdown(self) -> None:
-            return None
-
-    # Given: A preview-enabled RTSP runtime and a fake HLS publisher factory
+    # Given: A runtime with explicit HLS and camera input settings
     worker_module.discover_all_plugins()
     config = _make_config(notifiers=[], source_backend="rtsp", preview_enabled=True)
     config.preview = PreviewConfig(
@@ -1403,23 +1385,22 @@ def test_runtime_worker_create_sources_wires_rtsp_preview_publisher(
     service = _make_service(config)
     captured_factory_args: dict[str, object] = {}
 
-    def _fake_hls_live_publisher(**kwargs: object) -> _FakeLivePublisher:
+    init = HLSLivePublisher.__init__
+
+    def capture_init(publisher: HLSLivePublisher, **kwargs: Any) -> None:
         captured_factory_args.update(kwargs)
-        return _FakeLivePublisher()
+        init(publisher, **kwargs)
 
-    monkeypatch.setattr(
-        "homesec.sources.rtsp.core.HLSLivePublisher",
-        _fake_hls_live_publisher,
-    )
+    monkeypatch.setattr(HLSLivePublisher, "__init__", capture_init)
 
-    # When: Building sources through the runtime worker and ensuring preview is active
+    # When: Building the source and requesting preview before camera discovery
     _sources, sources_by_camera = service._create_sources(config)
     preview_result = sources_by_camera["front"].ensure_preview_active()
 
-    # Then: The RTSP source uses the injected preview config to build a live publisher
-    assert isinstance(preview_result, LivePublisherStatus)
-    assert preview_result.state == LivePublisherState.READY
-    assert preview_result.viewer_count == 1
+    # Then: The configured publisher waits for discovery before opening a camera input
+    assert isinstance(preview_result, LivePublisherStartRefusal)
+    assert preview_result.reason == LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
+    assert preview_result.message == "Preview is waiting for camera discovery"
     assert captured_factory_args["camera_name"] == "front"
     assert captured_factory_args["rtsp_url"] == "rtsp://camera/stream"
     assert captured_factory_args["storage_dir"] == tmp_path / "preview"

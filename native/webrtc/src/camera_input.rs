@@ -329,19 +329,27 @@ impl CameraInput {
             .lock()
             .map_or(Some("rtsp_source_failed"), |failure| *failure)
     }
+
+    /// Return the handle if libav's input is still closing at the bounded deadline.
+    pub fn retire(&mut self) -> Option<JoinHandle<()>> {
+        let worker = self.worker.take()?;
+        self.interruption.cancel.store(true, Ordering::Release);
+        if matches!(
+            self.finished.recv_timeout(DROP_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            Some(worker)
+        } else {
+            let _ = worker.join();
+            None
+        }
+    }
 }
 
 impl Drop for CameraInput {
     fn drop(&mut self) {
-        self.interruption.cancel.store(true, Ordering::Release);
-        if self.finished.recv_timeout(DROP_TIMEOUT).is_ok()
-            && let Some(worker) = self.worker.take()
-        {
-            let _ = worker.join();
-        }
-        // An OS resolver can outlive libavformat's interrupt callback. Never
-        // block the owner indefinitely; its process supervisor remains the
-        // outer deadline for an uninterruptible platform resolver.
+        // Process shutdown is the outer deadline for an uninterruptible OS resolver.
+        let _ = self.retire();
     }
 }
 

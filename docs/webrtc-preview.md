@@ -81,16 +81,15 @@ the lifetime of a session. After the final viewer leaves, `idle_timeout_s` bound
 how long the preview consumer remains active. A shared helper/input stays active
 while motion or recording still needs it; RTSP source cleanup owns helper shutdown.
 
-The default `stop_on_recording` policy yields preview resources to recording.
-`allow_during_recording` is best-effort and can consume another direct camera
-session for separate selected streams or compatibility
-paths. Compatible native consumers using the same selected URL share one RTSP
-PLAY. Existing camera preflight and concurrency refusal behavior still apply;
-sharing does not override a preflight downgrade or the selected recording policy.
-Preflight still conservatively probes separate camera sessions and can refuse
-concurrent preview even when native consumers could share one selected input.
-A preview failure must not prevent recording or upload.
-WebRTC preview temporarily refuses activation until background camera discovery
+The default `stop_on_recording` policy yields preview to recording.
+With `allow_during_recording`, startup checks how many camera connections the
+selected streams and codecs need. For example, eligible software motion,
+copied H.264/AAC recording and WebRTC preview can all use one camera connection.
+With motion on a separate substream, preview can still reuse the main recording
+stream on a two-connection camera. HLS uses its own connection. A preview
+request that exceeds known capacity receives a session-budget or recording-priority
+refusal. Browser viewers of a running publisher share its camera input.
+WebRTC and HLS preview temporarily refuse activation until background camera discovery
 finishes, so discovered audio and camera session policy are applied before it
 opens a preview input.
 
@@ -135,9 +134,10 @@ Preview owns its decoder/filters independently of motion preparation and copied
 recording, so encoder failure cannot stall those consumers.
 
 Helpers advertise native preview in the ready response. After shared input
-failure, HomeSec confirms `stop_preview` before opening a separate native
-connection. It remembers the separate input for that publisher. Recording and
-motion retain their own consumers.
+failure, HomeSec confirms `stop_preview` and checks camera capacity before
+opening a separate native connection. If that connection succeeds, the publisher
+reuses it on later activations while capacity permits. Motion and recording keep
+their existing consumers.
 
 Native media assembly and delivery queues have byte and count limits. The pinned
 RTSP implementations cap aggregate response headers and body at 256 KiB.

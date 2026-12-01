@@ -370,7 +370,9 @@ async def test_test_connection_camera_rtsp_success(
     ) -> object:
         _ = (plugin_type, config, runtime_context)
         assert backend == "rtsp"
-        return RTSPSourceConfig(rtsp_url="rtsp://example.local/stream")
+        return RTSPSourceConfig(
+            rtsp_url="rtsp://example.local/stream", stream={"disable_hwaccel": True}
+        )
 
     class _FakeStartupPreflight:
         def __init__(
@@ -389,6 +391,7 @@ async def test_test_connection_camera_rtsp_success(
             camera_name: str,
             primary_rtsp_url: str,
             detect_rtsp_url: str,
+            shared_media: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
             return SimpleNamespace(
@@ -498,7 +501,9 @@ async def test_test_connection_camera_rtsp_timeout_returns_failure(
         **runtime_context: object,
     ) -> object:
         _ = (plugin_type, backend, config, runtime_context)
-        return RTSPSourceConfig(rtsp_url="rtsp://example.local/stream")
+        return RTSPSourceConfig(
+            rtsp_url="rtsp://example.local/stream", stream={"disable_hwaccel": True}
+        )
 
     class _SlowStartupPreflight:
         def __init__(
@@ -517,6 +522,7 @@ async def test_test_connection_camera_rtsp_timeout_returns_failure(
             camera_name: str,
             primary_rtsp_url: str,
             detect_rtsp_url: str,
+            shared_media: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
             time.sleep(0.05)
@@ -560,7 +566,9 @@ async def test_test_connection_camera_rtsp_preflight_error_details(
         **runtime_context: object,
     ) -> object:
         _ = (plugin_type, backend, config, runtime_context)
-        return RTSPSourceConfig(rtsp_url="rtsp://example.local/stream")
+        return RTSPSourceConfig(
+            rtsp_url="rtsp://example.local/stream", stream={"disable_hwaccel": True}
+        )
 
     class _FailingStartupPreflight:
         def __init__(
@@ -579,6 +587,7 @@ async def test_test_connection_camera_rtsp_preflight_error_details(
             camera_name: str,
             primary_rtsp_url: str,
             detect_rtsp_url: str,
+            shared_media: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
             return PreflightError(

@@ -56,6 +56,7 @@ for line in sys.stdin:
         elif mode == "invalid":
             reply["observation"] = invalid
         elif mode == "empty_first_chunk" and not consumed:
+            trace.with_suffix(".elapsed").write_text(str(request["wait_timeout_s"]))
             consumed += 1
         elif mode != "empty" and not (mode == "empty_after_first" and consumed):
             consumed += 1
@@ -152,9 +153,13 @@ def test_long_motion_wait_keeps_working_native_input(
 ) -> None:
     # Given: A caller with a 180-second frame budget and a working native input.
     helper = helper_script(tmp_path, mode=mode)
-    times = iter((10.0, 130.0))
+    elapsed = helper.with_suffix(".elapsed")
+
+    def monotonic() -> float:
+        return float(elapsed.read_text()) if elapsed.exists() else 0.0
+
     monkeypatch.setattr(
-        "homesec.sources.rtsp.rust_motion.time", SimpleNamespace(monotonic=lambda: next(times))
+        "homesec.sources.rtsp.rust_motion.time", SimpleNamespace(monotonic=monotonic)
     )
     motion = build_motion_input(
         pixel_threshold=47,

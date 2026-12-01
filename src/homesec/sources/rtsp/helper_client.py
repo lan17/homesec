@@ -83,20 +83,15 @@ class HelperClient(Generic[RequestT, ReplyT]):
         return result
 
     def request(self, command: str, *, timeout_s: float = 2.0, **fields: object) -> ReplyT:
-        return self._request(command, timeout_s, fields, None)
+        return self.request_cancellable(command, timeout_s=timeout_s, cancel_event=None, **fields)
 
     def request_cancellable(
         self,
         command: str,
         *,
         timeout_s: float,
-        cancel_event: Event,
+        cancel_event: Event | None,
         **fields: object,
-    ) -> ReplyT:
-        return self._request(command, timeout_s, fields, cancel_event)
-
-    def _request(
-        self, command: str, timeout_s: float, fields: dict[str, object], cancel_event: Event | None
     ) -> ReplyT:
         deadline = time.monotonic() + timeout_s
         if cancel_event is not None and cancel_event.is_set():

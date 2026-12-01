@@ -441,75 +441,11 @@ def test_detect_stream_defaults_to_main(tmp_path: Path) -> None:
     assert not source._detect_stream_available
 
 
-def test_session_limit_fallback_uses_default_recording_profile(tmp_path: Path) -> None:
-    """Session-limit fallback should reuse shared default recording profile builder."""
-    # Given: an RTSP source with default startup configuration
-    config = _make_config(tmp_path, rtsp_url="rtsp://host/stream")
-    source = RTSPSource(config, camera_name="cam")
-
-    # When: constructing the startup session-limit fallback outcome
-    outcome = source._build_fallback_preflight_outcome("cam-key")
-
-    # Then: fallback uses the canonical default recording profile
-    expected_profile = build_default_recording_profile(source.rtsp_url)
-    assert outcome.recording_profile == expected_profile
-    assert outcome.diagnostics.selected_recording_profile == expected_profile.profile_id()
-
-
-def test_startup_preflight_fallback_keeps_concurrent_preview_unclassified(
-    tmp_path: Path,
-) -> None:
-    """Session fallback should not force a process-local preview downgrade by itself."""
-
-    class _FailingPreflight:
-        def cancel(self) -> None:
-            pass
-
-        def run(
-            self,
-            *,
-            camera_name: str,
-            primary_rtsp_url: str,
-            detect_rtsp_url: str,
-            preview_rtsp_url: str | None = None,
-            preview_probe_rtsp_url: str | None = None,
-            preview_audio_enabled: bool = False,
-        ) -> PreflightError:
-            # Given: startup validation cannot classify the RTSP session topology
-            _ = camera_name, primary_rtsp_url, detect_rtsp_url
-            _ = preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
-            return PreflightError(
-                camera_key="cam-key",
-                stage="session_limit",
-                message="generic startup validation failure",
-            )
-
-    # Given: an RTSP source configured to request concurrent preview while recording
-    publisher = FakeLivePublisher()
-    config = _make_config(
-        tmp_path,
-        __runtime_preview__={
-            "enabled": True,
-            "backend": "hls",
-            "recording_policy": "allow_during_recording",
-        },
-    )
-    source = RTSPSource(config, camera_name="cam", live_publisher=publisher)
-    source._preflight = _FailingPreflight()  # noqa: SLF001
-
-    # When: startup falls back to the default single-stream profile
-    source._run_startup_preflight()  # noqa: SLF001
-
-    # Then: concurrent preview remains unclassified instead of being downgraded
-    assert source._preflight_outcome is not None  # noqa: SLF001
-    assert source._preflight_outcome.concurrent_preview_supported is None  # noqa: SLF001
-    assert source._preflight_outcome.concurrent_preview_downgrade_reason is None  # noqa: SLF001
-    assert publisher.concurrent_preview_downgrades == []
-
-
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", ["connect", "session_limit", "session_validation"])
 async def test_rtsp_start_degrades_when_startup_preflight_fails(
     tmp_path: Path,
+    failed_stage: str,
 ) -> None:
     """RTSP start() should not raise just because the camera is offline."""
 
@@ -529,13 +465,15 @@ async def test_rtsp_start_degrades_when_startup_preflight_fails(
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> PreflightError:
             _ = camera_name, primary_rtsp_url, detect_rtsp_url
             _ = preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
             self.calls += 1
             return PreflightError(
                 camera_key="cam-key",
-                stage="connect",
+                stage=failed_stage,
                 message="camera unavailable",
             )
 
@@ -585,6 +523,8 @@ def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> CameraPreflightOutcome | PreflightError:
             _ = camera_name, preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
             self.calls += 1
@@ -646,6 +586,8 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> CameraPreflightOutcome:
             # Given: source startup asks preflight to validate current runtime topology
             _ = camera_name

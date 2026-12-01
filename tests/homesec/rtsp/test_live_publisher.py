@@ -14,9 +14,11 @@ from unittest.mock import patch
 import pytest
 from tests.homesec.inspection_helpers import inspection_helper, inspection_requests
 
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.discovery import CameraProbeResult, ProbeStreamInfo
 from homesec.sources.rtsp.hardware import H264HardwareEncoder, HardwareAccelConfig
 from homesec.sources.rtsp.hls_client import HlsOptions, HlsWorker, _HlsReply
+from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup
 from homesec.sources.rtsp.live_publisher import (
     CONCURRENT_PREVIEW_RUNTIME_DOWNGRADE_REASON,
     HLSLivePublisher,
@@ -228,6 +230,7 @@ def _make_publisher(
     *,
     clock: FakeClock | None = None,
     discovery: FakeDiscovery | None = None,
+    admission: CameraSessionAdmission | None = None,
     idle_timeout_s: float = 5.0,
     recording_policy: Literal["stop_on_recording", "allow_during_recording"] = (
         "stop_on_recording"
@@ -245,6 +248,7 @@ def _make_publisher(
         segment_duration_ms=1000,
         live_window_segments=4,
         idle_timeout_s=idle_timeout_s,
+        admission=admission,
         recording_policy=recording_policy,
         audio_enabled=True,
         audio_codec=audio_codec,
@@ -302,6 +306,77 @@ def _fake_worker_factory(
             on_spawn=on_spawn,
         )
     )
+
+
+def test_hls_probe_and_worker_share_one_admitted_slot_until_stop(tmp_path: Path) -> None:
+    # Given: Motion owns one connection and another input is using the camera's last slot.
+    admission = CameraSessionAdmission()
+    admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url="rtsp://host/main",
+        recording_shared_url="rtsp://host/main",
+        stop_preview=lambda: None,
+    )
+    assert admission.acquire(object(), role="motion", shared_url="rtsp://host/main")
+    other = object()
+    assert admission.acquire(other, role="inspection")
+    discovery = FakeDiscovery(_probe_stream(video_codec="h264", audio_codec="aac"))
+    publisher = _make_publisher(tmp_path, admission=admission, discovery=discovery)
+    calls: list[dict[str, object]] = []
+
+    # When: HLS requests the busy slot, then retries after it becomes available.
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker", side_effect=_fake_worker_factory(calls)
+    ):
+        refused = publisher.ensure_active()
+        assert isinstance(refused, LivePublisherStartRefusal)
+        assert refused.reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
+        assert discovery.calls == 0
+        assert calls == []
+        admission.release(other)
+        assert isinstance(publisher.ensure_active(), LivePublisherStatus)
+        assert len(calls) == discovery.calls == 1
+        assert not admission.acquire(other, role="inspection")
+        publisher.request_stop()
+
+    # Then: Confirmed worker exit makes the HLS slot available for a new input.
+    assert admission.acquire(other, role="inspection")
+
+
+def test_capture_retries_failed_hls_probe_cleanup_without_another_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: The HLS inspector initially fails to confirm that it released its connection.
+    admission = CameraSessionAdmission()
+    publisher = _make_publisher(tmp_path, admission=admission)
+    admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url="rtsp://host/low",
+        recording_shared_url="rtsp://host/main",
+        stop_preview=publisher.request_stop,
+    )
+    assert admission.acquire(object(), role="motion", shared_url="rtsp://host/low")
+    attempts: list[InspectionGroup] = []
+    close = InspectionGroup.close
+
+    def delayed_close(owner: InspectionGroup) -> None:
+        attempts.append(owner)
+        if len(attempts) == 1:
+            raise InspectionFailure("cleanup_failed")
+        close(owner)
+
+    monkeypatch.setattr(InspectionGroup, "close", delayed_close)
+
+    # When: Preview fails and the next recording asks for the remaining connection.
+    assert isinstance(publisher.ensure_active(), LivePublisherStartRefusal)
+    assert not admission.acquire(object(), role="inspection")
+    admitted = admission.acquire(object(), role="recording", shared_url="rtsp://host/main")
+
+    # Then: Capture stops the orphaned probe and can proceed without a new preview request.
+    assert admitted
+    assert len(attempts) == 2 and attempts[0] is attempts[1]
 
 
 def test_ensure_active_is_idempotent_and_cleans_stale_window(tmp_path: Path) -> None:

@@ -36,7 +36,9 @@ code. Some Python tests also require FFmpeg/ffprobe or the built
 `homesec-webrtc` helper. Native tests use
 fixtures/fake peers; provider and physical-camera conformance require separate
 validation. Inspect test fixtures before treating a selected suite as offline.
-CI installs those prerequisites and runs migrations on its disposable Postgres.
+CI installs the native helper and media tools and runs migrations on its disposable Postgres.
+The [camera session limit test](tests/homesec/rtsp/test_shared_session_camera.py)
+also uses a local `mediamtx` executable and skips when it is unavailable.
 
 Repository policy requires `make check` before publication unless Leonidas
 explicitly approves a narrower scope. Structural OpenSpec validation and a clean

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from typing import Literal
@@ -18,11 +19,16 @@ import pytest
 from homesec.models.clip import Clip
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.models.preview import PreviewAnswer, PreviewOffer
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError
-from homesec.sources.rtsp.live_publisher import LivePublisherStartRefusal, LivePublisherState
-from homesec.sources.rtsp.motion_input import MotionObservation
+from homesec.sources.rtsp.live_publisher import (
+    LivePublisherRefusalReason,
+    LivePublisherStartRefusal,
+    LivePublisherState,
+)
+from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.preflight import CameraPreflightDiagnostics, CameraPreflightOutcome
 from homesec.sources.rtsp.recording_profile import (
     MotionProfile,
@@ -80,6 +86,10 @@ for line in sys.stdin:
             motion_id = request.get('motion_id')
             motion_reads = 0
             emit({'event': 'frame'})
+    elif command in ('read_motion', 'discard_frame') and mode == 'delayed_first_frame' and motion_reads == 0:
+        motion_reads += 1
+        time.sleep(request['wait_timeout_s'])
+        reply['frame_available'] = False
     elif command == 'read_motion':
         if motion_id is None or request.get('motion_id') != motion_id:
             reply.update(ok=False, error_code='motion_generation_mismatch')
@@ -87,6 +97,8 @@ for line in sys.stdin:
             pending = request['request_id']
             continue
         else:
+            if mode == 'slow_first_observation' and motion_reads == 0:
+                time.sleep(1.65)
             motion_reads += 1
             fresh = mode == 'motion_generations' and motion_reads == 1
             reply['observation'] = {
@@ -97,6 +109,9 @@ for line in sys.stdin:
     elif command == 'discard_frame':
         if motion_id is None or request.get('motion_id') != motion_id:
             reply.update(ok=False, error_code='motion_generation_mismatch')
+        elif mode == 'pending_motion':
+            pending = request['request_id']
+            continue
         elif mode == 'complete_during_reconnect':
             for recording_id, path in list(recordings.items()):
                 path.with_name(path.name + '.partial').replace(path)
@@ -118,7 +133,7 @@ for line in sys.stdin:
                 emit({'request_id': pending, 'ok': False, 'error_code': 'cancelled'})
                 pending = None
     elif command == 'start_recording':
-        if mode == 'reject_start':
+        if mode == 'reject_start' or trace.with_suffix('.reject-recording').exists():
             reply.update(ok=False, error_code='rtsp_keyframe_timeout')
         elif mode == 'unsafe_recording_error':
             reply.update(ok=False, error_code='rtsp://private-user:private-password@camera/main')
@@ -198,7 +213,7 @@ for line in sys.stdin:
     elif command == 'stop_preview':
         if mode in ('lost_preview_stop_reply', 'native_preview_detach_lost'):
             continue
-        if mode in ('preview_stop_failure', 'native_preview_detach_refused'):
+        if mode in ('preview_stop_failure', 'native_preview_detach_refused') or trace.with_suffix('.hold-preview').exists():
             reply.update(ok=False, error_code='preview_stop_failed')
         else:
             preview = False
@@ -273,9 +288,12 @@ def profile(audio_codec: str | None = "aac", audio_mode: str = "copy") -> Record
     )
 
 
-def recorder(session: SharedMediaSession, helper: Path) -> NativeRecorder:
+def recorder(
+    session: SharedMediaSession, helper: Path, admission: CameraSessionAdmission | None = None
+) -> NativeRecorder:
     result = NativeRecorder(
         session=session,
+        admission=admission,
         helper_path=str(helper),
         connect_timeout_s=0.02,
         io_timeout_s=2.0,
@@ -284,7 +302,12 @@ def recorder(session: SharedMediaSession, helper: Path) -> NativeRecorder:
     return result
 
 
-def motion(session: SharedMediaSession, helper: Path, fallback: LegacyMotion):
+def motion(
+    session: SharedMediaSession,
+    helper: Path,
+    fallback: LegacyMotion,
+    stop_event: Event | None = None,
+) -> MotionInput:
     return build_motion_input(
         fallback=fallback,
         pixel_threshold=47,
@@ -298,6 +321,7 @@ def motion(session: SharedMediaSession, helper: Path, fallback: LegacyMotion):
         helper_path=str(helper),
         on_frame=lambda: None,
         helper_factory=session.motion_client,
+        stop_event=stop_event,
     )
 
 
@@ -317,7 +341,11 @@ def start_motion(client: _MotionHelper) -> None:
     ).ok
 
 
-def preview(session: SharedMediaSession, config: WebRTCPreviewConfig) -> RustWebRTCLivePublisher:
+def preview(
+    session: SharedMediaSession,
+    config: WebRTCPreviewConfig,
+    admission: CameraSessionAdmission | None = None,
+) -> RustWebRTCLivePublisher:
     return RustWebRTCLivePublisher(
         camera_name="front",
         rtsp_url="rtsp://camera/main",
@@ -327,6 +355,7 @@ def preview(session: SharedMediaSession, config: WebRTCPreviewConfig) -> RustWeb
         rtsp_connect_timeout_s=2.0,
         rtsp_io_timeout_s=3.0,
         helper_factory=session.preview_client,
+        admission=admission,
     )
 
 
@@ -1101,31 +1130,46 @@ def test_native_path_collision_never_opens_an_occupied_output(
         session.shutdown()
 
 
-def test_motion_cancellation_preserves_active_recording(tmp_path: Path) -> None:
-    # Given: an active writer and a motion read waiting on the same helper process
+@pytest.mark.parametrize("cancel", ["detach", "source_read", "source_discard"])
+def test_motion_cancellation_preserves_active_recording(tmp_path: Path, cancel: str) -> None:
+    # Given: An active writer and a motion read waiting on the same helper process.
     helper = helper_script(tmp_path, "pending_motion")
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     recording = recorder(session, helper)
-    detection = motion(session, helper, LegacyMotion())
+    stop = Event()
+    fallback = LegacyMotion()
+    detection = motion(session, helper, fallback, stop_event=stop)
     try:
         detection.start("rtsp://camera/main")
         handle = recording.start(tmp_path / "clip.mp4", tmp_path / "clip.log")
         assert handle is not None
         with ThreadPoolExecutor(max_workers=1) as executor:
-            read = executor.submit(detection.read_motion, 5.0, 30.0)
-            deadline = time.monotonic() + 2.0
-            while "read_motion" not in commands(helper):
-                assert time.monotonic() < deadline
-                time.sleep(0.005)
+            discard = cancel == "source_discard"
+            read: Future[bool] | Future[MotionObservation | None]
+            if discard:
+                read = executor.submit(detection.discard_frame, 120.0)
+            else:
+                read = executor.submit(detection.read_motion, 120.0, 30.0)
+            try:
+                deadline = time.monotonic() + 2.0
+                while ("discard_frame" if discard else "read_motion") not in commands(helper):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
 
-            # When: reconnect cancellation stops only the motion consumer
-            detection.stop()
+                # When: The source stops or a reconnect detaches the current consumer.
+                if cancel == "detach":
+                    detection.stop()
+                else:
+                    stop.set()
 
-            # Then: the pending read ends promptly and recording retains its owner
-            assert read.result(timeout=1.0) is None
-            assert recording.is_alive(handle)
-            assert "stop" not in commands(helper)
-            assert recording.stop(handle, tmp_path / "clip.mp4")
+                # Then: The pending read returns without switching inputs or disturbing the writer.
+                assert read.result(timeout=1.0) is (False if discard else None)
+                assert ("start", "rtsp://camera/main") not in fallback.calls
+                assert recording.is_alive(handle)
+                assert "stop" not in commands(helper)
+                assert recording.stop(handle, tmp_path / "clip.mp4")
+            finally:
+                detection.stop()
     finally:
         detection.stop()
         session.shutdown()
@@ -1186,22 +1230,25 @@ def test_delayed_old_motion_read_cannot_advance_successor_baseline(
     detection = motion(session, helper, legacy_motion)
     recording = recorder(session, helper)
     paused, release = Event(), Event()
-    original_request = HelperClient.request
+    original_request = HelperClient.request_cancellable
 
     def delayed_request(
         client: HelperClient[_SharedRequest, _SharedReply],
         command: str,
         *,
-        timeout_s: float = 2.0,
+        timeout_s: float,
+        cancel_event: Event | None,
         **fields: object,
     ) -> _SharedReply:
         if command == "read_motion" and not paused.is_set():
             paused.set()
             if not release.wait(timeout=3.0):
                 raise HelperError("Synthetic dispatch pause timed out")
-        return original_request(client, command, timeout_s=timeout_s, **fields)
+        return original_request(
+            client, command, timeout_s=timeout_s, cancel_event=cancel_event, **fields
+        )
 
-    monkeypatch.setattr(HelperClient, "request", delayed_request)
+    monkeypatch.setattr(HelperClient, "request_cancellable", delayed_request)
     try:
         detection.start("rtsp://camera/main")
         handle = recording.start(tmp_path / "clip.mp4", tmp_path / "clip.log")
@@ -1575,4 +1622,240 @@ def test_failed_preview_detach_blocks_replacement_and_preserves_recording(
         assert recording.stop(handle, output)
         os.kill(handle.pid, 0)
     finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("limit", "validated_sessions", "allow_fallback"),
+    [(1, 1, False), (None, 1, False), (2, 2, True), (None, 2, True)],
+)
+def test_preview_fallback_requires_room_alongside_an_active_writer(
+    tmp_path: Path, limit: int | None, validated_sessions: int, allow_fallback: bool
+) -> None:
+    # Given: Recording and preview can attach to the same input; the native preview rejects it.
+    helper = helper_script(tmp_path, "reject_native_preview")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    admission = CameraSessionAdmission()
+    publisher = preview(session, config, admission)
+    recording = recorder(session, helper, admission)
+    url = profile().input_url
+    admission.configure(
+        limit=limit,
+        validated_sessions=validated_sessions,
+        motion_shared_url=url,
+        recording_shared_url=url,
+        stop_preview=publisher.request_stop,
+    )
+    output = tmp_path / "event.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "event.log")
+        assert handle is not None
+
+        # When: The viewer would need a separate upstream after its shared attempt fails.
+        result = publisher.ensure_active()
+
+        # Then: Only a validated spare permits the second startup, and the writer finalizes.
+        starts = [r["request"] for r in requests(helper) if r["request"]["command"] == "start"]
+        assert len(starts) == (2 if allow_fallback else 1)
+        if allow_fallback:
+            assert not isinstance(result, LivePublisherStartRefusal)
+            assert starts[-1]["preview_settings"]["isolated_input"] is True
+        else:
+            assert isinstance(result, LivePublisherStartRefusal)
+            assert result.reason is LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED
+        assert recording.is_alive(handle)
+        assert recording.stop(handle, output)
+    finally:
+        publisher.shutdown()
+        session.shutdown()
+
+
+@pytest.mark.parametrize("owner_died", [False, True], ids=["detach-confirmed", "owner-exited"])
+def test_writer_reclaims_uncertain_preview_without_another_viewer(
+    tmp_path: Path, owner_died: bool
+) -> None:
+    # Given: An isolated preview will need to yield before a separate wall-clock writer opens.
+    helper = helper_script(tmp_path, "reject_native_preview")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    admission = CameraSessionAdmission()
+    publisher = preview(session, config, admission)
+    recording = recorder(session, helper, admission)
+    selected = profile().model_copy(update={"timestamp_mode": "wallclock"})
+    recording.configure_profile(selected, video_codec="h264", audio_codec="aac")
+    # The motion reader and isolated preview occupy the two slots before the trigger.
+    admission.configure(
+        limit=2,
+        validated_sessions=1,
+        motion_shared_url=selected.input_url,
+        recording_shared_url=None,
+        stop_preview=publisher.request_stop,
+    )
+    assert admission.acquire(object(), role="motion", shared_url=selected.input_url)
+    output = tmp_path / "event.mp4"
+    try:
+        assert not isinstance(publisher.ensure_active(), LivePublisherStartRefusal)
+        hold = helper.with_suffix(".hold-preview")
+        hold.touch()
+        publisher.request_stop()
+        assert recording.start(output, tmp_path / "event.log") is None
+        assert "start_recording" not in commands(helper)
+
+        # When: The prior preview finally confirms closure or its process is reaped.
+        if owner_died:
+            session.shutdown()
+        else:
+            hold.unlink()
+        handle = recording.start(output, tmp_path / "event.log")
+
+        # Then: A writer can start without any viewer issuing a new activation.
+        assert handle is not None
+        assert recording.stop(handle, output)
+        assert commands(helper).count("start") == 2
+    finally:
+        publisher.shutdown()
+        session.shutdown()
+
+
+def test_cancelled_preview_cannot_reacquire_an_input_during_isolated_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Given: The helper rejects its shared input and pauses just before opening its replacement.
+    helper = helper_script(tmp_path, "reject_native_preview")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    entering_retry, resume = Event(), Event()
+    acquisitions: list[bool] = []
+
+    class ObservedAdmission(CameraSessionAdmission):
+        def acquire(
+            self,
+            owner: object,
+            *,
+            role: Literal["motion", "recording", "preview", "inspection"],
+            shared_url: str | None = None,
+            fallback: bool = False,
+        ) -> bool:
+            acquisitions.append(fallback)
+            return super().acquire(owner, role=role, shared_url=shared_url, fallback=fallback)
+
+    class PauseAtFallback(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if getattr(record, "event_type", None) == "preview_backend_fallback":
+                entering_retry.set()
+                assert resume.wait(timeout=3)
+
+    logger = logging.getLogger("homesec.sources.rtsp.webrtc_publisher")
+    caplog.set_level(logging.INFO, logger=logger.name)
+    pause = PauseAtFallback()
+    logger.addHandler(pause)
+    publisher = preview(session, config, ObservedAdmission())
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            activation = pool.submit(publisher.ensure_active)
+            assert entering_retry.wait(timeout=3)
+            try:
+                # When: The source cancels preview after shared detach but before fallback admission.
+                publisher.request_stop()
+            finally:
+                resume.set()
+
+            # Then: Only the original shared attach requested a connection.
+            assert isinstance(activation.result(timeout=3), LivePublisherStartRefusal)
+            assert acquisitions == [False]
+            assert commands(helper).count("start") == 1
+    finally:
+        resume.set()
+        logger.removeHandler(pause)
+        publisher.shutdown()
+        session.shutdown()
+
+
+def test_failed_separate_writer_keeps_the_shared_input_retryable(tmp_path: Path) -> None:
+    # Given: Both a shared admission and its separate replacement encounter a transient error.
+    helper = helper_script(tmp_path)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    blocked = helper.with_suffix(".reject-recording")
+    blocked.touch()
+    try:
+        assert recording.start(tmp_path / "first.mp4", tmp_path / "first.log") is None
+        starts = [
+            record["pid"]
+            for record in requests(helper)
+            if record["request"]["command"] == "start_recording"
+        ]
+        assert len(starts) == 2
+        assert starts[0] != starts[1]
+
+        # When: The camera recovers and the next recording starts.
+        blocked.unlink()
+        output = tmp_path / "second.mp4"
+        recovered = recording.start(output, tmp_path / "second.log")
+
+        # Then: The retry attaches to the original shared input and produces a finished clip.
+        assert recovered is not None and recovered.pid == starts[0]
+        assert recording.stop(recovered, output)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "readiness_poll", "frame_timeout_s"),
+    [
+        ("delayed_first_frame", False, 0.04),
+        ("delayed_first_frame", True, 0.04),
+        ("slow_first_observation", False, 5.0),
+    ],
+    ids=["late-keyframe", "reconnect", "slow-detection"],
+)
+def test_late_first_frame_keeps_a_one_connection_camera_warm(
+    tmp_path: Path, mode: str, readiness_poll: bool, frame_timeout_s: float
+) -> None:
+    # Given: One proven connection and a camera whose first keyframe or detection takes time.
+    helper = helper_script(tmp_path, mode)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    url = profile().input_url
+    admission = CameraSessionAdmission()
+    admission.configure(
+        limit=None,
+        validated_sessions=1,
+        motion_shared_url=url,
+        recording_shared_url=url,
+        stop_preview=lambda: None,
+    )
+    motion_input = build_motion_input(
+        pixel_threshold=47,
+        min_changed_pct=30.0,
+        blur_kernel=7,
+        recording_sensitivity_factor=2.0,
+        frame_queue_size=3,
+        rtsp_connect_timeout_s=0.3,
+        rtsp_io_timeout_s=0.3,
+        hwaccel_active=False,
+        helper_path=str(helper),
+        on_frame=lambda: None,
+        helper_factory=session.motion_client,
+        admission=admission,
+    )
+    recording = recorder(session, helper, admission)
+    output = tmp_path / "motion.mp4"
+    try:
+        # When: The camera delivers a late first frame on the original subscription.
+        motion_input.start(url)
+        if readiness_poll:
+            assert motion_input.discard_frame(frame_timeout_s)
+        else:
+            observed = motion_input.read_motion(frame_timeout_s, threshold=10.0)
+            assert observed is not None and observed.motion
+        handle = recording.start(output, tmp_path / "motion.log")
+
+        # Then: The recorder joins the original helper without replacing its warming input.
+        assert handle is not None and recording.stop(handle, output)
+        assert commands(helper).count("start_motion") == 1
+        assert "stop_motion" not in commands(helper)
+        assert len({request["pid"] for request in requests(helper)}) == 1
+    finally:
+        motion_input.stop()
         session.shutdown()

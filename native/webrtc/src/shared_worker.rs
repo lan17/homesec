@@ -213,6 +213,7 @@ impl PreviewClock {
 
 pub struct SharedRuntime {
     inputs: HashMap<InputKey, Input>,
+    retiring_inputs: HashMap<String, JoinHandle<()>>,
     motion: Option<Motion>,
     read: Option<PendingMotion>,
     pending_motion_start: Option<(Request, Instant)>,
@@ -228,6 +229,7 @@ impl SharedRuntime {
     pub fn new(waker: Arc<Waker>) -> Self {
         Self {
             inputs: HashMap::new(),
+            retiring_inputs: HashMap::new(),
             motion: None,
             read: None,
             pending_motion_start: None,
@@ -249,7 +251,13 @@ impl SharedRuntime {
         audio: bool,
         queue_depth: usize,
     ) -> Result<(mpsc::Receiver<Packet>, Arc<Mutex<Hub>>, Failure)> {
+        if self.retiring_inputs.contains_key(id) {
+            return Err("camera_session_budget_exceeded");
+        }
         if !self.inputs.contains_key(input) {
+            if !self.retiring_inputs.is_empty() {
+                return Err("camera_session_budget_exceeded");
+            }
             // The two shared stream slots cover main/substream. Each dedicated
             // mode gets a private session.
             let limit = if input.mode == InputMode::Shared {
@@ -331,16 +339,22 @@ impl SharedRuntime {
         Ok((receiver, Arc::clone(&input.hub), failure))
     }
     fn unsubscribe(&mut self, key: &InputKey, id: &str) {
-        if let Some(input) = self.inputs.get(key) {
-            if let Ok(mut hub) = input.hub.lock() {
+        let empty = self.inputs.get(key).is_some_and(|input| {
+            input.hub.lock().is_ok_and(|mut hub| {
                 hub.consumers.remove(id);
-            }
-            let empty = input.hub.lock().is_ok_and(|hub| hub.consumers.is_empty());
-            if empty {
-                self.inputs.remove(key);
-            }
+                hub.consumers.is_empty()
+            })
+        });
+        if empty
+            && let Some(mut input) = self.inputs.remove(key)
+            && let Some(worker) = input.source.retire()
+        {
+            // Keep ownership until the RTSP input thread really exits. A consumer
+            // may detach from a still-shared input without waiting on other roles.
+            self.retiring_inputs.insert(id.to_owned(), worker);
         }
     }
+
     pub fn handle(&mut self, request: Request) -> Option<Reply> {
         if operation_motion_id(&request.operation).is_some_and(|id| id.is_empty() || id.len() > 128)
         {
@@ -516,7 +530,11 @@ impl SharedRuntime {
                     Err("motion_generation_mismatch")
                 } else {
                     self.stop_motion();
-                    Ok(())
+                    if self.retiring_inputs.contains_key("motion") {
+                        Err("motion_detach_timeout")
+                    } else {
+                        Ok(())
+                    }
                 }
             }
             Operation::StartRecording {
@@ -558,8 +576,8 @@ impl SharedRuntime {
                     }
                 } else {
                     let completed = self.completed.iter().find(|(id, _)| id == &recording_id);
+                    reply.recording_active = Some(self.retiring_inputs.contains_key(&recording_id));
                     reply.recording_id = Some(recording_id);
-                    reply.recording_active = Some(false);
                     reply.recording_finalized =
                         Some(completed.is_some_and(|(_, finalized)| *finalized));
                     // An unknown ID owns no writer. Acknowledging teardown is
@@ -573,7 +591,9 @@ impl SharedRuntime {
                     let state = recording.state.lock().ok();
                     // A failed/pending writer still owns its output until its
                     // worker finishes. Failure alone never proves it closed.
-                    reply.recording_active = state.as_ref().map(|state| !state.finished);
+                    reply.recording_active = state.as_ref().map(|state| {
+                        !state.finished || self.retiring_inputs.contains_key(&recording_id)
+                    });
                     reply.recording_finalized = Some(state.as_ref().is_some_and(|s| s.finalized));
                     if let Some(code) = failure_code(&recording.failure) {
                         Err(code)
@@ -582,7 +602,7 @@ impl SharedRuntime {
                     }
                 } else {
                     let completed = self.completed.iter().find(|(id, _)| id == &recording_id);
-                    reply.recording_active = Some(false);
+                    reply.recording_active = Some(self.retiring_inputs.contains_key(&recording_id));
                     reply.recording_finalized =
                         Some(completed.is_some_and(|(_, finalized)| *finalized));
                     Ok(())
@@ -828,6 +848,8 @@ impl SharedRuntime {
         Ok(())
     }
     pub fn poll(&mut self) -> Vec<Reply> {
+        self.retiring_inputs
+            .retain(|_, worker| !worker.is_finished());
         reap_worker(&mut self.retired_motion);
         reap_worker(&mut self.retired_preview);
         if let Some((request, deadline)) = self.pending_motion_start.take() {
@@ -879,6 +901,9 @@ impl SharedRuntime {
                 if !state.started || failure.is_some() {
                     detach.push((id.clone(), recording.input.clone()));
                 }
+            }
+            if self.retiring_inputs.contains_key(id) {
+                continue;
             }
             if state.finished && recording.stop_request.is_some() {
                 let request = recording.stop_request.take().unwrap();
@@ -1053,7 +1078,9 @@ impl SharedRuntime {
     }
 
     pub fn preview_detached(&self) -> bool {
-        self.preview.is_none() && self.retired_preview.is_none()
+        self.preview.is_none()
+            && self.retired_preview.is_none()
+            && !self.retiring_inputs.contains_key("preview")
     }
 }
 impl Drop for SharedRuntime {
@@ -1825,6 +1852,34 @@ mod tests {
         let waker = Arc::new(Waker::new(poll.registry(), mio::Token(0)).unwrap());
         let runtime = SharedRuntime::new(waker);
         (poll, runtime)
+    }
+
+    #[test]
+    fn last_input_must_close_before_preview_detaches_and_a_successor_connects() {
+        // Given: The preview's decoder has exited, but its last RTSP reader is still closing.
+        let (_poll, mut runtime) = runtime();
+        let (release, wait) = mpsc::channel();
+        runtime.retiring_inputs.insert(
+            "preview".into(),
+            thread::spawn(move || {
+                let _ = wait.recv();
+            }),
+        );
+
+        // When: A successor asks for a new camera connection before the old reader is gone.
+        let start = start_motion_request("motion", "next", "rtsp://camera/main");
+        let reply = runtime.handle(start).unwrap();
+
+        // Then: Capacity and the stop acknowledgment are withheld until the reader exits.
+        assert_eq!(reply.error_code, Some("camera_session_budget_exceeded"));
+        assert!(!runtime.preview_detached());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime.preview_detached() {
+            assert!(Instant::now() < deadline);
+            runtime.poll();
+            thread::yield_now();
+        }
     }
 
     #[test]

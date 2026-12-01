@@ -93,7 +93,7 @@ Requested camera AAC, G.711 A-law/mu-law, or Opus audio becomes 48 kHz stereo Op
 
 The preview worker owns its decoder, filters, and encoders independently of motion and recording. Its output queues hold 72 complete video units and 128 Opus packets, including room for the bounded discovery burst. The runtime holds at most one additional pending unit per track when media arrives ahead of its source presentation time; the existing event loop wakes at the earliest deadline and lets the other track progress independently. This preserves source offsets while keeping future timestamps out of WebRTC sender reports. Overflow fails preview instead of blocking recording. After a shared preview failure, the helper acknowledges worker retirement before a successor opens a separate native input. The publisher remembers that selection for future viewers.
 
-Existing authorization leases, viewer budgets, recording-priority policy, and camera preflight refusal behavior apply. Preflight still conservatively probes separate camera sessions and may refuse concurrent preview even when native consumers could share one input. Unsupported video, hardware/custom settings, HLS, and push-to-talk keep their established paths, so shared ingestion does not guarantee a single session for every configuration.
+Existing authorization leases, viewer budgets, recording-priority policy, and camera preflight refusal behavior apply. Startup verifies the selected shared or independent camera inputs before applying preview admission.
 
 Static x264 changes the combined distributed helper's license to GPLv3. HomeSec source remains Apache-2.0. Exact source pins, notices, licenses, and corresponding-source packaging are documented in [the operator notes](webrtc-preview.md#docker).
 
@@ -142,10 +142,16 @@ backward audio queue, DTS discontinuity, and truncated-SEI counters. Arbitrary
 production clip handoff. The shared recorder accepts a narrower set of codecs
 and profiles than inspection.
 
-Independent role opens remain conservative even for the same URL. Only explicit
-RTSP session-limit evidence proves capacity denial; authentication, network,
-decode, and timeout failures remain unclassified. Optional inspection does not
-stop an active recorder. Shared-aware topology/admission remains ticket 192.
+Startup groups eligible motion, recording and WebRTC consumers by the shared
+worker's exact input URL. It tests selected main and detection streams separately.
+HLS, wall-clock recording and separate-worker configurations still require their
+own opens. Successful media reads establish the number of inputs that worked.
+An explicit RTSP capacity refusal bounds additional opens. Authentication,
+decode and timeout failures do not establish a camera's connection limit.
+The source counts a connection until its last owner detaches or the owning
+process exits. If a separate motion reader would leave no verified room for the
+recorder, motion waits for the shared input's first frame within the camera's
+connect and I/O timeouts.
 
 Runtime, readiness and Test Connection use the same source-owned helper selection:
 the existing WebRTC helper override is honored even when preview is disabled;
@@ -177,6 +183,7 @@ webcam. Device and production evidence must be recorded separately.
 | Silent/no-audio and invalid audio | Actual broken-audio → silent helper trial, header-only refusal, active writer cancellation, real write and trailer seek failure tests plus Python ordered-fallback checks |
 | Timestamp retry | Actual fake-RTSP packet-clock reset validates a successful baseline and lower-score wallclock retry; failed/no-improvement outcomes have typed-peer Python policy coverage, with real packet-fixture coverage still pending |
 | Independent overlap | Actual equal-URL three-session, successful media, late failure and empty-input checks passed. Empty input reaches PLAY, returns failed with role timeout, and disconnects before cleanup completion |
+| Reader-limited H.264/AAC cameras | Chromium received H.264 and Opus while motion recording continued on a one-session camera and on a two-session camera with a distinct detection substream. Opening and closing the viewer reused the original camera sockets in both cases. The finalized H.264/AAC clips decoded. A separate two-session HLS test started preview first, then observed its connection close before recording opened its input. These tests used synthetic media on loopback with automatic talk discovery disabled. |
 | macOS ARM64 software and VideoToolbox | Native VideoToolbox motion and HLS passed with synthetic RTSP. An earlier checkpoint decoded five webcam frames |
 | Linux software | 30 native tests passed on each of ARM64 and emulated x86-64 with both media executables absent. Coverage included motion, HLS, AV1 recording, separate RTSP deadlines, and video-only preview |
 | Linux VAAPI, CUDA/NVENC, QSV | ARM64 and emulated x86-64 builds report three compiled adapters and their H.264 encoders. Without GPU devices they return a stable unavailable result. Physical GPU frame validation remains open |

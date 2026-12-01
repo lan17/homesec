@@ -18,6 +18,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from homesec.models.config import WebRTCPreviewConfig
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.helper_client import (
     HelperCancelledError,
     HelperClient,
@@ -29,6 +30,7 @@ from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import (
     RecordingProfile,
     RecordingTimestampMode,
+    can_share_recording,
 )
 from homesec.sources.rtsp.rust_motion import _MotionReply, _MotionSettings
 from homesec.sources.rtsp.utils import bounded_rtsp_timeout
@@ -316,6 +318,16 @@ class _SharedMotionClient:
         return _MotionReply.model_validate(self.ready.model_dump())
 
     def request(self, command: str, *, timeout_s: float = 2.0, **fields: object) -> _MotionReply:
+        return self.request_cancellable(command, timeout_s=timeout_s, cancel_event=None, **fields)
+
+    def request_cancellable(
+        self,
+        command: str,
+        *,
+        timeout_s: float,
+        cancel_event: Event | None,
+        **fields: object,
+    ) -> _MotionReply:
         command = "start_motion" if command == "start" else command
         fields["motion_id"] = self.motion_id
         with self.owner._motion_lock:
@@ -323,11 +335,15 @@ class _SharedMotionClient:
                 if self.stopped or self.owner._motion is not self:
                     raise HelperError("Motion consumer has stopped")
             if command == "start_motion":
-                response = self.helper.request(command, timeout_s=timeout_s, **fields)
+                response = self.helper.request_cancellable(
+                    command, timeout_s=timeout_s, cancel_event=cancel_event, **fields
+                )
                 return _MotionReply.model_validate(response.model_dump())
         # Consuming a frame may wait on slow detection. Keep cancellation free
         # to detach it; the native owner ID rejects a delayed old dispatch.
-        response = self.helper.request(command, timeout_s=timeout_s, **fields)
+        response = self.helper.request_cancellable(
+            command, timeout_s=timeout_s, cancel_event=cancel_event, **fields
+        )
         return _MotionReply.model_validate(response.model_dump())
 
     def stop(self) -> None:
@@ -354,6 +370,8 @@ class _SharedMotionClient:
 
 
 class _SharedPreviewClient:
+    shares_camera_input = True
+
     def __init__(
         self,
         owner: SharedMediaSession,
@@ -439,8 +457,10 @@ class NativeRecorder:
         connect_timeout_s: float,
         io_timeout_s: float,
         stop_event: Event | None = None,
+        admission: CameraSessionAdmission | None = None,
     ) -> None:
         self._session = session
+        self._admission = admission
         self._helper_path = helper_path
         self._stop_event = stop_event if stop_event is not None else Event()
         self._connect_timeout_s = bounded_rtsp_timeout(connect_timeout_s)
@@ -458,18 +478,14 @@ class NativeRecorder:
         *,
         video_codec: str | None,
         audio_codec: str | None,
-    ) -> None:
+    ) -> bool:
         codecs = (video_codec, audio_codec)
         if self._profile != profile or self._codecs != codecs:
             self._shared_failed = False
         self._codecs = codecs
         self._profile = profile
-        self._shareable = (
-            video_codec == "h264"
-            and profile.timestamp_mode == "stream"
-            and profile.audio_mode in ("copy", "none")
-            and (profile.audio_mode == "none" or audio_codec in ("aac", "ac3"))
-        )
+        self._shareable = can_share_recording(profile, video_codec, audio_codec)
+        return self._session is not None and self._shareable
 
     def start(self, output_file: Path, stderr_log: Path) -> RecordingHandle | None:
         self.failure_reason = None
@@ -491,7 +507,8 @@ class NativeRecorder:
                 return handle
             if self._stop_event.is_set():
                 return None
-            self._shared_failed = True
+            if self.failure_reason == "camera_session_budget_exceeded":
+                return None
             if not retryable or self._output_exists(output_file):
                 return None
             logger.info(
@@ -500,6 +517,9 @@ class NativeRecorder:
             )
         session = SharedMediaSession(helper_path=self._helper_path, preview_config=None)
         handle, _ = self._start_on(session, profile, output_file)
+        # Pin the alternative only once it actually starts a writer. A saturated
+        # camera or a temporary transport failure must leave sharing retryable.
+        self._shared_failed = handle is not None
         return handle
 
     @staticmethod
@@ -527,6 +547,13 @@ class NativeRecorder:
             self.failure_reason = "recording_clock_unavailable"
             return None, False
         independent = session is not self._session
+        if self._admission is not None and not self._admission.acquire(
+            handle, role="recording", shared_url=None if independent else profile.input_url
+        ):
+            if independent:
+                self._settle(handle, False)
+            self.failure_reason = "camera_session_budget_exceeded"
+            return None, False
         repair_small_stream_dts = independent and profile.timestamp_mode == "stream"
         startup_timeout_s = self._connect_timeout_s + self._io_timeout_s
         if independent:
@@ -593,6 +620,8 @@ class NativeRecorder:
         handle.finalized = finalized
         if handle.session is not self._session and not handle.session._retire(handle.helper):
             self._uncertain[handle.recording_id] = handle
+        elif self._admission is not None:
+            self._admission.release(handle)
 
     def _resolve_uncertain(self) -> bool:
         for recording_id, handle in tuple(self._uncertain.items()):
@@ -602,6 +631,8 @@ class NativeRecorder:
                 handle.exit_code = 1
                 handle.finalized = False
             self._uncertain.pop(recording_id, None)
+            if self._admission is not None:
+                self._admission.release(handle)
         return True
 
     def shutdown(self) -> None:
@@ -624,8 +655,8 @@ class NativeRecorder:
             handle.exit_code = 1
             self._uncertain[handle.recording_id] = handle
             self._resolve_uncertain()
-        if not finalized and handle.session is self._session:
-            self._shared_failed = True
+        if not finalized:
+            self._shared_failed = handle.session is self._session
         return finalized
 
     def is_alive(self, proc: RecordingHandle) -> bool:
@@ -655,6 +686,5 @@ class NativeRecorder:
             except HelperError:
                 self.failure_reason = "recording_worker_unavailable"
         handle.exit_code = 1
-        if handle.session is self._session:
-            self._shared_failed = True
+        self._shared_failed = handle.session is self._session
         return False

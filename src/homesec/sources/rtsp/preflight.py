@@ -26,6 +26,7 @@ from homesec.sources.rtsp.recording_profile import (
     MotionProfile,
     RecordingProfile,
     build_recording_profile_candidates,
+    can_share_recording,
 )
 from homesec.sources.rtsp.url_derivation import derive_probe_candidate_urls
 
@@ -99,6 +100,8 @@ class CameraPreflightDiagnostics(BaseModel):
     selected_recording_url: str | None = None
     selected_preview_url: str | None = None
     selected_preview_probe_url: str | None = None
+    session_limit: int | None = None
+    validated_sessions: int = 0
     negotiation_attempts: list[str] = Field(default_factory=list)
     selected_recording_profile: str | None = None
     session_mode: Literal["dual_stream", "single_stream"] | None = None
@@ -162,6 +165,29 @@ class _SessionOpenSpec:
     input_url: str
     kind: Literal["decode", "metadata"] = "decode"
     include_audio: bool = False
+    shared: bool = False
+
+
+def _camera_sessions(consumers: list[_SessionOpenSpec]) -> list[InspectionRole]:
+    """Match the native input key: only shared consumers of the exact URL reuse a session."""
+    sessions: list[InspectionRole] = []
+    shared: dict[str, InspectionRole] = {}
+    for consumer in consumers:
+        existing = shared.get(consumer.input_url) if consumer.shared else None
+        if existing is not None:
+            if consumer.include_audio:
+                existing.audio_mode = "copy"
+            continue
+        role = InspectionRole(
+            role=consumer.role,
+            rtsp_url=consumer.input_url,
+            kind=consumer.kind,
+            audio_mode="copy" if consumer.include_audio else "none",
+        )
+        sessions.append(role)
+        if consumer.shared:
+            shared[consumer.input_url] = role
+    return sessions
 
 
 class RTSPStartupPreflight:
@@ -213,6 +239,8 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
+        shared_media: bool = False,
+        shared_preview: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         # One cap applies to each operation; the finite plan determines group lifetime.
         candidate_count = len(_candidate_urls(primary_rtsp_url, detect_rtsp_url))
@@ -244,6 +272,8 @@ class RTSPStartupPreflight:
                     preview_rtsp_url=preview_rtsp_url,
                     preview_probe_rtsp_url=preview_probe_rtsp_url,
                     preview_audio_enabled=preview_audio_enabled,
+                    shared_media=shared_media,
+                    shared_preview=shared_preview,
                 )
             finally:
                 with self._owner_lock:
@@ -265,6 +295,8 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
+        shared_media: bool = False,
+        shared_preview: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         """Run startup preflight and return locked profiles or a typed error."""
 
@@ -378,116 +410,86 @@ class RTSPStartupPreflight:
                     diagnostics=diagnostics,
                 )
 
-        motion_profile = MotionProfile(input_url=motion_stream.url)
-
-        if self._validate_session_limits(motion_profile.input_url, recording_profile.input_url):
-            diagnostics.session_mode = "dual_stream"
-            self._classify_concurrent_preview(
-                motion_profile=motion_profile,
-                recording_profile=recording_profile,
-                preview_rtsp_url=preview_rtsp_url,
-                preview_probe_rtsp_url=preview_probe_rtsp_url,
-                preview_audio_enabled=preview_audio_enabled,
-                diagnostics=diagnostics,
-            )
-            return CameraPreflightOutcome(
-                camera_key=camera_key,
-                motion_profile=motion_profile,
-                recording_profile=recording_profile,
-                concurrent_preview_supported=diagnostics.concurrent_preview_supported,
-                concurrent_preview_downgrade_reason=(
-                    diagnostics.concurrent_preview_downgrade_reason
-                ),
-                diagnostics=diagnostics,
-            )
-
-        # Session-limited fallback: use one stream URL for both roles.
-        motion_profile = MotionProfile(input_url=recording_profile.input_url)
-        diagnostics.selected_motion_url = recording_profile.input_url
-        diagnostics.notes.append("Dual-stream open failed; retrying in single-stream mode")
-
-        if not self._validate_session_limits(motion_profile.input_url, recording_profile.input_url):
-            return PreflightError(
-                camera_key=camera_key,
-                stage="session_limit",
-                message=(
-                    "RTSP concurrent session validation failed for both dual-stream and "
-                    "single-stream modes"
-                ),
-                diagnostics=diagnostics,
-            )
-
-        diagnostics.session_mode = "single_stream"
-        self._classify_concurrent_preview(
-            motion_profile=motion_profile,
-            recording_profile=recording_profile,
-            preview_rtsp_url=preview_rtsp_url,
-            preview_probe_rtsp_url=preview_probe_rtsp_url,
-            preview_audio_enabled=preview_audio_enabled,
-            diagnostics=diagnostics,
+        recording_input = _SessionOpenSpec(
+            role="recording",
+            input_url=recording_profile.input_url,
+            shared=shared_media
+            and can_share_recording(
+                recording_profile, recording_stream.video_codec, recording_stream.audio_codec
+            ),
         )
+        motion_input = _SessionOpenSpec("motion", motion_stream.url, shared=shared_media)
+        capture = [motion_input, recording_input]
+        capture_roles = _camera_sessions(capture)
+        result = self._inspect_sessions(capture_roles, diagnostics)
+        if result is not ConcurrentStreamOpenResult.SUPPORTED:
+            # A camera may support one shared main input instead of main + substream.
+            if motion_input.input_url != recording_input.input_url:
+                motion_input = _SessionOpenSpec(
+                    "motion", recording_input.input_url, shared=shared_media
+                )
+                capture = [motion_input, recording_input]
+                capture_roles = _camera_sessions(capture)
+                diagnostics.selected_motion_url = motion_input.input_url
+                diagnostics.notes.append("Retrying motion on the selected recording stream")
+                result = self._inspect_sessions(capture_roles, diagnostics)
+            if result is not ConcurrentStreamOpenResult.SUPPORTED:
+                return PreflightError(
+                    camera_key=camera_key,
+                    stage=(
+                        "session_limit"
+                        if result is ConcurrentStreamOpenResult.SESSION_LIMIT
+                        else "session_validation"
+                    ),
+                    message="RTSP concurrent session validation failed for the selected capture inputs",
+                    diagnostics=diagnostics,
+                )
+        diagnostics.session_mode = "single_stream" if len(capture_roles) == 1 else "dual_stream"
+
+        if preview_rtsp_url is not None:
+            if preview_probe_rtsp_url is not None:
+                preview_probe = _SessionOpenSpec(
+                    "preview_probe", preview_probe_rtsp_url, kind="metadata"
+                )
+                preview_probe_result = self._inspect_sessions(
+                    _camera_sessions([*capture, preview_probe]), diagnostics
+                )
+                if preview_probe_result is ConcurrentStreamOpenResult.SESSION_LIMIT:
+                    self._mark_concurrent_preview_unsupported(diagnostics)
+            if diagnostics.concurrent_preview_supported is None:
+                preview = _SessionOpenSpec(
+                    "preview",
+                    preview_rtsp_url,
+                    include_audio=preview_audio_enabled
+                    and any(
+                        item.url == preview_rtsp_url and item.audio_codec for item in viable_streams
+                    ),
+                    shared=shared_media and shared_preview,
+                )
+                preview_roles = _camera_sessions([*capture, preview])
+                # A viewer attaching to the already-tested input needs no extra open.
+                result = (
+                    ConcurrentStreamOpenResult.SUPPORTED
+                    if preview_roles == capture_roles
+                    else self._inspect_sessions(preview_roles, diagnostics)
+                )
+                if result is ConcurrentStreamOpenResult.SUPPORTED:
+                    diagnostics.concurrent_preview_supported = True
+                elif result is ConcurrentStreamOpenResult.SESSION_LIMIT:
+                    self._mark_concurrent_preview_unsupported(diagnostics)
+                else:
+                    diagnostics.notes.append(
+                        "Concurrent preview could not be classified during startup"
+                    )
+
         return CameraPreflightOutcome(
             camera_key=camera_key,
-            motion_profile=motion_profile,
+            motion_profile=MotionProfile(input_url=motion_input.input_url),
             recording_profile=recording_profile,
             concurrent_preview_supported=diagnostics.concurrent_preview_supported,
             concurrent_preview_downgrade_reason=diagnostics.concurrent_preview_downgrade_reason,
             diagnostics=diagnostics,
         )
-
-    def _classify_concurrent_preview(
-        self,
-        *,
-        motion_profile: MotionProfile,
-        recording_profile: RecordingProfile,
-        preview_rtsp_url: str | None,
-        preview_probe_rtsp_url: str | None,
-        preview_audio_enabled: bool,
-        diagnostics: CameraPreflightDiagnostics,
-    ) -> None:
-        if preview_rtsp_url is None:
-            return
-
-        if preview_probe_rtsp_url is not None:
-            probe_validation_result = self._validate_concurrent_preview_probe_session_limits(
-                motion_profile.input_url,
-                recording_profile.input_url,
-                preview_probe_rtsp_url,
-            )
-            if probe_validation_result is ConcurrentStreamOpenResult.SESSION_LIMIT:
-                self._mark_concurrent_preview_unsupported(diagnostics)
-                return
-            if probe_validation_result is not ConcurrentStreamOpenResult.SUPPORTED:
-                diagnostics.notes.append(
-                    "Concurrent preview startup probe could not be classified during startup; "
-                    "continuing with preview stream validation"
-                )
-            else:
-                diagnostics.notes.append(
-                    "Concurrent preview startup probe validated with motion and recording streams"
-                )
-
-        validation_result = self._validate_concurrent_preview_session_limits(
-            motion_profile.input_url,
-            recording_profile.input_url,
-            preview_rtsp_url,
-            preview_audio_enabled=preview_audio_enabled,
-        )
-        if validation_result is ConcurrentStreamOpenResult.SUPPORTED:
-            diagnostics.concurrent_preview_supported = True
-            diagnostics.notes.append(
-                "Concurrent preview while recording validated with motion, recording, and preview streams"
-            )
-            return
-
-        if validation_result is not ConcurrentStreamOpenResult.SESSION_LIMIT:
-            diagnostics.notes.append(
-                "Concurrent preview while recording could not be classified during startup; "
-                "runtime will continue best-effort behavior"
-            )
-            return
-
-        self._mark_concurrent_preview_unsupported(diagnostics)
 
     @staticmethod
     def _mark_concurrent_preview_unsupported(
@@ -615,73 +617,29 @@ class RTSPStartupPreflight:
         finally:
             inspection.release_trial()
 
-    def _validate_session_limits(self, motion_url: str, recording_url: str) -> bool:
-        """Validate that motion and recording pipelines can open concurrently."""
-        return (
-            self._validate_concurrent_stream_opens(
-                [
-                    _SessionOpenSpec(role="motion", input_url=motion_url),
-                    _SessionOpenSpec(role="recording", input_url=recording_url),
-                ]
-            )
-            is ConcurrentStreamOpenResult.SUPPORTED
-        )
-
-    def _validate_concurrent_preview_session_limits(
-        self,
-        motion_url: str,
-        recording_url: str,
-        preview_url: str,
-        *,
-        preview_audio_enabled: bool = False,
+    def _inspect_sessions(
+        self, roles: list[InspectionRole], diagnostics: CameraPreflightDiagnostics
     ) -> ConcurrentStreamOpenResult:
-        """Validate the current runtime topology for motion, recording, and preview."""
-        return self._validate_concurrent_stream_opens(
-            [
-                _SessionOpenSpec(role="motion", input_url=motion_url),
-                _SessionOpenSpec(role="recording", input_url=recording_url),
-                _SessionOpenSpec(
-                    role="preview",
-                    input_url=preview_url,
-                    include_audio=preview_audio_enabled,
-                ),
-            ]
-        )
-
-    def _validate_concurrent_preview_probe_session_limits(
-        self,
-        motion_url: str,
-        recording_url: str,
-        preview_probe_url: str,
-    ) -> ConcurrentStreamOpenResult:
-        """Validate the preview startup probe alongside motion and recording."""
-        return self._validate_concurrent_stream_opens(
-            [
-                _SessionOpenSpec(role="motion", input_url=motion_url),
-                _SessionOpenSpec(role="recording", input_url=recording_url),
-                _SessionOpenSpec(
-                    role="preview_probe",
-                    input_url=preview_probe_url,
-                    kind="metadata",
-                ),
-            ]
-        )
+        result = self._validate_concurrent_stream_opens(roles)
+        if result is ConcurrentStreamOpenResult.SUPPORTED:
+            diagnostics.validated_sessions = max(diagnostics.validated_sessions, len(roles))
+            if diagnostics.session_limit is not None and len(roles) > diagnostics.session_limit:
+                # A different arrangement succeeded at the same size the camera refused.
+                diagnostics.session_limit = None
+        elif result is ConcurrentStreamOpenResult.SESSION_LIMIT:
+            upper_bound = len(roles) - 1
+            if upper_bound >= diagnostics.validated_sessions and (
+                diagnostics.session_limit is None or upper_bound < diagnostics.session_limit
+            ):
+                diagnostics.session_limit = upper_bound
+        return result
 
     def _validate_concurrent_stream_opens(
-        self, specs: list[_SessionOpenSpec]
+        self, roles: list[InspectionRole]
     ) -> ConcurrentStreamOpenResult:
         inspection = self._inspection
         if inspection is None:
             raise InspectionFailure("helper_failure")
-        roles = [
-            InspectionRole(
-                role=spec.role,
-                rtsp_url=spec.input_url,
-                kind=spec.kind,
-                audio_mode="copy" if spec.include_audio else "none",
-            )
-            for spec in specs
-        ]
         try:
             evidence = inspection.request(
                 "inspect_overlap",
@@ -695,19 +653,28 @@ class RTSPStartupPreflight:
                 raise InspectionFailure("helper_failure")
             if any(role.error_code == "local_capability_unavailable" for role in evidence.roles):
                 raise InspectionFailure("local_capability_unavailable")
-            if evidence.status == "session_limit":
-                return ConcurrentStreamOpenResult.SESSION_LIMIT
-            # A status string alone cannot prove that every independent role completed.
-            if (
-                evidence.status == "supported"
-                and {role.role for role in evidence.roles} == {role.role for role in roles}
-                and len(evidence.roles) == len(roles)
-                and all(
-                    role.ok and (role.frames_decoded > 0 or role.video_packets > 0)
-                    for role in evidence.roles
-                )
+            results = {item.role: item for item in evidence.roles}
+            if len(evidence.roles) != len(roles) or results.keys() != {role.role for role in roles}:
+                return ConcurrentStreamOpenResult.FAILED
+            if evidence.status == "session_limit" and any(
+                not item.ok and item.error_code == "session_limit" for item in results.values()
             ):
-                return ConcurrentStreamOpenResult.SUPPORTED
+                return ConcurrentStreamOpenResult.SESSION_LIMIT
+            # Check the media evidence requested from each physical input, including
+            # audio when multiple consumers share the same decode role.
+            if evidence.status == "supported":
+                for role in roles:
+                    observed = results[role.role]
+                    if not observed.ok:
+                        break
+                    if role.kind == "decode" and observed.frames_decoded < 1:
+                        break
+                    if role.kind == "metadata" and observed.video_packets < 1:
+                        break
+                    if role.audio_mode != "none" and observed.audio_packets < 1:
+                        break
+                else:
+                    return ConcurrentStreamOpenResult.SUPPORTED
             return ConcurrentStreamOpenResult.FAILED
         except InspectionFailure as exc:
             if exc.code == "session_limit":

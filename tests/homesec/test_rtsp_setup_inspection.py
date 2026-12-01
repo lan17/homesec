@@ -84,6 +84,44 @@ async def test_setup_readiness_and_connection_use_the_same_source_helper(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream", "connections"),
+    [
+        ({"disable_hwaccel": True}, 1),
+        ({"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2),
+        ({"disable_hwaccel": False}, 2),
+    ],
+)
+async def test_connection_checks_inputs_selected_by_runtime(
+    stream: dict[str, object], connections: int, tmp_path: Path
+) -> None:
+    # Given: A single H.264/AAC URL and a native helper that can decode on hardware.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':\n"
+            "    inspection = dict(kind='metadata',video_codec='h264',audio_codec='aac',"
+            "width=320,height=240,fps=15.0,fps_raw='15/1')"
+        ),
+    )
+    app = _app(PreviewConfig(config={"helper_path": str(helper)}))
+    request = ConnectionRequest(
+        type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/main", "stream": stream}
+    )
+
+    # When: Setup tests this source without activating a camera worker.
+    response = await setup.test_connection(request, app)
+
+    # Then: Its capture probe accounts for the same inputs as the runtime selection.
+    assert response.success, response.message
+    overlaps = [
+        req["roles"] for req in inspection_requests(tmp_path) if req["command"] == "inspect_overlap"
+    ]
+    assert len(overlaps) == 1
+    assert len(overlaps[0]) == connections
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["missing", "incompatible", "insufficient"])
 async def test_readiness_rejects_invalid_override_without_default_fallback(
     failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
