@@ -1546,6 +1546,11 @@ fn preview(
                         .ok_or("preview_encoder_unavailable")?
                         .push(&packet.packet)?
                 };
+                // A frozen source can keep sending pictures with the same PTS
+                // without producing output. Apply the same playback deadline.
+                if frames.is_empty() {
+                    clock.at(pts, metadata.video.time_base)?;
+                }
                 for frame in frames {
                     if previous_video.is_some_and(|previous| frame.timestamp <= previous) {
                         return Err("unsupported_frame_reordering");
@@ -1601,10 +1606,17 @@ fn preview(
                 }
             }
             Track::Audio => {
-                let (Some(encoder), Some(clock)) = (&mut audio_encoder, &clock) else {
+                let (Some(encoder), Some(clock), Some(track)) =
+                    (&mut audio_encoder, &clock, &metadata.audio)
+                else {
                     continue;
                 };
-                for packet in encoder.push(&packet.packet)? {
+                let encoded = encoder.push(&packet.packet)?;
+                if encoded.is_empty() {
+                    let pts = packet.packet.pts().ok_or("preview_timestamp_invalid")?;
+                    clock.at(pts, track.time_base)?;
+                }
+                for packet in encoded {
                     if packet.data.is_empty()
                         || packet.data.len() > 4000
                         || previous_audio.is_some_and(|previous| packet.timestamp <= previous)
