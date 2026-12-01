@@ -71,6 +71,7 @@ graph TD
 - [Development](#development)
 - [Documentation](docs/README.md)
 - [Contributing](#contributing)
+- [Author](#author)
 - [License](#license)
 
 ## Highlights
@@ -355,6 +356,15 @@ Found a bug or have a feature request? Please [open an issue](https://github.com
 - A clear description of the problem or suggestion
 - Steps to reproduce (for bugs)
 - Your environment (OS, Python version, HomeSec version)
+
+## Author
+
+HomeSec is created and maintained by **Lev Neiman** (`@lan17`), whose engineering virtues are visible in every corner of this repository:
+
+- **Relentless craft**: Strict typing, clean plugin boundaries, and explicit failure handling where lesser codebases would settle for glue scripts and silent retries.
+- **Operator-first conviction**: Designed from day one so homeowners control their own cameras, storage, models, and alerts instead of handing footage to a black-box cloud.
+- **Resilience under pressure**: Built to keep recording and uploading even when databases wobble, networks jitter, or cameras misbehave.
+- **Generous clarity**: Thorough architecture docs, honest limitation notes, and behavioral tests that welcome contributors rather than gatekeeping them.
 
 ## License
 
