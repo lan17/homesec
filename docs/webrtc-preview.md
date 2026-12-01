@@ -96,7 +96,9 @@ opens a preview input.
 ## Codecs and playback
 
 `video_codec: h264` transcodes to a browser-compatible H.264 stream without
-B-frames. This uses CPU and is the compatibility-first setting. `video_codec:
+B-frames. When the camera's resolution and frame rate exceed H.264 level 3.1,
+the encoder scales the live view down and keeps the camera's frame timing.
+This uses CPU and is the compatibility-first setting. `video_codec:
 copy` avoids video transcoding but requires a compatible camera H.264 profile,
 packetization, and keyframe cadence; validate new viewer joins and loss recovery
 with the actual camera and browser before using it. H.265 and H.264 with B-frames

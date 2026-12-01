@@ -231,6 +231,9 @@ for line in sys.stdin:
                 reply.update(ok=False, error_code='unsupported_codec')
             if native_preview and mode == 'lost_native_preview_start':
                 continue
+            if mode == 'reject_both_preview_starts':
+                reasons = json.loads(trace.with_suffix('.refusals').read_text())
+                reply.update(ok=False, error_code=reasons['shared' if native_preview else 'isolated'])
     elif command == 'offer':
         peers[request['session_id']] = time.monotonic() + request['lease_seconds']
         reply['sdp'] = 'v=0\r\ns=answer\r\n'
@@ -489,6 +492,63 @@ def test_shared_preview_rejects_invalid_input_before_dispatch(
         assert response.ok
         assert commands(helper) == ["status"]
     finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("shared_reason", "isolated_reason", "expected_shared", "expected_isolated"),
+    [
+        (
+            "unsupported_preview_codec",
+            "rtsp_keyframe_timeout",
+            "unsupported_preview_codec",
+            "rtsp_keyframe_timeout",
+        ),
+        (
+            "rtsp://user:secret@camera/main",
+            "private_camera_name",
+            "preview_media_unavailable",
+            "preview_media_unavailable",
+        ),
+    ],
+    ids=["native-reasons", "untrusted-helper-text"],
+)
+def test_preview_logs_refusals_for_each_input_without_exposing_helper_text(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    shared_reason: str,
+    isolated_reason: str,
+    expected_shared: str,
+    expected_isolated: str,
+) -> None:
+    # Given: A camera helper that refuses both the shared start and its isolated retry.
+    helper = helper_script(tmp_path, "reject_both_preview_starts")
+    helper.with_suffix(".refusals").write_text(
+        json.dumps({"shared": shared_reason, "isolated": isolated_reason})
+    )
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    publisher = preview(session, config)
+    try:
+        # When: Preview activation exhausts both inputs.
+        with caplog.at_level(logging.INFO):
+            result = publisher.ensure_active()
+
+        # Then: Telemetry identifies each refusal, and the viewer gets a generic failure.
+        assert isinstance(result, LivePublisherStartRefusal)
+        assert result.reason is LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
+        assert publisher.status().last_error == "WebRTC preview helper is unavailable"
+        events = {
+            getattr(record, "event_type", None): getattr(record, "reason", None)
+            for record in caplog.records
+        }
+        assert events["preview_backend_fallback"] == expected_shared
+        assert events["preview_start_failed"] == expected_isolated
+        for record in caplog.records:
+            assert "rtsp://user:secret" not in str(vars(record))
+            assert "private_camera_name" not in str(vars(record))
+    finally:
+        publisher.shutdown()
         session.shutdown()
 
 
