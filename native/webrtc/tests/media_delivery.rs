@@ -2,7 +2,7 @@
 
 #[path = "support/rtsp_camera.rs"]
 mod rtsp_camera;
-use rtsp_camera::{RtspCamera, annex_b_nals};
+use rtsp_camera::{FrozenClocks, RtspCamera, annex_b_nals};
 #[path = "support/viewer_startup.rs"]
 mod viewer_startup;
 
@@ -11,6 +11,7 @@ use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -392,6 +393,85 @@ fn standalone_native_hevc_and_av1_preview_transcode_to_h264() {
         viewer.assert_video_decodes();
         assert_eq!(camera.count("PLAY"), 1);
         helper.successful_request(json!({"command": "stop"}));
+    }
+}
+
+#[test]
+fn standalone_preview_keeps_sending_video_after_camera_timestamps_repeat_and_rewind() {
+    // Given: Three H.264 pictures share a timestamp before the camera rewinds by 323 ms.
+    let camera = RtspCamera::start("CLOCK_OVERLAP");
+    let (mut helper, _) = Helper::start();
+    helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+    let mut viewer = Viewer::attach(&mut helper, "overlapping-clock");
+
+    // When: The viewer receives enough pictures to cross both clock faults.
+    progress_until(&mut [&mut viewer], |viewers| viewers[0].video_frames >= 16);
+    viewer.video_sample = VideoSample::default();
+    progress_until(&mut [&mut viewer], |viewers| viewers[0].has_video());
+
+    // Then: The same session still delivers decodable video over SRTP.
+    viewer.assert_video_decodes();
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.successful_request(json!({"command": "stop"}));
+}
+
+#[test]
+fn standalone_preview_expires_a_frozen_rtp_clock_while_the_other_track_keeps_advancing() {
+    for frozen_track in [MediaKind::Audio, MediaKind::Video] {
+        // Given: A viewer receives H.264 and Opus from a loopback H.264/AAC camera.
+        let frozen = Arc::<FrozenClocks>::default();
+        let camera = RtspCamera::start_with_clock_freeze("H264_AAC", Arc::clone(&frozen));
+        let (mut helper, _) = Helper::start();
+        helper.successful_request(json!({"command":"start", "rtsp_url":camera.url,
+            "io_timeout_s":2.0, "preview_settings":{"video_codec":"h264","audio_enabled":true}}));
+        let mut viewer = Viewer::attach(&mut helper, "frozen-clock");
+        progress_until(&mut [&mut viewer], |viewers| viewers[0].has_media());
+
+        // When: RTP packets continue arriving but one track repeats its last timestamp.
+        let healthy_packet_count = |viewer: &Viewer| match frozen_track {
+            MediaKind::Audio => viewer.video_frames,
+            MediaKind::Video => viewer.audio_packets,
+        };
+        let before_freeze = healthy_packet_count(&viewer);
+        match frozen_track {
+            MediaKind::Audio => frozen.audio.store(true, Ordering::Release),
+            MediaKind::Video => frozen.video.store(true, Ordering::Release),
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failed = loop {
+            viewer.progress();
+            let status = helper.successful_request(json!({"command":"status"}));
+            if status["state"] == "error" {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{frozen_track:?} clock did not expire"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        // Then: The healthy track continues during the I/O grace period before preview expires.
+        match frozen_track {
+            MediaKind::Audio => {
+                assert_eq!(failed["error_code"], "media_timestamp_invalid", "{failed}")
+            }
+            // The engine's deadline for the last delivered video frame can expire first.
+            MediaKind::Video => assert!(
+                matches!(
+                    failed["error_code"].as_str(),
+                    Some("source_timeout" | "media_timestamp_invalid")
+                ),
+                "{failed}"
+            ),
+        }
+        assert_eq!(failed["media_active"], false);
+        assert!(
+            healthy_packet_count(&viewer) >= before_freeze + 5,
+            "{frozen_track:?}"
+        );
+        helper.successful_request(json!({"command":"stop"}));
     }
 }
 

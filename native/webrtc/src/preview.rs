@@ -165,10 +165,7 @@ impl VideoTranscoder {
     pub fn push(&mut self, input: &ffmpeg::Packet) -> Result<Vec<EncodedVideo>> {
         let packet = packet_on_clock(input, self.source_clock, VIDEO_CLOCK)?;
         let dts = packet.dts().ok_or("preview_timestamp_invalid")?;
-        if self
-            .previous_dts
-            .is_some_and(|previous| dts < previous || (dts == previous && self.hls.is_none()))
-        {
+        if self.hls.is_some() && self.previous_dts.is_some_and(|previous| dts < previous) {
             return Err("preview_timestamp_invalid");
         }
         self.previous_dts = Some(dts);
@@ -189,14 +186,15 @@ impl VideoTranscoder {
                         .timestamp()
                         .or(decoded.pts())
                         .ok_or("preview_timestamp_invalid")?;
-                    // Keep the repeated access unit in the decoder so later
-                    // reference frames remain valid. HLS needs only one frame
-                    // at this presentation time.
-                    if self.hls.is_some() && self.previous_frame == Some(pts) {
+                    // Decode even late pictures so future reference frames remain valid.
+                    // WebRTC resumes when the source passes the last presented picture.
+                    if let Some(previous) = self.previous_frame
+                        && pts <= previous
+                    {
+                        if self.hls.is_some() && pts < previous {
+                            return Err("preview_timestamp_invalid");
+                        }
                         continue;
-                    }
-                    if self.previous_frame.is_some_and(|previous| pts <= previous) {
-                        return Err("preview_timestamp_invalid");
                     }
                     self.previous_frame = Some(pts);
                     decoded.set_pts(Some(pts));
@@ -594,13 +592,6 @@ impl AudioTranscoder {
             .timestamp()
             .or(decoded.pts())
             .ok_or("preview_timestamp_invalid")?;
-        if self
-            .previous_frame
-            .as_ref()
-            .is_some_and(|previous| timestamp <= previous.start)
-        {
-            return Err("preview_timestamp_invalid");
-        }
         decoded.set_pts(Some(timestamp));
         if decoded.samples() == 0
             || decoded.samples() > MAX_AUDIO_SAMPLES as usize
@@ -618,13 +609,17 @@ impl AudioTranscoder {
             format: decoded.format(),
             layout: decoded.channel_layout(),
         };
-        let gap = self
-            .previous_frame
-            .as_ref()
+        let previous = self.previous_frame.as_ref();
+        let gap = previous
             .is_some_and(|previous| timestamp.saturating_sub(previous.end) > MAX_AUDIO_GAP_SAMPLES);
         match &self.preparation {
             Some(preparation) if preparation.shape != shape => {
                 return Err("preview_parameters_changed");
+            }
+            // This interval already has audio. Keep the last accepted timestamp
+            // so later samples rejoin the same timeline as video.
+            Some(_) if previous.is_some_and(|previous| timestamp <= previous.start) => {
+                return Ok(());
             }
             Some(_) if !gap => {}
             _ => self.preparation = Some(AudioPreparation::new(shape)?),
@@ -1149,6 +1144,44 @@ mod tests {
     }
 
     #[test]
+    fn repeated_camera_audio_clock_reversals_resume_opus_on_the_source_timeline() {
+        // Given: The camera sends 64 ms of mono G.711 per packet at 8 kHz.
+        let source_clock = Rational(1, 8000);
+        let mut preview =
+            AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), source_clock).unwrap();
+        let mut timestamp = 40_000_i64;
+        let mut output = Vec::new();
+
+        // When: Its clock jumps forward, advances normally for seven packets, then
+        // steps back 328.875 ms. Repeat to expose any accumulating audio/video drift.
+        for _ in 0..3 {
+            for index in 0..40 {
+                timestamp += match index {
+                    10 => 3086,
+                    18 => -2631,
+                    _ => 512,
+                };
+                let mut packet = ffmpeg::Packet::copy(&[0x80; 512]);
+                packet.set_pts(Some(timestamp));
+                packet.set_dts(Some(timestamp));
+                packet.set_duration(512);
+                output.extend(preview.push(&packet).unwrap());
+            }
+
+            // Then: After each recovery the newest Opus packet falls within
+            // the final source packet's presentation interval.
+            let source_start = timestamp.rescale(source_clock, AUDIO_CLOCK);
+            let source_end = (timestamp + 512).rescale(source_clock, AUDIO_CLOCK);
+            assert!((source_start..source_end).contains(&output.last().unwrap().timestamp));
+        }
+        assert!(
+            output
+                .windows(2)
+                .all(|pair| pair[1].timestamp - pair[0].timestamp >= OPUS_SAMPLES as i64)
+        );
+    }
+
+    #[test]
     fn a_gap_in_camera_audio_reanchors_opus_without_filling_the_outage() {
         // Given: A live camera has delivered 200ms of audio, starting at five seconds.
         let mut preview =
@@ -1203,15 +1236,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_clock_oversized_packets_and_camera_clock_reset_are_refused() {
+    fn repeated_audio_is_skipped_and_malformed_packets_are_refused() {
         // Given: A valid mono camera has started a native preview audio decoder.
         let mut preview =
             AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
         let first = g711_packet(40_000);
         preview.push(&first).unwrap();
 
-        // When: A camera repeats the old clock, omits PTS, or exceeds the packet bound.
-        let reset = preview.push(&first).err();
+        // When: A camera repeats the last packet, omits PTS, or exceeds the packet bound.
+        let repeated = preview.push(&first).unwrap();
         let mut missing = g711_packet(40_160);
         missing.set_pts(None);
         let missing = preview.push(&missing).err();
@@ -1220,8 +1253,8 @@ mod tests {
         oversized.set_dts(Some(40_160));
         let oversized = preview.push(&oversized).err();
 
-        // Then: Stable errors stop this consumer without guessing timestamps.
-        assert_eq!(reset, Some("preview_timestamp_invalid"));
+        // Then: A repeated timestamp emits no audio and malformed inputs retain their errors.
+        assert!(repeated.is_empty());
         assert_eq!(missing, Some("preview_timestamp_invalid"));
         assert_eq!(oversized, Some("preview_packet_invalid"));
     }
@@ -1238,9 +1271,9 @@ mod tests {
             ChannelLayout::MONO,
         );
         changed.set_rate(16_000);
-        changed.set_pts(Some(240_960));
+        changed.set_pts(Some(240_000));
 
-        // When: Decoding produces a frame with a different source sample rate.
+        // When: A frame with a repeated timestamp has a different source sample rate.
         let result = preview.process(&mut changed, &mut Vec::new());
 
         // Then: The existing resampler lifetime cannot silently reinterpret it.

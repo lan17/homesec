@@ -104,6 +104,11 @@ packetization, and keyframe cadence; validate new viewer joins and loss recovery
 with the actual camera and browser before using it. H.265 and H.264 with B-frames
 use the native H.264 transcode path.
 
+When the camera repeats or briefly rewinds its video clock, the WebRTC
+transcoder still decodes each picture so later frames can reference it.
+It resumes sending video when presentation time advances past the last frame
+shown. A camera clock that stays stuck eventually reaches the I/O timeout.
+
 Both preview modes use the pinned media helper. Eligible cameras share a native
 RTSP/TCP input with motion and recording. Other configurations use a standalone
 native input. Every viewer of that camera receives the same encoded media.
@@ -161,7 +166,9 @@ Opus, native preview converts it to 48 kHz stereo Opus at 64 kbps with 20 ms
 frames. Unsupported audio selects compatibility preview. A camera without audio
 still supplies video. The resampler uses the camera clock to align the audio
 samples before encoding. Opus packets keep their 20 ms spacing through small
-variations in camera timing. After a gap longer than 100 ms between audio frames,
+variations in camera timing. If the audio clock briefly rewinds, preview skips
+frames whose start time has already passed. Video continues, and sound resumes
+on the camera's timeline. After a gap longer than 100 ms between audio frames,
 the resampler resumes at the new camera time. Audio and video share a wall clock,
 including the audio encoder's lookahead. Media that arrives early waits until
 its presentation time in a bounded slot per track, while the other
