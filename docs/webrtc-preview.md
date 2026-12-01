@@ -351,16 +351,18 @@ The OpenCV installation retains `LICENSE` and `ZLIB-LICENSE`; distribute these,
 [OpenCV notice](../native/webrtc/OPENCV-NOTICE.md) with the helper too.
 Keep the x264 `COPYING`, Opus `COPYING`, and their bundled notices as well.
 
-The first build needs internet access and compiles these libraries using the available CPU
-count. Limit CPU and memory use on a shared host with:
+The first build needs internet access. `make dev-setup` defaults to two native
+compilation jobs per available logical CPU. Limit CPU and memory use on a shared
+host with:
 
 ```bash
-FFMPEG_JOBS=4 make rust-build
+FFMPEG_JOBS=4 make dev-setup
 ```
 
-The existing `FFMPEG_JOBS` setting limits all native builds and also applies to
-`make rust-check` and `make dev-setup`. If bindgen
-cannot locate libclang, set `LIBCLANG_PATH` to the directory containing
+The `FFMPEG_JOBS` setting controls bundled library builds and also applies to
+`make rust-build` and `make rust-check`. During `make dev-setup`, Cargo uses the
+same job count by default. Set `CARGO_BUILD_JOBS` to override Cargo's job count.
+If bindgen cannot locate libclang, set `LIBCLANG_PATH` to the directory containing
 `libclang.so` or `libclang.dylib`; on a standard macOS Command Line Tools
 installation this is `/Library/Developer/CommandLineTools/usr/lib`.
 

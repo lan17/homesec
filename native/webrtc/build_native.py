@@ -924,7 +924,8 @@ def ensure_dav1d(jobs: int) -> Path:
 
 def preparation_environment(jobs: int | None = None) -> dict[str, str]:
     """Build private clip preparation libraries and return their pre-Cargo environment."""
-    jobs = available_jobs() if jobs is None else jobs
+    if jobs is None:
+        jobs = int(os.environ.get("FFMPEG_JOBS") or available_jobs())
     if jobs < 1:
         raise ValueError("Native build jobs must be positive")
     dav1d = ensure_dav1d(jobs)
@@ -936,7 +937,9 @@ def preparation_environment(jobs: int | None = None) -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jobs", type=int, default=available_jobs())
+    parser.add_argument(
+        "--jobs", type=int, default=os.environ.get("FFMPEG_JOBS") or available_jobs()
+    )
     parser.add_argument("--profile", choices=("camera", "preparation"), default="camera")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
