@@ -344,6 +344,50 @@ def test_hls_probe_and_worker_share_one_admitted_slot_until_stop(tmp_path: Path)
     assert admission.acquire(other, role="inspection")
 
 
+def test_capture_can_use_hls_slot_before_cancelled_readiness_waiter_wakes(tmp_path: Path) -> None:
+    # Given: Motion uses one connection and HLS is waiting for its first segment on the other.
+    waiting, wake = Event(), Event()
+
+    def pause_readiness(_now: float) -> None:
+        waiting.set()
+        assert wake.wait(timeout=3)
+
+    admission = CameraSessionAdmission()
+    publisher = _make_publisher(
+        tmp_path, admission=admission, clock=FakeClock(on_sleep=pause_readiness)
+    )
+    admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url="rtsp://host/low",
+        recording_shared_url="rtsp://host/main",
+        stop_preview=publisher.request_stop,
+    )
+    assert admission.acquire(object(), role="motion", shared_url="rtsp://host/low")
+    results: list[LivePublisherStatus | LivePublisherStartRefusal] = []
+    calls: list[dict[str, object]] = []
+    with patch(
+        "homesec.sources.rtsp.live_publisher.HlsWorker",
+        side_effect=_fake_worker_factory(calls, make_output=False),
+    ):
+        waiter = Thread(target=lambda: results.append(publisher.ensure_active()))
+        waiter.start()
+        try:
+            assert waiting.wait(timeout=2)
+            # When: Recording preempts HLS while its startup thread is paused.
+            assert admission.acquire(object(), role="recording", shared_url="rtsp://host/main")
+            assert waiter.is_alive()
+            proc = calls[0]["proc"]
+            assert isinstance(proc, FakeProc) and proc.poll() is not None
+        finally:
+            wake.set()
+            waiter.join(timeout=2)
+
+    # Then: The cancelled startup returns idle and never opens a replacement worker.
+    assert results == [LivePublisherStatus(state=LivePublisherState.IDLE, viewer_count=0)]
+    assert len(calls) == 1
+
+
 def test_capture_retries_failed_hls_probe_cleanup_without_another_viewer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

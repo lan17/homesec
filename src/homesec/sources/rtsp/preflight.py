@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event, Lock
 from typing import Literal, Protocol
@@ -168,13 +169,15 @@ class _SessionOpenSpec:
     shared: bool = False
 
 
-def _camera_sessions(consumers: list[_SessionOpenSpec]) -> list[InspectionRole]:
+def _camera_sessions(
+    consumers: list[_SessionOpenSpec], shared_media: bool | Callable[[], bool]
+) -> list[InspectionRole]:
     """Match the native input key: only shared consumers of the exact URL reuse a session."""
     sessions: list[InspectionRole] = []
     shared: dict[str, InspectionRole] = {}
     for consumer in consumers:
         existing = shared.get(consumer.input_url) if consumer.shared else None
-        if existing is not None:
+        if existing is not None and (shared_media() if callable(shared_media) else shared_media):
             if consumer.include_audio:
                 existing.audio_mode = "copy"
             continue
@@ -239,7 +242,7 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
-        shared_media: bool = False,
+        shared_media: bool | Callable[[], bool] = False,
         shared_preview: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         # One cap applies to each operation; the finite plan determines group lifetime.
@@ -295,7 +298,7 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
-        shared_media: bool = False,
+        shared_media: bool | Callable[[], bool] = False,
         shared_preview: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         """Run startup preflight and return locked profiles or a typed error."""
@@ -413,23 +416,20 @@ class RTSPStartupPreflight:
         recording_input = _SessionOpenSpec(
             role="recording",
             input_url=recording_profile.input_url,
-            shared=shared_media
-            and can_share_recording(
+            shared=can_share_recording(
                 recording_profile, recording_stream.video_codec, recording_stream.audio_codec
             ),
         )
-        motion_input = _SessionOpenSpec("motion", motion_stream.url, shared=shared_media)
+        motion_input = _SessionOpenSpec("motion", motion_stream.url, shared=True)
         capture = [motion_input, recording_input]
-        capture_roles = _camera_sessions(capture)
+        capture_roles = _camera_sessions(capture, shared_media)
         result = self._inspect_sessions(capture_roles, diagnostics)
         if result is not ConcurrentStreamOpenResult.SUPPORTED:
             # A camera may support one shared main input instead of main + substream.
             if motion_input.input_url != recording_input.input_url:
-                motion_input = _SessionOpenSpec(
-                    "motion", recording_input.input_url, shared=shared_media
-                )
+                motion_input = _SessionOpenSpec("motion", recording_input.input_url, shared=True)
                 capture = [motion_input, recording_input]
-                capture_roles = _camera_sessions(capture)
+                capture_roles = _camera_sessions(capture, shared_media)
                 diagnostics.selected_motion_url = motion_input.input_url
                 diagnostics.notes.append("Retrying motion on the selected recording stream")
                 result = self._inspect_sessions(capture_roles, diagnostics)
@@ -452,7 +452,7 @@ class RTSPStartupPreflight:
                     "preview_probe", preview_probe_rtsp_url, kind="metadata"
                 )
                 preview_probe_result = self._inspect_sessions(
-                    _camera_sessions([*capture, preview_probe]), diagnostics
+                    _camera_sessions([*capture, preview_probe], shared_media), diagnostics
                 )
                 if preview_probe_result is ConcurrentStreamOpenResult.SESSION_LIMIT:
                     self._mark_concurrent_preview_unsupported(diagnostics)
@@ -464,9 +464,9 @@ class RTSPStartupPreflight:
                     and any(
                         item.url == preview_rtsp_url and item.audio_codec for item in viable_streams
                     ),
-                    shared=shared_media and shared_preview,
+                    shared=shared_preview,
                 )
-                preview_roles = _camera_sessions([*capture, preview])
+                preview_roles = _camera_sessions([*capture, preview], shared_media)
                 # A viewer attaching to the already-tested input needs no extra open.
                 result = (
                     ConcurrentStreamOpenResult.SUPPORTED

@@ -79,6 +79,8 @@ pub enum Operation {
     },
     StopRecording {
         recording_id: String,
+        #[serde(default)]
+        report_finalized: bool,
     },
     RecordingStatus {
         recording_id: String,

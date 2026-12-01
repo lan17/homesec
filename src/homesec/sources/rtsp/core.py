@@ -53,7 +53,7 @@ from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscov
 from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
 from homesec.sources.rtsp.helper_client import HelperError
-from homesec.sources.rtsp.inspection import InspectionGroup, select_helper_path
+from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup, select_helper_path
 from homesec.sources.rtsp.live_publisher import (
     HLSLivePublisher,
     LivePublisher,
@@ -818,6 +818,7 @@ class RTSPSource(ThreadedClipSource):
     def stop(self, timeout: float | None = None) -> None:
         """Stop the source and release preview resources even if start never ran."""
         if self._thread is None:
+            self._cancel_recovery_inspection()
             self._shutdown_live_publisher_once()
             self._shutdown_talk_manager_once()
             return
@@ -838,10 +839,17 @@ class RTSPSource(ThreadedClipSource):
         try:
             self._preflight.cancel()
         finally:
+            self._cancel_recovery_inspection()
+
+    def _cancel_recovery_inspection(self) -> None:
+        with self._recovery_inspection_lock:
+            inspection = self._recovery_inspection
+        if inspection is not None:
+            inspection.cancel()
             with self._recovery_inspection_lock:
-                inspection = self._recovery_inspection
-            if inspection is not None:
-                inspection.cancel()
+                if self._recovery_inspection is inspection:
+                    self._session_admission.release(inspection)
+                    self._recovery_inspection = None
 
     def _on_stopped(self) -> None:
         logger.info("RTSPSource stopped")
@@ -1929,7 +1937,13 @@ class RTSPSource(ThreadedClipSource):
         if self._detect_next_probe_at is not None and now < self._detect_next_probe_at:
             return False
 
-        info = self._probe_stream_info(self.detect_rtsp_url, timeout_s=3.0)
+        try:
+            info = self._probe_stream_info(self.detect_rtsp_url, timeout_s=3.0)
+        except InspectionFailure as exc:
+            # Recovery is optional. An unconfirmed inspection keeps its claim and
+            # its next scheduled attempt retries teardown before reopening.
+            logger.warning("Detect stream recovery deferred", extra={"reason": exc.code})
+            info = None
         if not info or not info.width or not info.height:
             self._schedule_detect_probe(now)
             return False
@@ -2044,6 +2058,10 @@ class RTSPSource(ThreadedClipSource):
     def cleanup(self) -> None:
         """Clean up resources."""
         logger.info("Cleaning up...")
+        try:
+            self._cancel_recovery_inspection()
+        except InspectionFailure as exc:
+            logger.warning("Detect stream inspection cleanup pending", extra={"reason": exc.code})
         try:
             self.stop_recording()
         except Exception:

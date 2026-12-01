@@ -2161,6 +2161,63 @@ def test_recording_survives_short_stall(tmp_path: Path) -> None:
     assert pipeline.frames_read == 2
 
 
+@pytest.mark.parametrize("stop_after_failure", [False, True])
+def test_recovery_cleanup_failure_preserves_capture_and_retries_owned_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after_failure: bool
+) -> None:
+    # Given: A healthy recorder on fallback and a transient failure closing a real metadata helper.
+    helper = inspection_helper(tmp_path)
+    recorder = FakeRecorder()
+    source = RTSPSource(
+        _make_config(
+            tmp_path,
+            rtsp_url="rtsp://host/stream?subtype=0",
+            __runtime_preview__={"enabled": False, "config": {"helper_path": str(helper)}},
+        ),
+        camera_name="cam",
+        frame_pipeline=FakeFramePipeline(frames=[b"0000"]),
+        recorder=recorder,
+        clock=FakeClock(),
+    )
+    source._session_admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url=source.rtsp_url,
+        recording_shared_url=source.rtsp_url,
+        stop_preview=lambda: None,
+    )
+    close = InspectionGroup.close
+    attempts: list[InspectionGroup] = []
+
+    def fail_first_close(inspection: InspectionGroup) -> None:
+        attempts.append(inspection)
+        if len(attempts) == 1:
+            raise InspectionFailure("cleanup_failed")
+        close(inspection)
+
+    monkeypatch.setattr(InspectionGroup, "close", fail_first_close)
+    source.start_recording()
+    source._activate_detect_fallback(0)
+    try:
+        # When: Recovery encounters failed cleanup, and another probe tries to take its slot.
+        assert not source._maybe_recover_detect_stream(30)
+        assert not source._session_admission.acquire(object(), role="inspection")
+        assert not source._maybe_recover_detect_stream(31)
+        assert [r["command"] for r in inspection_requests(tmp_path)] == ["inspect_metadata"]
+        assert recorder.started and not recorder.stopped
+
+        # Then: Stop or the next scheduled recovery reaps the same inspector before reuse.
+        if stop_after_failure:
+            source.stop()
+        else:
+            assert source._maybe_recover_detect_stream(60)
+        assert attempts[0] is attempts[1]
+        assert source._session_admission.acquire(object(), role="inspection")
+        assert not recorder.stopped
+    finally:
+        source.cleanup()
+
+
 def test_detect_stream_recovers_after_probe(tmp_path: Path) -> None:
     """Detect fallback should restore the detect stream after a successful probe."""
     # Given: fallback active with a successful detect probe

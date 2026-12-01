@@ -26,6 +26,7 @@ class CameraSessionAdmission:
         self._limit: int | None = None
         self._validated_sessions = 0
         self._owners: dict[object, _Claim] = {}
+        self._retiring: dict[object, Callable[[], bool]] = {}
         self._pending: dict[object, _Claim] = {}
         self._motion_input: object = object()
         self._recording_input: object = object()
@@ -56,11 +57,12 @@ class CameraSessionAdmission:
         fallback: bool = False,
     ) -> bool:
         """Reserve before opening. Only a confirmed detach or owner death releases it."""
+        self._reap_retiring()
         claim = _Claim(role, shared_url or owner, fallback)
         with self._lock:
             if owner in self._owners:
                 return self._owners[owner] == claim
-            if owner in self._pending:
+            if owner in self._pending or owner in self._retiring:
                 return False
             if self._fits(claim):
                 self._owners[owner] = claim
@@ -101,6 +103,7 @@ class CameraSessionAdmission:
 
     def can_replace_motion(self, owner: object) -> bool:
         """Check a standalone retry before discarding a warming shared input."""
+        self._reap_retiring()
         with self._lock:
             return self._fits(_Claim("motion", owner, True), replacing=owner)
 
@@ -114,7 +117,8 @@ class CameraSessionAdmission:
         ]
         active_keys = {entry.input_key for entry in existing}
         roles = {entry.role for entry in existing}
-        keys = active_keys | {claim.input_key}
+        # A closing physical input can no longer serve consumers at the same URL.
+        keys = active_keys | self._retiring.keys() | {claim.input_key}
         if claim.role in ("preview", "inspection") and "motion" not in roles:
             keys.add(self._motion_input)
         if claim.role == "motion" and "recording" not in roles:
@@ -125,9 +129,11 @@ class CameraSessionAdmission:
 
         if claim.input_key in active_keys or len(keys) <= self._validated_sessions:
             return True
-        if claim.role == "motion" and claim.fallback:
-            # Standalone detection must fit alongside the writer it will trigger,
-            # even if no clip is currently open.
+        if self._retiring:
+            return False
+        if claim.role in ("motion", "recording") and claim.fallback:
+            # An independent retry after a capacity refusal needs a verified slot.
+            # The exhausted helper can still own a closing reader at the same URL.
             return False
         if claim.role == "recording":
             # A standalone viewer may already be using the last available slot
@@ -141,6 +147,22 @@ class CameraSessionAdmission:
         if "recording" in roles and (claim.fallback or claim.role == "inspection"):
             return False
         return True
+
+    def retain_until_detached(self, owner: object, detached: Callable[[], bool]) -> None:
+        """Transfer a published clip's claim to its still-closing physical input."""
+        with self._lock:
+            if self._owners.pop(owner, None) is not None:
+                self._retiring[owner] = detached
+
+    def _reap_retiring(self) -> None:
+        with self._lock:
+            retiring = tuple(self._retiring.items())
+        # Each status query has a bounded deadline. Other consumers can release
+        # their own inputs while a slow helper answers.
+        for owner, detached in retiring:
+            if detached():
+                with self._lock:
+                    self._retiring.pop(owner, None)
 
     def release(self, owner: object) -> None:
         with self._lock:

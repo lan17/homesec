@@ -88,6 +88,7 @@ class _SharedRequest(BaseModel):
     audio_mode: Literal["copy", "aac", "none"] | None = None
     timestamp_mode: RecordingTimestampMode | None = None
     repair_small_stream_dts: bool | None = None
+    report_finalized: bool | None = None
 
     @model_validator(mode="after")
     def require_fields(self) -> _SharedRequest:
@@ -134,6 +135,7 @@ class _SharedRequest(BaseModel):
 
 
 class _SharedReply(_HelperMessage):
+    recording_id: str | None = None
     observation: MotionObservation | None = None
     frame_available: bool = False
     recording_active: bool | None = None
@@ -437,6 +439,22 @@ class _NativeRecordingHandle:
         self.exit_code: int | None = None
         self.finalized: bool | None = None
 
+    def status(self, *, timeout_s: float = 2.0) -> _SharedReply:
+        reply = self.helper.request(
+            "recording_status", recording_id=self.recording_id, timeout_s=timeout_s
+        )
+        if reply.recording_id != self.recording_id:
+            raise HelperError("Recording status did not identify the requested owner")
+        return reply
+
+    def input_detached(self) -> bool:
+        if self.helper.process.poll() is not None:
+            return True
+        try:
+            return self.status(timeout_s=0.5).recording_active is False
+        except HelperError:
+            return self.helper.process.poll() is not None
+
     @property
     def pid(self) -> int:
         return self.helper.process.pid
@@ -507,8 +525,6 @@ class NativeRecorder:
                 return handle
             if self._stop_event.is_set():
                 return None
-            if self.failure_reason == "camera_session_budget_exceeded":
-                return None
             if not retryable or self._output_exists(output_file):
                 return None
             logger.info(
@@ -516,10 +532,11 @@ class NativeRecorder:
                 extra={"event_type": "recording_backend_fallback", "reason": "shared_unavailable"},
             )
         session = SharedMediaSession(helper_path=self._helper_path, preview_config=None)
-        handle, _ = self._start_on(session, profile, output_file)
+        budget_fallback = self.failure_reason == "camera_session_budget_exceeded"
+        handle, _ = self._start_on(session, profile, output_file, fallback=budget_fallback)
         # Pin the alternative only once it actually starts a writer. A saturated
         # camera or a temporary transport failure must leave sharing retryable.
-        self._shared_failed = handle is not None
+        self._shared_failed = handle is not None and not budget_fallback
         return handle
 
     @staticmethod
@@ -534,7 +551,12 @@ class NativeRecorder:
         return False
 
     def _start_on(
-        self, session: SharedMediaSession, profile: RecordingProfile, output_file: Path
+        self,
+        session: SharedMediaSession,
+        profile: RecordingProfile,
+        output_file: Path,
+        *,
+        fallback: bool = False,
     ) -> tuple[_NativeRecordingHandle | None, bool]:
         try:
             helper, ready = session._client()
@@ -548,7 +570,10 @@ class NativeRecorder:
             return None, False
         independent = session is not self._session
         if self._admission is not None and not self._admission.acquire(
-            handle, role="recording", shared_url=None if independent else profile.input_url
+            handle,
+            role="recording",
+            shared_url=None if independent else profile.input_url,
+            fallback=fallback,
         ):
             if independent:
                 self._settle(handle, False)
@@ -584,11 +609,11 @@ class NativeRecorder:
             self.failure_reason = "recording_worker_unavailable"
         # A lost or cancelled startup reply may still have allocated a writer.
         closed, finalized, _ = self._request_stop(handle, timeout_s=2.0)
-        if not closed:
+        if not closed and not finalized:
             self._uncertain[handle.recording_id] = handle
             self._resolve_uncertain()
             return None, False
-        self._settle(handle, finalized)
+        self._settle(handle, finalized, input_closed=closed)
         if finalized:
             self.failure_reason = None
             return handle, False
@@ -600,14 +625,28 @@ class NativeRecorder:
     ) -> tuple[bool, bool, str | None]:
         try:
             response = handle.helper.request(
-                "stop_recording", recording_id=handle.recording_id, timeout_s=timeout_s
+                "stop_recording",
+                recording_id=handle.recording_id,
+                report_finalized=True,
+                timeout_s=timeout_s,
             )
         except HelperTimeoutError:
-            return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
+            # A lost stop reply can hide a completed file. Status carries the
+            # same recording-specific receipt without starting a second stop.
+            try:
+                response = handle.status(timeout_s=0.5)
+            except HelperError:
+                return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
+            if not response.recording_finalized and response.recording_active is not False:
+                return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
         except HelperError:
             return handle.helper.process.poll() is not None, False, "recording_worker_unavailable"
+        if response.recording_id != handle.recording_id:
+            return False, False, "recording_owner_unconfirmed"
         closed = response.recording_active is False
-        finalized = closed and response.ok and response.recording_finalized
+        finalized = (
+            response.ok and response.recording_finalized and response.recording_active is not None
+        )
         reason = (
             None
             if finalized
@@ -615,13 +654,18 @@ class NativeRecorder:
         )
         return closed, finalized, reason
 
-    def _settle(self, handle: _NativeRecordingHandle, finalized: bool) -> None:
+    def _settle(
+        self, handle: _NativeRecordingHandle, finalized: bool, *, input_closed: bool = True
+    ) -> None:
         handle.exit_code = 0 if finalized else 1
         handle.finalized = finalized
         if handle.session is not self._session and not handle.session._retire(handle.helper):
             self._uncertain[handle.recording_id] = handle
         elif self._admission is not None:
-            self._admission.release(handle)
+            if handle.session is self._session and not input_closed:
+                self._admission.retain_until_detached(handle, handle.input_detached)
+            else:
+                self._admission.release(handle)
 
     def _resolve_uncertain(self) -> bool:
         for recording_id, handle in tuple(self._uncertain.items()):
@@ -649,8 +693,8 @@ class NativeRecorder:
         if handle.finalized is not None:
             return handle.finalized
         closed, finalized, self.failure_reason = self._request_stop(handle, timeout_s=5.0)
-        if closed:
-            self._settle(handle, finalized)
+        if closed or finalized:
+            self._settle(handle, finalized, input_closed=closed)
         else:
             handle.exit_code = 1
             self._uncertain[handle.recording_id] = handle
@@ -668,18 +712,16 @@ class NativeRecorder:
             self.failure_reason = "recording_worker_exited"
         else:
             try:
-                response = handle.helper.request(
-                    "recording_status", recording_id=handle.recording_id
-                )
-                if response.ok and response.recording_active is True:
-                    return True
+                response = handle.status()
                 if (
                     response.ok
-                    and response.recording_active is False
                     and response.recording_finalized
+                    and response.recording_active is not None
                 ):
-                    self._settle(handle, True)
+                    self._settle(handle, True, input_closed=response.recording_active is False)
                     return False
+                if response.ok and response.recording_active is True:
+                    return True
                 self.failure_reason = _recording_reason(response.error_code, "recording_inactive")
             except HelperTimeoutError:
                 self.failure_reason = "recording_status_timeout"

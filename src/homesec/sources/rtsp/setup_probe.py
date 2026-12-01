@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from functools import cache
 from typing import TypeVar
 
 from pydantic import ValidationError
@@ -201,11 +202,16 @@ async def test_rtsp_camera_connection(
         inspection=inspector,
     )
 
-    def inspect() -> CameraPreflightOutcome | PreflightError:
-        shared_media = validated.stream.allows_shared_input and (
+    @cache
+    def shared_media() -> bool:
+        # Hardware detection touches the camera. Spend the setup budget on it
+        # only when two eligible roles would otherwise share one URL.
+        return validated.stream.allows_shared_input and (
             validated.stream.disable_hwaccel
             or not HardwareAccelDetector.detect(detect_url, inspection=inspector).is_available
         )
+
+    def inspect() -> CameraPreflightOutcome | PreflightError:
         return preflight.run(
             camera_name=validated.camera_name or SETUP_TEST_CAMERA_NAME,
             primary_rtsp_url=primary_url,

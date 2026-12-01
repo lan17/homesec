@@ -85,22 +85,23 @@ async def test_setup_readiness_and_connection_use_the_same_source_helper(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stream", "connections"),
+    ("codec", "stream", "connections", "probe_hardware"),
     [
-        ({"disable_hwaccel": True}, 1),
-        ({"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2),
-        ({"disable_hwaccel": False}, 2),
+        ("h264", {"disable_hwaccel": True}, 1, False),
+        ("h264", {"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2, False),
+        ("h264", {"disable_hwaccel": False}, 2, True),
+        ("hevc", {"disable_hwaccel": False}, 2, False),
     ],
 )
 async def test_connection_checks_inputs_selected_by_runtime(
-    stream: dict[str, object], connections: int, tmp_path: Path
+    codec: str, stream: dict[str, object], connections: int, probe_hardware: bool, tmp_path: Path
 ) -> None:
-    # Given: A single H.264/AAC URL and a native helper that can decode on hardware.
+    # Given: A single URL and a native helper that can decode on hardware.
     helper = inspection_helper(
         tmp_path,
         behavior=(
             "if command == 'inspect_metadata':\n"
-            "    inspection = dict(kind='metadata',video_codec='h264',audio_codec='aac',"
+            f"    inspection = dict(kind='metadata',video_codec={codec!r},audio_codec='aac',"
             "width=320,height=240,fps=15.0,fps_raw='15/1')"
         ),
     )
@@ -119,6 +120,10 @@ async def test_connection_checks_inputs_selected_by_runtime(
     ]
     assert len(overlaps) == 1
     assert len(overlaps[0]) == connections
+    hardware_requests = [
+        req for req in inspection_requests(tmp_path) if req["command"] == "inspect_decode"
+    ]
+    assert bool(hardware_requests) is probe_hardware
 
 
 @pytest.mark.asyncio

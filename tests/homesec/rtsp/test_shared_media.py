@@ -52,7 +52,7 @@ trace = Path(__file__).with_suffix('.calls')
 if trace.exists() and mode in (
     'reject_start', 'finish_failure', 'exit_on_status', 'lost_stop_reply',
     'missing_stop_ownership', 'lost_start_and_stop_replies', 'unretirable',
-    'publish_then_exit', 'publish_during_teardown',
+    'publish_then_exit', 'publish_during_teardown', 'shared_input_limit',
 ):
     mode = 'normal'
 recordings = {}
@@ -78,6 +78,8 @@ for line in sys.stdin:
         stream.write(json.dumps({'pid': os.getpid(), 'request': request}) + '\n')
     command = request['command']
     reply = {'request_id': request['request_id'], 'ok': True}
+    if 'recording_id' in request:
+        reply['recording_id'] = request['recording_id']
     peers = {k: v for k, v in peers.items() if v > time.monotonic()}
     if command == 'start_motion':
         if motion_id is not None:
@@ -133,7 +135,9 @@ for line in sys.stdin:
                 emit({'request_id': pending, 'ok': False, 'error_code': 'cancelled'})
                 pending = None
     elif command == 'start_recording':
-        if mode == 'reject_start' or trace.with_suffix('.reject-recording').exists():
+        if mode == 'shared_input_limit':
+            reply.update(ok=False, error_code='camera_session_budget_exceeded')
+        elif mode == 'reject_start' or trace.with_suffix('.reject-recording').exists():
             reply.update(ok=False, error_code='rtsp_keyframe_timeout')
         elif mode == 'unsafe_recording_error':
             reply.update(ok=False, error_code='rtsp://private-user:private-password@camera/main')
@@ -172,14 +176,19 @@ for line in sys.stdin:
             reply['recording_finalized'] = False
         elif path is not None and mode != 'finish_failure':
             path.with_name(path.name + '.partial').replace(path)
+            completed_recordings.add(request['recording_id'])
             reply['recording_finalized'] = True
+            if mode == 'lost_finalized_receipt':
+                continue
+            if mode == 'other_finalized_receipt':
+                reply['recording_id'] = 'other-writer'
             if mode == 'publish_during_teardown':
                 sys.exit(0)
         elif path is not None:
             reply.update(ok=False, error_code='recording_finalize_failed')
         elif request['recording_id'] in completed_recordings:
             reply['recording_finalized'] = True
-        reply['recording_active'] = False
+        reply['recording_active'] = mode in ('retiring_reader', 'other_finalized_receipt')
     elif command == 'recording_status':
         if mode == 'exit_on_status':
             sys.exit(2)
@@ -190,6 +199,8 @@ for line in sys.stdin:
             break
         reply['recording_active'] = request['recording_id'] in recordings
         reply['recording_finalized'] = request['recording_id'] in completed_recordings
+        if mode in ('retiring_reader', 'lost_finalized_receipt') and reply['recording_finalized']:
+            reply['recording_active'] = not trace.with_suffix('.detached').exists()
     elif command == 'start':
         if preview:
             reply.update(ok=False, error_code='preview_already_active')
@@ -1516,6 +1527,129 @@ def test_negotiated_video_only_profile_stays_video_only_in_native_recorder(tmp_p
         )
         assert start["audio_mode"] == "none"
         assert output.exists()
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "owner_exits"),
+    [("retiring_reader", False), ("retiring_reader", True), ("lost_finalized_receipt", False)],
+)
+def test_finalized_writer_hands_off_before_releasing_its_camera_slot(
+    tmp_path: Path, mode: str, owner_exits: bool
+) -> None:
+    # Given: A one-connection camera and a writer that publishes before its socket closes.
+    helper = helper_script(tmp_path, mode)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    admission = CameraSessionAdmission()
+    recording = recorder(session, helper, admission)
+    url = profile().input_url
+    admission.configure(
+        limit=1,
+        validated_sessions=1,
+        motion_shared_url=url,
+        recording_shared_url=url,
+        stop_preview=lambda: None,
+    )
+    output = tmp_path / "finished.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "finished.log")
+        assert handle is not None
+
+        # When: The supervisor receives finalization directly or recovers it after a lost reply.
+        assert recording.stop(handle, output)
+        assert output.is_file()
+        assert recording.stop(handle, output)
+        assert commands(helper).count("stop_recording") == 1
+        os.kill(handle.pid, 0)
+        next_motion = object()
+        assert not admission.acquire(next_motion, role="motion", shared_url=url)
+
+        # Then: A new camera open succeeds on its next demand after closure or owner death.
+        if owner_exits:
+            session.shutdown()
+        else:
+            helper.with_suffix(".detached").touch()
+        assert admission.acquire(next_motion, role="motion", shared_url=url)
+    finally:
+        session.shutdown()
+
+
+def test_other_recording_receipt_cannot_authorize_handoff(tmp_path: Path) -> None:
+    # Given: A helper publishes a path but returns the completed receipt for another writer.
+    helper = helper_script(tmp_path, "other_finalized_receipt")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    output = tmp_path / "unconfirmed.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "unconfirmed.log")
+        assert handle is not None
+        # When: The writer is stopped.
+        authorized = recording.stop(handle, output)
+        # Then: Even published bytes cannot replace this writer's finalization receipt.
+        assert output.exists()
+        assert not authorized
+        assert recording.failure_reason == "recording_owner_unconfirmed"
+    finally:
+        session.shutdown()
+
+
+def test_native_shared_input_limit_allows_preflight_validated_private_recorder(
+    tmp_path: Path,
+) -> None:
+    # Given: Motion and preview use two different URLs and preflight verified a third for recording.
+    helper = helper_script(tmp_path, "shared_input_limit")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    admission = CameraSessionAdmission()
+    recording = recorder(session, helper, admission)
+    admission.configure(
+        limit=3,
+        validated_sessions=3,
+        motion_shared_url="rtsp://camera/tiny",
+        recording_shared_url=profile().input_url,
+        stop_preview=lambda: pytest.fail("preview stopped"),
+    )
+    assert admission.acquire(object(), role="motion", shared_url="rtsp://camera/tiny")
+    assert admission.acquire(object(), role="preview", shared_url="rtsp://camera/sub")
+    output = tmp_path / "event.mp4"
+    try:
+        # When: The shared native worker refuses to open its third distinct URL.
+        handle = recording.start(output, tmp_path / "event.log")
+        # Then: The separately admitted recorder can publish while both consumers remain active.
+        assert handle is not None
+        starts = [
+            r["pid"] for r in requests(helper) if r["request"]["command"] == "start_recording"
+        ]
+        assert len(starts) == 2
+        assert starts[0] != starts[1] == handle.pid
+        assert recording.stop(handle, output)
+        os.kill(starts[0], 0)
+    finally:
+        session.shutdown()
+
+
+def test_native_capacity_refusal_cannot_open_unverified_private_input(tmp_path: Path) -> None:
+    # Given: Motion's claim is still held and the camera has only proven one open connection.
+    helper = helper_script(tmp_path, "shared_input_limit")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    admission = CameraSessionAdmission()
+    recording = recorder(session, helper, admission)
+    url = profile().input_url
+    admission.configure(
+        limit=None,
+        validated_sessions=1,
+        motion_shared_url=url,
+        recording_shared_url=url,
+        stop_preview=lambda: None,
+    )
+    assert admission.acquire(object(), role="motion", shared_url=url)
+    try:
+        # When: The native worker refuses a writer while its last reader is still closing.
+        handle = recording.start(tmp_path / "event.mp4", tmp_path / "event.log")
+        # Then: The supervisor waits for room instead of opening a second physical input.
+        assert handle is None
+        assert recording.failure_reason == "camera_session_budget_exceeded"
+        assert commands(helper).count("start_recording") == 1
     finally:
         session.shutdown()
 

@@ -59,17 +59,9 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
         pytest.skip("Local RTSP fixture requires MediaMTX")
     ffmpeg = shutil.which("ffmpeg")
     assert ffmpeg, "The developer test fixture requires FFmpeg"
-    helper = shutil.which("homesec-webrtc")
-    if helper is None:
-        target = Path(os.getenv("CARGO_TARGET_DIR", "native/webrtc/target"))
-        helper = next(
-            (
-                str(binary.resolve())
-                for binary in target.glob("*/homesec-webrtc")
-                if binary.is_file()
-            ),
-            None,
-        )
+    target = Path(os.getenv("CARGO_TARGET_DIR", "native/webrtc/target"))
+    binaries = (target / profile / "homesec-webrtc" for profile in ("debug", "release"))
+    helper = next((str(binary.resolve()) for binary in binaries if binary.is_file()), None)
     assert helper, "Build the native helper before running the RTSP integration tests"
 
     rtsp_port = unused_tcp_port_factory()

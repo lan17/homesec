@@ -150,7 +150,7 @@ struct Recording {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     start_request: Option<String>,
-    stop_request: Option<String>,
+    stop_request: Option<(String, bool)>,
     deadline: Instant,
 }
 struct Preview {
@@ -563,12 +563,15 @@ impl SharedRuntime {
                 }
                 result
             }
-            Operation::StopRecording { recording_id } => {
+            Operation::StopRecording {
+                recording_id,
+                report_finalized,
+            } => {
                 if let Some(recording) = self.recordings.get_mut(&recording_id) {
                     if recording.stop_request.is_some() {
                         Err("recording_stop_pending")
                     } else {
-                        recording.stop_request = Some(id);
+                        recording.stop_request = Some((id, report_finalized));
                         recording.stop.store(true, Ordering::Release);
                         let input = recording.input.clone();
                         self.unsubscribe(&input, &recording_id);
@@ -902,18 +905,25 @@ impl SharedRuntime {
                     detach.push((id.clone(), recording.input.clone()));
                 }
             }
-            if self.retiring_inputs.contains_key(id) {
+            let input_retiring = self.retiring_inputs.contains_key(id);
+            let report_finalized = state.finalized
+                && recording
+                    .stop_request
+                    .as_ref()
+                    .is_some_and(|(_, early)| *early);
+            // Older supervisors expect the stop receipt to confirm both file and input closure.
+            if input_retiring && !report_finalized {
                 continue;
             }
             if state.finished && recording.stop_request.is_some() {
-                let request = recording.stop_request.take().unwrap();
+                let (request, _) = recording.stop_request.take().unwrap();
                 let mut reply = if let Some(code) = failure {
                     Reply::error(request, code)
                 } else {
                     Reply::success(request)
                 };
                 reply.recording_id = Some(id.clone());
-                reply.recording_active = Some(false);
+                reply.recording_active = Some(input_retiring);
                 reply.recording_finalized = Some(state.finalized);
                 self.replies.push(reply);
                 remove.push(id.clone());
@@ -2396,6 +2406,90 @@ mod tests {
                 deadline: Instant::now(),
             },
         );
+    }
+
+    #[test]
+    fn recording_receipt_distinguishes_published_output_from_reader_retirement() {
+        for early in [false, true] {
+            // Given: The writer published the file, but its last camera reader is still closing.
+            let (_poll, mut runtime) = runtime();
+            active_test_recording(&mut runtime);
+            {
+                let mut state = runtime.recordings["active"].state.lock().unwrap();
+                state.finished = true;
+                state.finalized = true;
+            }
+            let (release, wait) = mpsc::channel();
+            runtime.retiring_inputs.insert(
+                "active".into(),
+                thread::spawn(move || {
+                    let _ = wait.recv();
+                }),
+            );
+            let status = |runtime: &mut SharedRuntime| {
+                runtime
+                    .handle(Request {
+                        request_id: "status".into(),
+                        operation: Operation::RecordingStatus {
+                            recording_id: "active".into(),
+                        },
+                    })
+                    .unwrap()
+            };
+
+            // When: Legacy callers omit the opt-in and updated callers request the file receipt.
+            let mut request = serde_json::json!({
+                "request_id": "stop", "command": "stop_recording", "recording_id": "active"
+            });
+            if early {
+                request["report_finalized"] = true.into();
+            }
+            assert!(
+                runtime
+                    .handle(serde_json::from_value(request).unwrap())
+                    .is_none()
+            );
+            let mut stop = runtime
+                .poll()
+                .into_iter()
+                .find(|reply| reply.request_id == "stop");
+            assert_eq!(stop.is_some(), early);
+            if let Some(ref reply) = stop {
+                assert!(reply.ok);
+                assert_eq!(reply.recording_active, Some(true));
+            }
+            let pending = status(&mut runtime);
+            assert_eq!(pending.recording_id.as_deref(), Some("active"));
+            assert_eq!(pending.recording_active, Some(true));
+            assert_eq!(pending.recording_finalized, Some(true));
+
+            // Then: Both callers receive the same finalization and status confirms eventual closure.
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let next = runtime
+                    .poll()
+                    .into_iter()
+                    .find(|reply| reply.request_id == "stop");
+                if next.is_some() {
+                    assert!(stop.is_none());
+                    stop = next;
+                }
+                let closed = status(&mut runtime);
+                if closed.recording_active == Some(false) {
+                    assert!(closed.ok);
+                    assert_eq!(closed.recording_finalized, Some(true));
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let stop = stop.unwrap();
+            assert!(stop.ok);
+            assert_eq!(stop.recording_id.as_deref(), Some("active"));
+            assert_eq!(stop.recording_finalized, Some(true));
+            assert_eq!(stop.recording_active, Some(early));
+        }
     }
 
     #[test]

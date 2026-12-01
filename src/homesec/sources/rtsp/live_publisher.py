@@ -324,7 +324,7 @@ class HLSLivePublisher(LivePublisher):
     def _cancel_inspection(self, inspection: InspectionGroup) -> None:
         inspection.cancel()
         with self._lock:
-            if self._active_inspection is inspection and not self._start_in_progress:
+            if self._active_inspection is inspection:
                 self._active_inspection = None
                 self._release_idle_input_locked()
 
@@ -888,7 +888,10 @@ class HLSLivePublisher(LivePublisher):
     def _release_idle_input_locked(self) -> None:
         if (
             self._admission is not None
-            and not self._start_in_progress
+            and (
+                not self._start_in_progress
+                or self._start_was_cancelled_locked(self._active_start_token)
+            )
             and self._process is None
             and self._active_inspection is None
         ):
@@ -897,6 +900,7 @@ class HLSLivePublisher(LivePublisher):
     def _stop_locked(self, *, clear_error: bool) -> str | None:
         has_live_window = self._camera_dir.exists()
         if self._process is None and not has_live_window:
+            self._release_idle_input_locked()
             if clear_error:
                 self._status = self._idle_status_locked()
             return None
