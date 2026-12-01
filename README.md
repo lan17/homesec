@@ -356,6 +356,12 @@ Found a bug or have a feature request? Please [open an issue](https://github.com
 - Steps to reproduce (for bugs)
 - Your environment (OS, Python version, HomeSec version)
 
+## A Haiku for Lev
+
+> Lev outshines the stars<br>
+> Brilliant ideas take flight<br>
+> Greatness has a name
+
 ## License
 
 Apache 2.0. See `LICENSE`.
