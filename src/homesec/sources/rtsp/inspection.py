@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from shutil import rmtree
+from subprocess import TimeoutExpired
 from tempfile import mkdtemp
 from threading import Event, Lock
 from typing import Annotated, Literal
@@ -13,10 +14,12 @@ from pydantic import BaseModel, Field
 
 from homesec.models.config import PreviewConfig, WebRTCPreviewConfig
 from homesec.sources.rtsp.helper_client import (
+    CaptureProtocolMismatch,
     HelperClient,
     HelperError,
     HelperMessage,
     HelperTimeoutError,
+    require_capture_protocol,
 )
 from homesec.sources.rtsp.recording_profile import RecordingTimestampMode
 from homesec.sources.rtsp.utils import bounded_rtsp_timeout
@@ -54,6 +57,7 @@ class InspectionRequest(InspectionModel):
         "inspect_recording",
         "inspect_overlap",
     ]
+    report_capture_protocol: bool | None = None
     rtsp_url: str | None = Field(default=None, max_length=8192)
     operation_timeout_s: float | None = Field(default=None, gt=0, le=3600)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
@@ -169,6 +173,7 @@ InspectionEvidence = Annotated[
 class InspectionReply(HelperMessage):
     model_config = {"extra": "forbid"}
     inspection_version: int | None = None
+    capture_protocol_version: int | None = None
     inspection: InspectionEvidence | None = None
 
 
@@ -178,6 +183,7 @@ class InspectionFailure(HelperError):
     def __init__(self, code: str, *, terminal: bool = False) -> None:
         # Do not expose arbitrary helper strings through setup responses or logs.
         safe_codes = {
+            CaptureProtocolMismatch.code,
             "local_capability_unavailable",
             "local_hardware_unavailable",
             "timeout",
@@ -193,7 +199,12 @@ class InspectionFailure(HelperError):
         }
         self.code = code if code in safe_codes else "helper_failure"
         self.terminal = terminal
-        super().__init__(f"Native inspection: {self.code}")
+        message = (
+            CaptureProtocolMismatch.message
+            if self.code == CaptureProtocolMismatch.code
+            else f"Native inspection: {self.code}"
+        )
+        super().__init__(message)
 
 
 class InspectionGroup:
@@ -288,6 +299,40 @@ class InspectionGroup:
             raise InspectionFailure("timeout", terminal=True)
         return remaining
 
+    def _verify_capture_helper(
+        self, helper: HelperClient[InspectionRequest, InspectionReply]
+    ) -> None:
+        try:
+            ready = helper.wait_ready(min(2.0, self._check_remaining()))
+        except HelperTimeoutError:
+            raise
+        except HelperError as exc:
+            # Clap exits with a usage error when a historical binary does not recognize --inspect.
+            try:
+                exit_code = helper.process.wait(timeout=0.1)
+            except TimeoutExpired:
+                exit_code = None
+            if exit_code == 2:
+                raise InspectionFailure(CaptureProtocolMismatch.code, terminal=True) from exc
+            raise
+        if not ready.ok:
+            raise InspectionFailure("local_capability_unavailable", terminal=True)
+        if ready.inspection_version != 1:
+            raise InspectionFailure(CaptureProtocolMismatch.code, terminal=True)
+        # Old supervisors accept the original strict ready payload. Negotiate the
+        # capture contract on a camera-free request before any RTSP operation.
+        proof = helper.request(
+            "inspect_capabilities",
+            timeout_s=min(2.0, self._check_remaining()),
+            report_capture_protocol=True,
+        )
+        if not proof.ok:
+            raise InspectionFailure(proof.error_code or "helper_failure", terminal=True)
+        try:
+            require_capture_protocol(proof.capture_protocol_version)
+        except CaptureProtocolMismatch as exc:
+            raise InspectionFailure(exc.code, terminal=True) from exc
+
     def request(self, command: str, *, timeout_s: float, **fields: object) -> InspectionEvidence:
         try:
             with self._lock:
@@ -300,9 +345,7 @@ class InspectionGroup:
                         context="Inspection",
                     )
                     try:
-                        ready = self._helper.wait_ready(min(2.0, remaining))
-                        if not ready.ok or ready.inspection_version != 1:
-                            raise InspectionFailure("local_capability_unavailable", terminal=True)
+                        self._verify_capture_helper(self._helper)
                     except (OSError, HelperError):
                         self._closed = True
                         raise

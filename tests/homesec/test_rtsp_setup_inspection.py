@@ -127,7 +127,32 @@ async def test_connection_checks_inputs_selected_by_runtime(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["missing", "incompatible", "insufficient"])
+@pytest.mark.parametrize("capture_version", [None, 2])
+async def test_connection_reports_capture_version_mismatch_before_probing_camera(
+    tmp_path: Path, capture_version: int | None
+) -> None:
+    # Given: The chosen executable starts normally but lacks the required capture contract.
+    helper = inspection_helper(tmp_path, capture_version=capture_version)
+    app = _app(PreviewConfig(config={"helper_path": str(helper)}))
+    request = ConnectionRequest(
+        type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/live"}
+    )
+
+    # When: The operator tests a proposed camera.
+    result = await setup.test_connection(request, app)
+
+    # Then: The operator gets the rebuild action before the first camera request.
+    assert not result.success
+    assert "capture_protocol_mismatch" in result.message
+    assert "make dev-setup" in result.message
+    assert [r["command"] for r in inspection_requests(tmp_path, include_handshake=True)] == [
+        "inspect_capabilities",
+        "stop",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "preinspection", "incompatible", "insufficient"])
 async def test_readiness_rejects_invalid_override_without_default_fallback(
     failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -141,6 +166,10 @@ async def test_readiness_rejects_invalid_override_without_default_fallback(
     invalid_dir.mkdir()
     if failure == "missing":
         override = invalid_dir / "missing-helper"
+    elif failure == "preinspection":
+        override = invalid_dir / "older-helper"
+        override.write_text("#!/bin/sh\nexit 2\n")
+        override.chmod(0o700)
     else:
         override = inspection_helper(
             invalid_dir,
@@ -160,7 +189,10 @@ async def test_readiness_rejects_invalid_override_without_default_fallback(
 
     # Then: A separate default cannot hide a local missing/incompatible build.
     assert not result.passed
-    assert "inspection" in result.message.lower()
+    if failure in ("preinspection", "incompatible"):
+        assert "capture_protocol_mismatch" in result.message
+    else:
+        assert "inspection" in result.message.lower()
     assert inspection_requests(default_dir) == []
 
 

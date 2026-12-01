@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.helper_client import (
+    CaptureProtocolMismatch,
     HelperCancelledError,
     HelperClient,
     HelperError,
@@ -226,6 +227,8 @@ class RustMotionInput:
                 **fields,
             )
             return None if reply.ok else "motion_worker_refused"
+        except CaptureProtocolMismatch:
+            raise
         except (OSError, HelperError):
             return "motion_worker_unavailable"
 

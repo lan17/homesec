@@ -70,6 +70,7 @@ def emit(value):
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
+      'capture_protocol_version': None if mode == 'old_capture_protocol' else 1,
       'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
       'isolated_preview': mode != 'legacy_isolation'})
 for line in sys.stdin:
@@ -135,7 +136,9 @@ for line in sys.stdin:
                 emit({'request_id': pending, 'ok': False, 'error_code': 'cancelled'})
                 pending = None
     elif command == 'start_recording':
-        if mode == 'shared_partial' and not trace.with_suffix('.warmed').exists():
+        if mode == 'writer_spawn_failure':
+            reply.update(ok=False, error_code='recording_worker_failed')
+        elif mode == 'shared_partial' and not trace.with_suffix('.warmed').exists():
             Path(request['output_path'] + '.partial').write_bytes(b'unpublished')
             reply.update(ok=False, error_code='rtsp_keyframe_timeout')
         elif mode == 'shared_input_limit':
@@ -170,7 +173,7 @@ for line in sys.stdin:
     elif command == 'stop_recording':
         if mode in ('lost_start_and_stop_replies', 'lost_stop_reply', 'unretirable'):
             continue
-        if mode in ('failed_retiring_reader', 'lost_failed_receipt'):
+        if mode in ('writer_spawn_failure', 'failed_retiring_reader', 'lost_failed_receipt'):
             recordings.pop(request['recording_id'], None)
             if mode == 'lost_failed_receipt':
                 continue
@@ -200,7 +203,7 @@ for line in sys.stdin:
             reply['recording_finalized'] = True
         reply['recording_active'] = mode in ('retiring_reader', 'other_finalized_receipt')
     elif command == 'recording_status':
-        if mode in ('failed_retiring_reader', 'lost_failed_receipt') and request['recording_id'] not in recordings:
+        if mode in ('writer_spawn_failure', 'failed_retiring_reader', 'lost_failed_receipt') and request['recording_id'] not in recordings:
             emit(dict(reply, recording_active=not trace.with_suffix('.detached').exists(),
                       recording_finished=True, recording_finalized=False))
             continue
@@ -1041,6 +1044,22 @@ def test_compatible_profiles_use_separate_native_recording(
         session.shutdown()
 
 
+def test_mismatched_helper_refuses_writer_without_opening_any_camera(tmp_path: Path) -> None:
+    # Given: A configured helper predates the camera reader retirement protocol.
+    helper = helper_script(tmp_path, "old_capture_protocol")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    try:
+        # When: A writer is requested directly through its usual native entry point.
+        handle = recording.start(tmp_path / "clip.mp4", tmp_path / "clip.log")
+        # Then: Compatibility failure stops the selected helper before sending a camera command.
+        assert handle is None
+        assert recording.failure_reason == "capture_protocol_mismatch"
+        assert commands(helper) == ["stop"]
+    finally:
+        session.shutdown()
+
+
 def test_wallclock_profile_refuses_an_older_recording_worker(tmp_path: Path) -> None:
     # Given: A wall-clock profile and a helper that can only use stream timestamps.
     helper = helper_script(tmp_path, "legacy_clock")
@@ -1589,14 +1608,14 @@ def test_finalized_writer_hands_off_before_releasing_its_camera_slot(
         session.shutdown()
 
 
-@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize(
+    "mode", ["failed_retiring_reader", "lost_failed_receipt", "writer_spawn_failure"]
+)
 def test_failed_writer_keeps_other_consumers_alive_and_its_reader_counted(
-    tmp_path: Path, lost_reply: bool
+    tmp_path: Path, mode: str
 ) -> None:
     # Given: A writer and motion own two different readers in the same native helper.
-    helper = helper_script(
-        tmp_path, "lost_failed_receipt" if lost_reply else "failed_retiring_reader"
-    )
+    helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     admission = CameraSessionAdmission()
     recording = recorder(session, helper, admission)
@@ -1615,11 +1634,16 @@ def test_failed_writer_keeps_other_consumers_alive_and_its_reader_counted(
     output = tmp_path / "failed.mp4"
     try:
         handle = recording.start(output, tmp_path / "failed.log")
-        assert handle is not None and handle.pid == client.process.pid
-        # When: The writer fails to publish and its last reader is still closing.
-        assert not recording.stop(handle, output)
+        # When: The writer cannot be spawned or fails before publishing and its reader is retiring.
+        if mode == "writer_spawn_failure":
+            assert handle is None
+        else:
+            assert handle is not None and handle.pid == client.process.pid
+            assert not recording.stop(handle, output)
         assert not output.exists()
-        assert output.with_name(output.name + ".partial").is_file()
+        assert output.with_name(output.name + ".partial").is_file() == (
+            mode != "writer_spawn_failure"
+        )
         assert client.request("discard_frame", wait_timeout_s=0.1).frame_available
         assert not admission.acquire(object(), role="recording", shared_url=url)
         # Then: Motion survives the failed writer and its old slot becomes available after detach.

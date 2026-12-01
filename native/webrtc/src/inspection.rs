@@ -75,6 +75,8 @@ fn stream_timestamps() -> TimestampMode {
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Operation {
     InspectCapabilities {
+        #[serde(default)]
+        report_capture_protocol: bool,
         backend: Option<String>,
         device: Option<String>,
     },
@@ -116,6 +118,8 @@ struct Reply {
     event: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inspection_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture_protocol_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inspection: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,10 +336,19 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     let operation_cancel = Arc::clone(&cancel);
                     let (send, receive) = mpsc::sync_channel(1);
                     let worker = thread::spawn(move || {
+                        let version = matches!(
+                            request.operation,
+                            Operation::InspectCapabilities {
+                                report_capture_protocol: true,
+                                ..
+                            }
+                        )
+                        .then_some(protocol::CAPTURE_PROTOCOL_VERSION);
                         let outcome =
                             execute(request.operation, operation_cancel).map_err(normalized);
                         let mut reply = Reply {
                             request_id: request.request_id,
+                            capture_protocol_version: version,
                             ..Reply::default()
                         };
                         match outcome {
@@ -394,7 +407,9 @@ fn stop_worker(active: Option<InspectionWorker>) -> Result<()> {
 
 fn execute(operation: Operation, cancel: Arc<AtomicBool>) -> Result<Evidence> {
     match operation {
-        Operation::InspectCapabilities { backend, device } => {
+        Operation::InspectCapabilities {
+            backend, device, ..
+        } => {
             bounded_backend(backend.as_deref(), device.as_deref())?;
             Ok(Evidence::Capabilities {
                 capabilities: inspection_hardware::capabilities(

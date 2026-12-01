@@ -20,10 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.helper_client import (
+    CaptureProtocolMismatch,
     HelperCancelledError,
     HelperClient,
     HelperError,
     HelperTimeoutError,
+    require_capture_protocol,
 )
 from homesec.sources.rtsp.motion_input import MotionObservation
 from homesec.sources.rtsp.recorder import RecordingHandle
@@ -142,6 +144,7 @@ class _SharedReply(_HelperMessage):
     recording_finished: bool = False
     recording_finalized: bool = False
     recording_clock_selection: bool = False
+    capture_protocol_version: int | None = None
 
 
 class SharedMediaSession:
@@ -227,6 +230,7 @@ class SharedMediaSession:
                 )
                 try:
                     ready = helper.wait_ready(timeout_s=5.0)
+                    require_capture_protocol(ready.capture_protocol_version)
                 except HelperError:
                     helper.stop()
                     raise
@@ -276,6 +280,8 @@ class SharedMediaSession:
     def preview_client(self, args: list[str]) -> _PreviewHelper:
         try:
             helper, ready = self._client()
+        except CaptureProtocolMismatch:
+            raise
         except (OSError, HelperError):
             with self._lock:
                 if self._closed or self._retiring:
@@ -569,6 +575,10 @@ class NativeRecorder:
     ) -> tuple[_NativeRecordingHandle | None, bool]:
         try:
             helper, ready = session._client()
+        except CaptureProtocolMismatch as exc:
+            self.failure_reason = exc.code
+            logger.error("%s", exc)
+            return None, False
         except (OSError, HelperError):
             self.failure_reason = "recording_worker_unavailable"
             return None, True

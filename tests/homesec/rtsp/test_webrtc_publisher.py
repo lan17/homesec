@@ -42,13 +42,14 @@ def helper(tmp_path: Path) -> tuple[Path, Path]:
     script.write_text(
         f"#!{sys.executable}\n"
         + """import json,sys,time,os
-# This executable boundary implements standalone native preview.
+# This preview peer also runs in shared mode for the supervised source tests.
 if "--motion" in sys.argv:
     sys.exit(2)
 peers = {}
 def reply(payload):
     print(json.dumps(payload), flush=True)
-reply({'event':'ready','media_port':8189,'native_preview':True})
+capture = {'capture_protocol_version':1} if '--shared' in sys.argv else {}
+reply({'event':'ready','media_port':8189,'native_preview':True,**capture})
 for raw in sys.stdin:
     command = json.loads(raw)
     now = time.monotonic()

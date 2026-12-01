@@ -151,10 +151,11 @@ def test_failed_readiness_cannot_start_an_inspection_operation(
         )
 
     # When: The owner requests two operations from the same group.
+    reason = "capture_protocol_mismatch" if ready_ok else "local_capability_unavailable"
     with InspectionGroup(helper_path=str(helper), total_timeout_s=2) as group:
-        with pytest.raises(InspectionFailure, match="local_capability_unavailable"):
+        with pytest.raises(InspectionFailure, match=reason):
             group.request("inspect_capabilities", timeout_s=1)
-        with pytest.raises(InspectionFailure, match="local_capability_unavailable"):
+        with pytest.raises(InspectionFailure, match=reason):
             group.request("inspect_metadata", timeout_s=1, rtsp_url="rtsp://camera/live")
 
     # Then: A failed ready message cannot establish support or open camera work.

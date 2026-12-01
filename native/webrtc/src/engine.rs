@@ -266,7 +266,8 @@ pub fn run(options: Options) -> Result<()> {
     });
     output(
         &serde_json::json!({"event":"ready", "media_port":candidate_addr.port(),
-        "native_preview":true, "isolated_preview":true, "recording_clock_selection":true}),
+        "native_preview":true, "isolated_preview":true, "recording_clock_selection":true,
+        "capture_protocol_version":crate::protocol::CAPTURE_PROTOCOL_VERSION}),
     )?;
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut input: Option<MediaInput> = None;

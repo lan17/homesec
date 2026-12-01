@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CONTROL_BYTES: usize = 256 * 1024;
 pub const MAX_SDP_BYTES: usize = 128 * 1024;
 
+/// Camera reader ownership and recording receipt protocol.
+pub(crate) const CAPTURE_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Deserialize)]
 pub struct Request {
     pub request_id: String,

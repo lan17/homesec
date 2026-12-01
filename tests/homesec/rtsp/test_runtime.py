@@ -504,6 +504,32 @@ async def test_rtsp_start_degrades_when_startup_preflight_fails(
     await source.shutdown()
 
 
+@pytest.mark.parametrize("disable_hwaccel", [False, True])
+def test_source_requires_capture_protocol_before_camera_or_hardware_probes(
+    tmp_path: Path, disable_hwaccel: bool
+) -> None:
+    # Given: A real helper process understands inspection but predates safe capture teardown.
+    helper = inspection_helper(tmp_path, capture_version=None)
+    config = _make_config(
+        tmp_path,
+        stream={"disable_hwaccel": disable_hwaccel},
+        __runtime_preview__={"enabled": False, "config": {"helper_path": str(helper)}},
+    )
+    source = RTSPSource(config, camera_name="cam")
+    try:
+        # When: Startup selects the normal software or hardware-enabled camera path.
+        with pytest.raises(RuntimeError, match="capture_protocol_mismatch.*make dev-setup"):
+            source._run_startup_preflight()
+
+        # Then: Neither eager hardware detection nor startup sent an RTSP address to the helper.
+        calls = inspection_requests(tmp_path, include_handshake=True)
+        assert any(call.get("report_capture_protocol") for call in calls)
+        assert all(call["command"] in {"inspect_capabilities", "stop"} for call in calls)
+        assert all("rtsp_url" not in call for call in calls)
+    finally:
+        source.cleanup()
+
+
 def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
     """Transient RTSP preflight failures should retry inside the source thread path."""
 

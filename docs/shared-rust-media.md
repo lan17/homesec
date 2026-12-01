@@ -117,7 +117,9 @@ no clip callback or repository connection.
 | `inspect_overlap` | At most three independent roles, including equal URLs; per-role media/completion evidence and supported/session-limit/failed classification |
 | `stop` | Cooperative cancellation followed by parent process-group termination/kill and reap when required |
 
-The helper advertises inspection protocol version 1. Python validates replies
+Startup and Test Connection check capture protocol version 1 before opening a camera, including hardware decode probes. A `capture_protocol_mismatch` means the selected `homesec-webrtc` helper needs updating. Run `make dev-setup` in the current checkout or replace the executable at the configured helper path. The camera-free check uses an opt-in `inspect_capabilities` request and preserves the inspection version 1 greeting for older supervisors.
+
+Python validates replies
 with private Pydantic models and a 128,000-byte control limit. A missing or
 incompatible helper, missing linked component, malformed reply, or failed cleanup
 is a local dependency failure. It cannot silently select a CLI inspector.

@@ -368,9 +368,11 @@ impl SharedRuntime {
     fn completed_recording_status(&self, recording_id: &str, reply: &mut Reply) {
         let completed = self.completed.iter().find(|(id, _)| id == recording_id);
         reply.recording_id = Some(recording_id.to_owned());
-        reply.recording_finished = Some(completed.is_some());
+        let retiring = self.retiring_inputs.contains_key(recording_id);
+        // This branch has no live writer, including when spawning one failed after subscription.
+        reply.recording_finished = Some(retiring || completed.is_some());
         reply.recording_finalized = Some(completed.is_some_and(|(_, finalized)| *finalized));
-        reply.recording_active = Some(self.retiring_inputs.contains_key(recording_id));
+        reply.recording_active = Some(retiring);
     }
 
     pub fn handle(&mut self, request: Request) -> Option<Reply> {
@@ -970,11 +972,18 @@ impl SharedRuntime {
         for id in remove {
             if let Some(mut recording) = self.recordings.remove(&id) {
                 let finalized = recording.state.lock().is_ok_and(|state| state.finalized);
-                if self.completed.len() == 32 {
-                    self.completed.pop_front();
-                }
-                self.completed.push_back((id.clone(), finalized));
                 self.unsubscribe(&recording.input, &id);
+                self.completed.push_back((id.clone(), finalized));
+                // A retiring reader still needs its publication receipt. Expire the
+                // oldest detached writer when trimming the bounded replay history.
+                if self.completed.len() > 32
+                    && let Some(expired) = self
+                        .completed
+                        .iter()
+                        .position(|(id, _)| !self.retiring_inputs.contains_key(id))
+                {
+                    self.completed.remove(expired);
+                }
                 if let Some(thread) = recording.thread.take()
                     && thread.is_finished()
                 {
@@ -2424,9 +2433,9 @@ mod tests {
         assert!(observation.motion);
     }
 
-    fn active_test_recording(runtime: &mut SharedRuntime) {
+    fn active_test_recording(runtime: &mut SharedRuntime, id: &str) {
         runtime.recordings.insert(
-            "active".into(),
+            id.into(),
             Recording {
                 input: InputKey {
                     url: "test-recording".into(),
@@ -2451,7 +2460,7 @@ mod tests {
         for (early, published) in [(false, true), (true, true), (false, false), (true, false)] {
             // Given: The writer has finished, but its last camera reader is still closing.
             let (_poll, mut runtime) = runtime();
-            active_test_recording(&mut runtime);
+            active_test_recording(&mut runtime, "active");
             {
                 let mut state = runtime.recordings["active"].state.lock().unwrap();
                 state.finished = true;
@@ -2542,6 +2551,16 @@ mod tests {
                 runtime.completed.push_back(("clip".into(), finalized));
             }
             let release = hold_retiring_input(&mut runtime, "clip");
+            // Other completed clips fill and rotate the normal receipt history.
+            for n in 0..40 {
+                let id = format!("rotation-{n}");
+                active_test_recording(&mut runtime, &id);
+                let writer = &runtime.recordings[&id];
+                writer.state.lock().unwrap().finished = true;
+                writer.stop.store(true, Ordering::Release);
+                runtime.poll();
+            }
+            assert_eq!(runtime.completed.len(), 32);
             let stop = |request: &str, report_finalized| Request {
                 request_id: request.into(),
                 operation: Operation::StopRecording {
@@ -2557,6 +2576,7 @@ mod tests {
             let modern = runtime.handle(stop("modern", true)).unwrap();
             assert!(modern.ok);
             assert_eq!(modern.recording_active, Some(true));
+            assert_eq!(modern.recording_finished, Some(true));
             assert_eq!(modern.recording_finalized, Some(published.unwrap_or(false)));
             assert!(runtime.poll().is_empty());
 
@@ -2574,7 +2594,7 @@ mod tests {
             assert_eq!(receipt.request_id, "legacy");
             assert_eq!(receipt.recording_id.as_deref(), Some("clip"));
             assert_eq!(receipt.recording_active, Some(false));
-            assert_eq!(receipt.recording_finished, Some(published.is_some()));
+            assert_eq!(receipt.recording_finished, Some(true));
             assert_eq!(
                 receipt.recording_finalized,
                 Some(published.unwrap_or(false))
@@ -2588,7 +2608,7 @@ mod tests {
         // Given: A stopped worker needs one final receive turn while recording stays active.
         let camera = crate::rtsp_camera::RtspCamera::start("H264");
         let (_poll, mut runtime) = runtime();
-        active_test_recording(&mut runtime);
+        active_test_recording(&mut runtime, "active");
         let (release, retired) = mpsc::sync_channel(1);
         runtime.retired_motion = Some(thread::spawn(move || retired.recv().unwrap()));
         // When: The immediate successor queues its start instead of interpreting retirement as refusal.

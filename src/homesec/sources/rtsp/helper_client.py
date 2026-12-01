@@ -29,6 +29,22 @@ class HelperError(RuntimeError):
     """Bounded transport failure; messages deliberately contain no input data."""
 
 
+class CaptureProtocolMismatch(HelperError):
+    code = "capture_protocol_mismatch"
+    message = (
+        "The RTSP helper is incompatible with this version of HomeSec (capture_protocol_mismatch). "
+        "Run make dev-setup or update the configured homesec-webrtc helper."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
+def require_capture_protocol(version: int | None) -> None:
+    if version != 1:
+        raise CaptureProtocolMismatch()
+
+
 class HelperTimeoutError(HelperError):
     """The typed transport could not complete before its caller deadline."""
 
