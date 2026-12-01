@@ -36,10 +36,13 @@ from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 
 logger = logging.getLogger(__name__)
 
-# Helper overrides can return arbitrary text. Log only known, actionable startup reasons.
+# Helper overrides can return arbitrary text. Log only known, actionable media failures.
 _PREVIEW_FAILURE_CODES = {
     "authentication_failed",
     "camera_session_budget_exceeded",
+    "codec_parameters_changed",
+    "media_audio_invalid",
+    "media_frame_invalid",
     "media_queue_overflow",
     "media_timestamp_invalid",
     "preview_decoder_unavailable",
@@ -48,12 +51,15 @@ _PREVIEW_FAILURE_CODES = {
     "preview_timestamp_invalid",
     "rtsp_connection_failed",
     "rtsp_keyframe_timeout",
+    "rtsp_packet_corrupt",
+    "rtsp_source_failed",
     "rtsp_stream_ended",
     "rtsp_timeout",
     "rtsp_timestamp_invalid",
     "session_limit",
     "source_timeout",
     "unsupported_codec",
+    "unsupported_codec_change",
     "unsupported_frame_reordering",
     "unsupported_preview_audio_codec",
     "unsupported_preview_codec",
@@ -480,6 +486,7 @@ class RustWebRTCLivePublisher:
         *,
         expected: _PreviewHelper | None = None,
         error: str | None = None,
+        media_failure: str | None = None,
         idle_since: float | None = None,
     ) -> None:
         with self._lock:
@@ -508,6 +515,15 @@ class RustWebRTCLivePublisher:
                     degraded_reason=self._degraded_reason,
                     last_error=error,
                 )
+                if media_failure is not None:
+                    logger.warning(
+                        "WebRTC preview media failed",
+                        extra={
+                            "camera_name": self._camera_name,
+                            "event_type": "preview_media_failed",
+                            "reason": media_failure,
+                        },
+                    )
 
     def shutdown(self) -> None:
         self._shutdown.set()
@@ -562,13 +578,19 @@ class RustWebRTCLivePublisher:
                             helper, generation, response.failure_reason
                         )
                 except HelperError:
-                    response = _HelperMessage(ok=False)
-                if response.ok:
-                    with self._lock:
-                        if self._helper is helper and generation == self._generation:
-                            self._status = self._running_status(response)
-                    return
-            self._stop_owned_helper(expected=helper, error="WebRTC preview media is unavailable")
+                    # Recovery produced no reply. Keep the failure reported by status.
+                    pass
+                else:
+                    if response.ok:
+                        with self._lock:
+                            if self._helper is helper and generation == self._generation:
+                                self._status = self._running_status(response)
+                        return
+            self._stop_owned_helper(
+                expected=helper,
+                error="WebRTC preview media is unavailable",
+                media_failure=response.failure_reason,
+            )
             return
         with self._lock:
             if self._helper is not helper:

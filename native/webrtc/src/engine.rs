@@ -278,7 +278,7 @@ pub fn run(options: Options) -> Result<()> {
     let mut last_video: Option<Instant> = None;
     let mut input_start_timeout = MEDIA_TIMEOUT;
     let mut input_io_timeout = MEDIA_TIMEOUT;
-    let mut media_failed = false;
+    let mut media_failure = None;
     let mut video_clock = TimestampClock::default();
     let mut audio_clock = TimestampClock::default();
     let mut events = Events::with_capacity(16);
@@ -310,7 +310,7 @@ pub fn run(options: Options) -> Result<()> {
                 shared.stop_preview();
             }
             input = None;
-            media_failed = true;
+            media_failure = Some("source_timeout");
             peers.clear();
             if let Some(request_id) = pending_start.take() {
                 output(&Reply::error(request_id, "source_timeout"))?;
@@ -378,7 +378,7 @@ pub fn run(options: Options) -> Result<()> {
                         shared.stop_preview();
                     }
                     input = None;
-                    media_failed = true;
+                    media_failure = Some(code);
                     peers.clear();
                     if let Some(request_id) = pending_start.take() {
                         output(&Reply::error(request_id, code))?;
@@ -440,7 +440,7 @@ pub fn run(options: Options) -> Result<()> {
                         };
                         match source {
                             Ok(source) => {
-                                input_start_timeout = if native_preview && settings.isolated_input {
+                                input_start_timeout = if native_preview {
                                     PREVIEW_STARTUP_TIMEOUT
                                 } else {
                                     connect_timeout_s.map_or(MEDIA_TIMEOUT, |_| connect)
@@ -488,7 +488,7 @@ pub fn run(options: Options) -> Result<()> {
                     started = None;
                     last_video = None;
                     source_profile = None;
-                    media_failed = false;
+                    media_failure = None;
                     video_clock = TimestampClock::default();
                     audio_clock = TimestampClock::default();
                     if let Some(request_id) = pending_start.take() {
@@ -506,11 +506,7 @@ pub fn run(options: Options) -> Result<()> {
                     lease_expires_at,
                 } => {
                     let deadline = lease(lease_seconds, lease_expires_at, now, session_limit);
-                    if !preview_address_available
-                        || input.is_none()
-                        || media_failed
-                        || pending_start.is_some()
-                    {
+                    if !preview_address_available || input.is_none() || pending_start.is_some() {
                         reply = Reply::error(request.request_id, "preview_temporarily_unavailable");
                     } else if peers.len() >= options.max_viewers {
                         reply = Reply::error(request.request_id, "session_limit");
@@ -642,7 +638,8 @@ pub fn run(options: Options) -> Result<()> {
                     peers.remove(&session_id);
                 }
                 Operation::Status => {
-                    reply.state = Some(if media_failed {
+                    reply.error_code = media_failure;
+                    reply.state = Some(if media_failure.is_some() {
                         "error"
                     } else if last_video.is_some() {
                         "ready"

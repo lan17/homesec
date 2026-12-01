@@ -551,6 +551,44 @@ fn recording_start_acknowledges_an_idr_before_rotation_can_stop_the_old_clip() {
 }
 
 #[test]
+fn shared_preview_allows_a_first_keyframe_after_connection_deadline() {
+    // Given: A responsive camera sends media before its first complete keyframe.
+    let camera = RtspCamera::start("DELAYED_IDR");
+    let mut helper = Helper::start(true);
+
+    // When: Preview opens the shared input with the default RTSP timeouts.
+    let start = Instant::now();
+    helper.success(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":2.0,"io_timeout_s":2.0,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+
+    // Then: Preview waits for the keyframe on the original RTSP connection.
+    assert!(start.elapsed() > Duration::from_secs(2));
+    assert_eq!(camera.count("PLAY"), 1);
+}
+
+#[test]
+fn shared_preview_waits_for_a_keyframe_on_an_active_recording_input() {
+    // Given: Recording has just consumed a keyframe on its shared RTSP input.
+    let camera = RtspCamera::start("H264");
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("shared.mp4");
+    let mut helper = Helper::start(true);
+    let recording = helper.start_recording(&camera, "recording", &clip);
+    assert_eq!(recording["ok"], true, "{recording}");
+
+    // When: Preview joins with a connection timeout shorter than the camera GOP.
+    helper.success(json!({"command":"start", "rtsp_url":camera.url,
+        "connect_timeout_s":0.10,"io_timeout_s":2.0,
+        "preview_settings":{"video_codec":"h264","audio_enabled":false}}));
+
+    // Then: Preview shares the recording's one connection and recording still finalizes.
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.stop_recording("recording");
+    assert_decode(&clip, false);
+}
+
+#[test]
 fn independent_recording_allows_a_keyframe_after_the_connection_deadline() {
     // Given: An RTSP camera responds promptly and sends video continuously, but
     // its first complete IDR comes after the default transport timeout.
@@ -682,7 +720,10 @@ fn configured_preview_start_deadline_preserves_an_independent_recording() {
 #[test]
 fn changing_codec_or_backwards_camera_clock_fails_only_preview() {
     // Given: A shared helper with healthy recording on an independent selected input.
-    for mode in ["LEVEL_CHANGE", "CLOCK_BACKWARDS"] {
+    for (mode, reason) in [
+        ("LEVEL_CHANGE", "unsupported_codec"),
+        ("CLOCK_BACKWARDS", "unsupported_frame_reordering"),
+    ] {
         let camera = RtspCamera::start(mode);
         let recording_camera = RtspCamera::start("H264");
         let directory = tempfile::tempdir().unwrap();
@@ -701,11 +742,12 @@ fn changing_codec_or_backwards_camera_clock_fails_only_preview() {
         });
 
         // Then: Preview fails closed while recording control and finalization remain healthy.
-        assert_eq!(
-            helper.success(json!({"command": "status"}))["media_active"],
-            false,
-            "{mode}"
-        );
+        let failed = helper.success(json!({"command": "status"}));
+        assert_eq!(failed["media_active"], false, "{mode}");
+        assert_eq!(failed["error_code"], reason, "{mode}");
+        helper.success(json!({"command": "stop_preview"}));
+        let stopped = helper.success(json!({"command": "status"}));
+        assert!(stopped.get("error_code").is_none());
         helper.recording_active("clip");
         helper.stop_recording("clip");
         assert_decode(&clip, false);

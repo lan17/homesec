@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from homesec.models.config import WebRTCPreviewConfig
 from homesec.models.preview import (
     PreviewAnswer,
     PreviewOffer,
@@ -329,6 +330,21 @@ class SubprocessRuntimeController(RuntimeController):
             raise PreviewRuntimeUnavailableError("Runtime returned no preview session result")
         return result.preview_session_action
 
+    def _preview_response_timeout(
+        self, handle: SubprocessRuntimeHandle, command: WorkerCommandType
+    ) -> float:
+        timeout = max(self.command_timeout_s, self.preview_start_timeout_s)
+        config = handle.config.preview.config
+        if isinstance(config, WebRTCPreviewConfig):
+            # Allow 5s for helper readiness, two 11s media starts, detach and IPC.
+            startup = 35.0
+            if command == WorkerCommandType.PREVIEW_ENSURE_ACTIVE:
+                return max(timeout, startup)
+            if command == WorkerCommandType.PREVIEW_NEGOTIATE:
+                # Negotiation can activate an idle publisher before submitting the offer.
+                return max(timeout, startup + config.negotiation_timeout_s + 2.0)
+        return timeout
+
     async def _preview_session_command(
         self,
         runtime: ManagedRuntime,
@@ -352,7 +368,7 @@ class SubprocessRuntimeController(RuntimeController):
                 preview_offer=offer,
                 session_id=session_id,
                 lease_expires_at=lease_expires_at,
-                response_timeout_s=max(self.command_timeout_s, self.preview_start_timeout_s),
+                response_timeout_s=self._preview_response_timeout(handle, command_type),
             )
         except PreviewCameraNotFoundError:
             raise
@@ -431,9 +447,8 @@ class SubprocessRuntimeController(RuntimeController):
                 handle,
                 WorkerCommandType.PREVIEW_ENSURE_ACTIVE,
                 camera_name,
-                response_timeout_s=max(
-                    self.command_timeout_s,
-                    self.preview_start_timeout_s,
+                response_timeout_s=self._preview_response_timeout(
+                    handle, WorkerCommandType.PREVIEW_ENSURE_ACTIVE
                 ),
             )
         except Exception as exc:

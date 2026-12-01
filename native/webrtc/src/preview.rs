@@ -5,9 +5,12 @@
 //! change the source, control protocol, or recording/motion consumers.
 
 use crate::video_decoder::software_video_decoder;
-use ffmpeg::{ChannelLayout, Error, Rational, codec, color, filter, format, frame, picture};
+use ffmpeg::{
+    ChannelLayout, Error, Rational, Rescale, codec, color, filter, format, frame, picture,
+};
 use ffmpeg_next as ffmpeg;
 use serde::Deserialize;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const VIDEO_CLOCK: Rational = Rational(1, 90_000);
@@ -19,6 +22,8 @@ const MAX_OUTPUT_PACKETS: usize = 64;
 const MAX_PIXELS: i64 = 8192 * 8192;
 const MAX_AUDIO_SAMPLES: i64 = 8192;
 const OPUS_SAMPLES: usize = 960;
+// Larger source gaps start a new resampling interval instead of allocating silence.
+const MAX_AUDIO_GAP_SAMPLES: i64 = 4800; // 100ms at 48kHz
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub struct EncodedVideo {
@@ -522,7 +527,7 @@ pub struct AudioTranscoder {
     source_clock: Rational,
     preparation: Option<AudioPreparation>,
     encoder: OpusEncoder,
-    previous_frame: Option<i64>,
+    previous_frame: Option<Range<i64>>,
 }
 
 impl AudioTranscoder {
@@ -591,11 +596,11 @@ impl AudioTranscoder {
             .ok_or("preview_timestamp_invalid")?;
         if self
             .previous_frame
-            .is_some_and(|previous| timestamp <= previous)
+            .as_ref()
+            .is_some_and(|previous| timestamp <= previous.start)
         {
             return Err("preview_timestamp_invalid");
         }
-        self.previous_frame = Some(timestamp);
         decoded.set_pts(Some(timestamp));
         if decoded.samples() == 0
             || decoded.samples() > MAX_AUDIO_SAMPLES as usize
@@ -613,13 +618,25 @@ impl AudioTranscoder {
             format: decoded.format(),
             layout: decoded.channel_layout(),
         };
+        let gap = self
+            .previous_frame
+            .as_ref()
+            .is_some_and(|previous| timestamp.saturating_sub(previous.end) > MAX_AUDIO_GAP_SAMPLES);
         match &self.preparation {
             Some(preparation) if preparation.shape != shape => {
                 return Err("preview_parameters_changed");
             }
-            None => self.preparation = Some(AudioPreparation::new(shape)?),
-            _ => {}
+            Some(_) if !gap => {}
+            _ => self.preparation = Some(AudioPreparation::new(shape)?),
         }
+        let duration =
+            (decoded.samples() as i64).rescale(Rational(1, shape.rate as i32), AUDIO_CLOCK);
+        self.previous_frame = Some(
+            timestamp
+                ..timestamp
+                    .checked_add(duration)
+                    .ok_or("preview_timestamp_invalid")?,
+        );
         let preparation = self
             .preparation
             .as_mut()
@@ -671,7 +688,10 @@ impl AudioPreparation {
             .output("in", 0)
             .and_then(|parser| parser.input("out", 0))
             .and_then(|parser| {
-                parser.parse("aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo")
+                // Anchor the first output sample to the camera PTS, then pace complete
+                // Opus frames by sample count as the resampler compensates source jitter.
+                parser
+                    .parse("aresample=48000:async=1,aformat=sample_fmts=flt:channel_layouts=stereo")
             })
             .map_err(|_| "preview_audio_prepare_failed")?;
         graph
@@ -824,7 +844,6 @@ fn drained(error: Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpeg::Rescale;
     use std::path::PathBuf;
 
     fn fixture() -> PathBuf {
@@ -1093,6 +1112,65 @@ mod tests {
                     .all(|pair| pair[1].timestamp - pair[0].timestamp == 960)
             );
             assert_audio_decodes(parameters, &output);
+        }
+    }
+
+    #[test]
+    fn monotonic_camera_audio_with_packet_jitter_keeps_its_opus_sample_clock() {
+        // Given: 40ms camera packets start five seconds into the shared timeline.
+        let mut preview =
+            AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
+        let parameters = codec::Parameters::from(&preview.encoder.encoder);
+        // SAFETY: The private encoder is open and its timing metadata is immutable.
+        let lookahead = unsafe { (*preview.encoder.encoder.as_ptr()).initial_padding };
+        let mut output = Vec::new();
+        let mut timestamp = 40_000;
+        for index in 0..50 {
+            let mut packet = ffmpeg::Packet::copy(&[0x80; 320]);
+            packet.set_pts(Some(timestamp));
+            packet.set_dts(Some(timestamp));
+            packet.set_duration(320);
+
+            // When: Successive RTP timestamps advance by only 12ms once, despite 40ms of PCM.
+            output.extend(preview.push(&packet).unwrap());
+            timestamp += if index == 20 { 96 } else { 320 };
+        }
+
+        // Then: Opus retains the absolute audio offset and lookahead and advances by
+        // 960 samples throughout the glitch, including the unaffected packets after it.
+        assert_eq!(output[0].timestamp, 240_000 - i64::from(lookahead));
+        assert!((98..=100).contains(&output.len()));
+        assert!(
+            output
+                .windows(2)
+                .all(|pair| pair[1].timestamp - pair[0].timestamp == 960)
+        );
+        assert_audio_decodes(parameters, &output);
+    }
+
+    #[test]
+    fn a_gap_in_camera_audio_reanchors_opus_without_filling_the_outage() {
+        // Given: A live camera has delivered 200ms of audio, starting at five seconds.
+        let mut preview =
+            AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
+        let mut before = Vec::new();
+        for index in 0..10 {
+            before.extend(preview.push(&g711_packet(40_000 + index * 160)).unwrap());
+        }
+
+        // When: The audio resumes five seconds later on the original camera clock.
+        let mut after = Vec::new();
+        for index in 0..10 {
+            after.extend(preview.push(&g711_packet(80_000 + index * 160)).unwrap());
+        }
+
+        // Then: Opus drains one packet of encoder delay from the old interval.
+        // Each remaining packet uses the resumed camera time without filling the gap.
+        assert_eq!(after.len(), before.len());
+        assert!(after.len() > 2);
+        assert_eq!(after[0].timestamp, before.last().unwrap().timestamp + 960);
+        for (first, resumed) in before.iter().zip(&after).skip(1) {
+            assert_eq!(resumed.timestamp - first.timestamp, 5 * 48_000);
         }
     }
 

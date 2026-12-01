@@ -18,10 +18,13 @@ from homesec.models.config import (
     CameraSourceConfig,
     Config,
     NotifierConfig,
+    PreviewConfig,
     StateStoreConfig,
     StorageConfig,
+    WebRTCPreviewConfig,
 )
 from homesec.models.filter import FilterConfig
+from homesec.models.preview import PreviewAnswer, PreviewOffer, PreviewSessionAction
 from homesec.models.talk import TalkInputFormat, TalkRefusalReason, TalkState
 from homesec.models.vlm import VLMConfig
 from homesec.plugins.analyzers.openai import OpenAIConfig
@@ -279,51 +282,47 @@ async def test_preview_command_failures_do_not_override_runtime_last_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("webrtc", [False, True], ids=["hls", "webrtc"])
 async def test_subprocess_controller_uses_extended_timeout_for_preview_activation_command(
     monkeypatch: pytest.MonkeyPatch,
+    webrtc: bool,
 ) -> None:
-    """Preview activation should use a longer response timeout than other commands."""
-    # Given: A preview-enabled runtime handle and controller with distinct command timeouts
-    controller = SubprocessRuntimeController(
-        command_timeout_s=1.0,
-        preview_start_timeout_s=7.5,
+    # Given: A runtime with distinct command deadlines and a long WebRTC offer timeout.
+    controller = SubprocessRuntimeController(command_timeout_s=1.0, preview_start_timeout_s=7.5)
+    config = _make_config(
+        watch_dir="/tmp/preview-timeout", source_backend="rtsp", preview_enabled=True
     )
-    runtime = cast(
-        SubprocessRuntimeHandle,
-        await controller.build_candidate(
-            _make_config(
-                watch_dir="/tmp/preview-timeout",
-                source_backend="rtsp",
-                preview_enabled=True,
-            ),
-            1,
-        ),
-    )
+    if webrtc:
+        config.preview = PreviewConfig(
+            enabled=True,
+            backend="webrtc",
+            config=WebRTCPreviewConfig(negotiation_timeout_s=40, advertised_ip="127.0.0.1"),
+        )
+    runtime = cast(SubprocessRuntimeHandle, await controller.build_candidate(config, 1))
     runtime.process = cast(asyncio.subprocess.Process, _FakeProcess(pid=4242))
     runtime.last_heartbeat_at = datetime.now(timezone.utc)
-    observed_timeout_s: list[float | None] = []
+    observed_timeout_s: dict[WorkerCommandType, float] = {}
 
     async def _fake_send_command(
         handle: SubprocessRuntimeHandle,
-        command_type: object,
+        command_type: WorkerCommandType,
         camera_name: str,
         *,
-        viewer_id: str | None = None,
-        response_timeout_s: float | None = None,
+        response_timeout_s: float,
+        **fields: object,
     ) -> WorkerCommandResult:
-        _ = (handle, command_type, camera_name, viewer_id)
-        observed_timeout_s.append(response_timeout_s)
+        observed_timeout_s[command_type] = response_timeout_s
         return WorkerCommandResult(
-            command=WorkerCommandType.PREVIEW_ENSURE_ACTIVE,
+            command=command_type,
             command_id="cmd-preview-timeout",
             generation=1,
             correlation_id=runtime.correlation_id,
-            camera_name="front",
+            camera_name=camera_name,
             status=WorkerPreviewStatusPayload(
-                enabled=True,
-                state=PreviewState.READY,
-                viewer_count=1,
+                enabled=True, state=PreviewState.READY, viewer_count=1
             ),
+            preview_answer=PreviewAnswer(session_id="peer", sdp="v=0"),
+            preview_session_action=PreviewSessionAction(accepted=True),
         )
 
     monkeypatch.setattr(controller, "_send_command", _fake_send_command)
@@ -333,7 +332,22 @@ async def test_subprocess_controller_uses_extended_timeout_for_preview_activatio
         ensured = await controller.ensure_preview_active(runtime, "front")
 
         # Then: Preview activation uses the extended response timeout and still returns status
-        assert observed_timeout_s == [7.5]
+        if webrtc:
+            # A worker may activate camera media again while negotiating the first offer.
+            await controller.negotiate_preview(
+                runtime, "front", offer=PreviewOffer(sdp="v=0"), lease_expires_at=100
+            )
+            await controller.renew_preview_session(
+                runtime, "front", session_id="peer", lease_expires_at=100
+            )
+            await controller.close_preview_session(runtime, "front", session_id="peer")
+            activation = observed_timeout_s[WorkerCommandType.PREVIEW_ENSURE_ACTIVE]
+            assert activation >= 5 + 11 + 2 + 11
+            assert observed_timeout_s[WorkerCommandType.PREVIEW_NEGOTIATE] >= activation + 40 + 2
+            assert observed_timeout_s[WorkerCommandType.PREVIEW_RENEW_SESSION] == 7.5
+            assert observed_timeout_s[WorkerCommandType.PREVIEW_CLOSE_SESSION] == 7.5
+        else:
+            assert observed_timeout_s[WorkerCommandType.PREVIEW_ENSURE_ACTIVE] == 7.5
         assert isinstance(ensured, CameraPreviewStatus)
         assert ensured.state == PreviewState.READY
     finally:

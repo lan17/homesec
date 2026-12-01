@@ -296,7 +296,7 @@ impl SharedRuntime {
             };
             let source = match input.mode {
                 InputMode::CompatibleRecording | InputMode::Wallclock => {
-                    CameraInput::start_recording(
+                    CameraInput::start_capture_with_readiness_timeout(
                         input.url.clone(),
                         connect,
                         io,
@@ -307,6 +307,17 @@ impl SharedRuntime {
                 }
                 InputMode::Preview => {
                     CameraInput::start_preview(input.url.clone(), audio, connect, io, deliver)?
+                }
+                InputMode::Shared if id == "preview" => {
+                    // Capture all tracks with the original clock so later consumers can join.
+                    CameraInput::start_capture_with_readiness_timeout(
+                        input.url.clone(),
+                        connect,
+                        io,
+                        false,
+                        PREVIEW_STARTUP_TIMEOUT,
+                        deliver,
+                    )?
                 }
                 InputMode::Shared => {
                     CameraInput::start(input.url.clone(), false, connect, io, deliver)?
@@ -1004,10 +1015,10 @@ impl SharedRuntime {
         if self.preview.is_some() || self.retired_preview.is_some() {
             return Err("preview_already_started");
         }
-        let (mode, readiness_timeout) = if settings.isolated_input {
-            (InputMode::Preview, PREVIEW_STARTUP_TIMEOUT)
+        let mode = if settings.isolated_input {
+            InputMode::Preview
         } else {
-            (InputMode::Shared, connect)
+            InputMode::Shared
         };
         let input = InputKey { url, mode };
         let (packets, hub, failure) = self.subscribe(
@@ -1033,7 +1044,7 @@ impl SharedRuntime {
                     packets,
                     hub,
                     settings,
-                    readiness_timeout,
+                    PREVIEW_STARTUP_TIMEOUT,
                     io,
                     &thread_stop,
                     &thread_failure,

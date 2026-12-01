@@ -253,7 +253,7 @@ for line in sys.stdin:
         continue
     reply.update(viewer_count=len(peers), active_session_count=len(peers), media_active=preview)
     if command == 'status' and native_preview and mode == 'native_preview_media_failure':
-        reply.update(media_active=False, state='error')
+        reply.update(media_active=False, state='error', error_code='preview_timestamp_invalid')
     emit(reply)
     if command == 'stop':
         break
@@ -602,6 +602,38 @@ def test_native_preview_failure_detaches_before_separate_input_and_preserves_rec
         assert recording.stop(handle, output)
         assert output.exists()
     finally:
+        publisher.shutdown()
+        session.shutdown()
+
+
+def test_failed_preview_detach_preserves_the_reported_media_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Given: The shared helper loses media after startup and cannot confirm detach.
+    helper = helper_script(tmp_path, "native_preview_media_failure")
+    hold = helper.with_suffix(".hold-preview")
+    hold.touch()
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    publisher = preview(session, config)
+    try:
+        # When: Maintenance observes the failed media and attempts recovery.
+        assert not isinstance(publisher.ensure_active(), LivePublisherStartRefusal)
+        deadline = time.monotonic() + 4
+        while publisher.status().state != LivePublisherState.ERROR:
+            assert time.monotonic() < deadline, "Preview did not report the media failure"
+            time.sleep(0.02)
+
+        # Then: The original native reason survives the refused detach, with no second input.
+        assert "stop_preview" in commands(helper)
+        assert commands(helper).count("start") == 1
+        assert [
+            record.reason
+            for record in caplog.records
+            if getattr(record, "event_type", None) == "preview_media_failed"
+        ] == ["preview_timestamp_invalid"]
+    finally:
+        hold.unlink()
         publisher.shutdown()
         session.shutdown()
 
