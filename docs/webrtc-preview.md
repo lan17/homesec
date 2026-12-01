@@ -120,10 +120,10 @@ Shared input preparation waits for a complete timestamped IDR and uses actual
 in-band SPS/PPS when initial SDP values are stale. A late consumer also waits for
 a complete keyframe. The standalone Retina adapter discards its first observed
 picture because the camera may have started midway through it. Startup can
-therefore take one camera GOP; use a short keyframe interval within the source's
-configured deadline. Native connection setup and reads use the RTSP source's
-configured connect and I/O timeouts, with standalone defaults of five and ten
-seconds. Stop or parent disconnect cancels camera I/O without waiting on it in
+therefore take one camera GOP. Native WebRTC preview allows up to ten seconds
+for the first usable frame on shared and separate inputs. Connection setup and
+reads use the RTSP source's configured connect and I/O timeouts, with standalone
+defaults of five and ten seconds. Stop or parent disconnect cancels camera I/O without waiting on it in
 the WebRTC control loop. Python requests graceful stop and allows camera teardown
 to finish before bounded process-group termination.
 
@@ -159,9 +159,12 @@ source frame reordering. Encoding already uses FFmpeg's zero-latency tuning.
 When `audio_enabled` is true and the camera supplies AAC, G.711 A-law/mu-law, or
 Opus, native preview converts it to 48 kHz stereo Opus at 64 kbps with 20 ms
 frames. Unsupported audio selects compatibility preview. A camera without audio
-still supplies video. Source timestamps, including encoder lookahead, map to a
-common wallclock for WebRTC audio/video synchronization. Media that arrives early
-waits until its presentation time in a bounded slot per track, while the other
+still supplies video. The resampler uses the camera clock to align the audio
+samples before encoding. Opus packets keep their 20 ms spacing through small
+variations in camera timing. After a gap longer than 100 ms between audio frames,
+the resampler resumes at the new camera time. Audio and video share a wall clock,
+including the audio encoder's lookahead. Media that arrives early waits until
+its presentation time in a bounded slot per track, while the other
 track and control requests continue. Camera AAC is not passed
 directly to WebRTC. The UI preserves its existing
 mute behavior and push-to-talk coordination; changing the preview transport does
@@ -431,6 +434,10 @@ Exercise two viewers, late joins, one viewer closing, network loss/reconnect,
 camera stalls, helper termination, runtime reload, and recording plus preview
 plus talk. Validate Chrome, Firefox, Safari, and the actual iOS WebView/device;
 automated fixture results do not establish physical-device behavior.
+
+If an active publisher loses its media, check the `preview_media_failed` event's
+`reason` field. A preceding `preview_backend_fallback` shows why HomeSec tried a
+separate camera input. For failures during activation, check `preview_start_failed`.
 
 Logs should contain stable errors and bounded operational context. Do not capture
 API keys, preview tokens, RTSP credentials, SDP/ICE credentials, or raw media.

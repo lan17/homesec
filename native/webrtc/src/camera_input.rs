@@ -215,7 +215,7 @@ impl CameraInput {
         )
     }
 
-    pub fn start_recording(
+    pub fn start_capture_with_readiness_timeout(
         url: String,
         connect_timeout: Duration,
         io_timeout: Duration,
@@ -1234,7 +1234,7 @@ mod tests {
         let (sender, ready) = mpsc::sync_channel(1);
 
         // When: Recording uses a long enough handshake timeout and a short I/O timeout.
-        let _input = CameraInput::start_recording(
+        let _input = CameraInput::start_capture_with_readiness_timeout(
             camera.url.clone(),
             Duration::from_secs(2),
             Duration::from_millis(250),

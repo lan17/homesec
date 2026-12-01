@@ -606,15 +606,25 @@ def test_missing_answer_closes_peer_and_renewal_cannot_restore_expired_authoriza
         preview.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["media_inactive", "helper_exited"])
+@pytest.mark.parametrize(
+    ("failure", "expected_reason"),
+    [
+        ("rtsp_timeout", "rtsp_timeout"),
+        ("rtsp://user:secret@camera/private", "preview_media_unavailable"),
+        ("helper_exited", None),
+    ],
+)
 def test_maintenance_releases_peers_when_media_or_helper_fails(
-    helper: tuple[Path, Path], failure: str
+    helper: tuple[Path, Path],
+    failure: str,
+    expected_reason: str | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Given: A helper loses its input or exits while a viewer is attached.
     action = (
-        "        result.update(media_active=False,state='error')"
-        if failure == "media_inactive"
-        else "        sys.exit(2)"
+        "        sys.exit(2)"
+        if failure == "helper_exited"
+        else f"        result.update(media_active=False,state='error',error_code={failure!r})"
     )
     helper[0].write_text(
         helper[0]
@@ -640,6 +650,14 @@ def test_maintenance_releases_peers_when_media_or_helper_fails(
             "WebRTC preview media is unavailable",
             "WebRTC preview helper exited",
         }
+        if expected_reason is not None:
+            reasons = [
+                record.reason
+                for record in caplog.records
+                if getattr(record, "event_type", None) == "preview_media_failed"
+            ]
+            assert reasons == [expected_reason]
+            assert "rtsp://user:secret" not in str([vars(record) for record in caplog.records])
     finally:
         preview.shutdown()
 
