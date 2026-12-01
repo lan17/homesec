@@ -8,13 +8,20 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable
-from threading import RLock
+from threading import Event, RLock
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.hardware import HardwareAccelConfig
-from homesec.sources.rtsp.helper_client import HelperClient, HelperError, HelperMessage
+from homesec.sources.rtsp.helper_client import (
+    CaptureProtocolMismatch,
+    HelperCancelledError,
+    HelperClient,
+    HelperError,
+    HelperMessage,
+)
 from homesec.sources.rtsp.motion_input import MotionInput, MotionObservation
 from homesec.sources.rtsp.recording_profile import MotionProfile
 
@@ -83,6 +90,15 @@ class _MotionHelper(Protocol):
         self, command: str, *, timeout_s: float = 2.0, **fields: object
     ) -> _MotionReply: ...
 
+    def request_cancellable(
+        self,
+        command: str,
+        *,
+        timeout_s: float,
+        cancel_event: Event | None,
+        **fields: object,
+    ) -> _MotionReply: ...
+
     def stop(self) -> None: ...
 
 
@@ -100,6 +116,8 @@ class RustMotionInput:
         hardware: HardwareAccelConfig | None = None,
         on_hwaccel_failure: Callable[[], None] | None = None,
         helper_factory: Callable[[Callable[[_MotionReply], None]], _MotionHelper] | None = None,
+        admission: CameraSessionAdmission | None = None,
+        stop_event: Event | None = None,
     ) -> None:
         self._fallback = fallback
         self._settings = settings
@@ -112,6 +130,9 @@ class RustMotionInput:
         self._on_hwaccel_failure = on_hwaccel_failure
         self._hardware_failed = False
         self._helper_factory = helper_factory
+        self._admission = admission
+        self._stop_event = stop_event
+        self._ready_deadline = 0.0
         self._lock = RLock()
         self._helper: _MotionHelper | None = None
         self._url: str | None = None
@@ -146,12 +167,22 @@ class RustMotionInput:
                 and self._helper_factory is not None
                 and self._fallback_url != rtsp_url
             )
-            reason = self._start_helper(use_shared=use_shared, hardware=hardware)
-            if reason is not None:
+            reason = self._start_helper(
+                use_shared=use_shared, hardware=hardware, fallback=self._fallback_url == rtsp_url
+            )
+            if reason == "camera_session_budget_exceeded" and self._fallback_url == rtsp_url:
+                self._fallback_url = None
+                if hardware is None and self._helper_factory is not None:
+                    reason = self._start_helper(use_shared=True)
+            if reason is not None and reason != "camera_session_budget_exceeded":
                 self._start_fallback(reason)
 
     def _start_helper(
-        self, *, use_shared: bool, hardware: HardwareAccelConfig | None = None
+        self,
+        *,
+        use_shared: bool,
+        hardware: HardwareAccelConfig | None = None,
+        fallback: bool = False,
     ) -> str | None:
         self._using_shared = use_shared
         self._backend = hardware.hwaccel if hardware is not None else None
@@ -178,6 +209,13 @@ class RustMotionInput:
                 if not ready.motion_hardware_decode:
                     return "motion_hardware_decoder_unavailable"
                 fields.update(backend=hardware.hwaccel, device=hardware.hwaccel_device)
+            if self._admission is not None and not self._admission.acquire(
+                self, role="motion", shared_url=self._url if use_shared else None, fallback=fallback
+            ):
+                self._close_helper()
+                return "camera_session_budget_exceeded"
+            if use_shared:
+                self._ready_deadline = time.monotonic() + self._connect_timeout + self._io_timeout
             reply = self._helper.request(
                 "start",
                 timeout_s=2.0,
@@ -189,6 +227,8 @@ class RustMotionInput:
                 **fields,
             )
             return None if reply.ok else "motion_worker_refused"
+        except CaptureProtocolMismatch:
+            raise
         except (OSError, HelperError):
             return "motion_worker_unavailable"
 
@@ -198,6 +238,8 @@ class RustMotionInput:
             # Leave the handle owned until stop confirms that a successor can open input.
             self._helper.stop()
             self._helper = None
+            if self._admission is not None:
+                self._admission.release(self)
 
     def _start_fallback(
         self,
@@ -208,6 +250,7 @@ class RustMotionInput:
             if (
                 (expected_helper is not None and expected_helper is not self._helper)
                 or self._stopped
+                or (self._stop_event is not None and self._stop_event.is_set())
                 or self._url is None
             ):
                 return False
@@ -221,13 +264,13 @@ class RustMotionInput:
                     extra={"event_type": "motion_backend_fallback", "reason": reason},
                 )
                 return False
-            if self._using_shared:
-                self._fallback_url = self._url
-            elif self._backend is not None and not self._has_frame:
+            shared_retry = self._using_shared
+            if self._backend is not None and not self._has_frame:
                 self._hardware_failed = True
                 if self._on_hwaccel_failure is not None:
                     self._on_hwaccel_failure()
-            else:
+            elif not shared_retry:
+                self._fallback_url = None
                 logger.warning(
                     "Native motion input unavailable; source will reconnect",
                     extra={"event_type": "motion_backend_failed", "reason": reason},
@@ -237,7 +280,10 @@ class RustMotionInput:
                 "Using standalone software motion input",
                 extra={"event_type": "motion_backend_fallback", "reason": reason},
             )
-            if self._start_helper(use_shared=False) is None:
+            retry_error = self._start_helper(use_shared=False, fallback=shared_retry)
+            if retry_error is None:
+                if shared_retry:
+                    self._fallback_url = self._url
                 return True
             self._close_helper()
             return False
@@ -270,14 +316,29 @@ class RustMotionInput:
         if math.isfinite(timeout_s) and timeout_s >= 0:
             reason = "motion_worker_failed"
             remaining = timeout_s
-            deadline = time.monotonic() + timeout_s
+            now = time.monotonic()
+            if (
+                timeout_s > 0
+                and self._using_shared
+                and not self._has_frame
+                and self._admission is not None
+                and not self._admission.can_replace_motion(self)
+            ):
+                # A new connection can still be discovering its streams or waiting
+                # for the first keyframe. Restarting it at each frame timeout can
+                # prevent the camera from ever reaching that keyframe.
+                remaining = max(timeout_s, self._ready_deadline - now)
+            deadline = now + remaining
+            wait_cap = min(timeout_s, _MAX_NATIVE_WAIT_S)
             try:
                 while True:
-                    wait_s = min(remaining, _MAX_NATIVE_WAIT_S)
+                    wait_s = min(remaining, wait_cap)
                     fields: dict[str, object] = {"wait_timeout_s": wait_s}
                     if threshold is not None:
                         fields["threshold"] = threshold
-                    reply = helper.request(command, timeout_s=wait_s + 0.5, **fields)
+                    reply = helper.request_cancellable(
+                        command, timeout_s=wait_s + 0.5, cancel_event=self._stop_event, **fields
+                    )
                     with self._lock:
                         if helper is not self._helper or self._stopped:
                             return None, False
@@ -299,6 +360,8 @@ class RustMotionInput:
                             return reply, False
                         reason = "motion_startup_timeout"
                         break
+            except HelperCancelledError:
+                return None, False
             except HelperError:
                 pass
         try:
@@ -375,6 +438,8 @@ def build_motion_input(
     on_hwaccel_failure: Callable[[], None] | None = None,
     helper_path: str = "homesec-webrtc",
     helper_factory: Callable[[Callable[[_MotionReply], None]], _MotionHelper] | None = None,
+    admission: CameraSessionAdmission | None = None,
+    stop_event: Event | None = None,
 ) -> MotionInput:
     """Select a source-owned helper or use an explicitly injected motion input."""
     if hwaccel_active and hwaccel_config is None and fallback is not None:
@@ -414,4 +479,6 @@ def build_motion_input(
         hardware=hwaccel_config if hwaccel_active else None,
         on_hwaccel_failure=on_hwaccel_failure,
         helper_factory=helper_factory,
+        admission=admission,
+        stop_event=stop_event,
     )

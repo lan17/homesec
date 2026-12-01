@@ -24,6 +24,7 @@ from homesec.models.preview import (
     PreviewSessionRefusal,
     PreviewSessionRefusalReason,
 )
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError, HelperMessage
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
@@ -97,6 +98,10 @@ class _HelperRequest(BaseModel):
         return self
 
 
+class _PreviewBudgetExceeded(HelperError):
+    """The requested input would exceed the camera's demonstrated capacity."""
+
+
 class _HelperClient(HelperClient[_HelperRequest, _HelperMessage]):
     def __init__(self, args: list[str]) -> None:
         super().__init__(
@@ -137,6 +142,7 @@ class RustWebRTCLivePublisher:
         rtsp_connect_timeout_s: float,
         rtsp_io_timeout_s: float,
         helper_factory: Callable[[list[str]], _PreviewHelper] | None = None,
+        admission: CameraSessionAdmission | None = None,
     ) -> None:
         advertised_ip = config.advertised_ip
         if advertised_ip is None:
@@ -151,6 +157,8 @@ class RustWebRTCLivePublisher:
         self._connect_timeout_s = bounded_rtsp_timeout(rtsp_connect_timeout_s)
         self._io_timeout_s = bounded_rtsp_timeout(rtsp_io_timeout_s)
         self._helper_factory = helper_factory
+        self._admission = admission
+        self._retiring_helpers: set[_PreviewHelper] = set()
         self._lock = RLock()
         self._startup_lock = Lock()
         self._helper: _PreviewHelper | None = None
@@ -195,8 +203,10 @@ class RustWebRTCLivePublisher:
                 self._media_start_at = time.monotonic()
             helper: _PreviewHelper | None = None
             try:
+                if not self._reap_detaching():
+                    raise HelperError("Previous preview input has not stopped")
                 if expired_helper is not None:
-                    expired_helper.stop()
+                    self._detach(expired_helper)
                 with self._lock:
                     if generation != self._generation or self._shutdown.is_set():
                         return (
@@ -224,7 +234,7 @@ class RustWebRTCLivePublisher:
                 )
                 with self._lock:
                     if generation != self._generation or self._recording_blocks():
-                        helper.stop()
+                        self._detach(helper)
                         return (
                             self._recording_refusal()
                             if self._recording_blocks()
@@ -246,6 +256,12 @@ class RustWebRTCLivePublisher:
                 if ready.native_preview:
                     try:
                         response = self._start_media(helper)
+                    except _PreviewBudgetExceeded:
+                        if not self._isolated_input:
+                            raise
+                        # A previously working separate input may no longer fit.
+                        self._isolated_input = False
+                        response = self._start_media(helper)
                     except HelperError:
                         response = _HelperMessage(ok=False)
                     if not response.ok and self._can_isolate(helper):
@@ -255,6 +271,7 @@ class RustWebRTCLivePublisher:
                 ):
                     # Older standalone helpers support native video-only RTSP
                     # copy through start without preview settings.
+                    self._acquire_input(helper, shared=False)
                     response = helper.request("start", rtsp_url=self._rtsp_url, timeout_s=10.0)
                 else:
                     raise HelperError("Preview helper lacks native media support")
@@ -273,7 +290,7 @@ class RustWebRTCLivePublisher:
             except (OSError, HelperError) as exc:
                 if helper is not None:
                     try:
-                        helper.stop()
+                        self._detach(helper)
                     except (OSError, HelperError):
                         # Shared consumer teardown retains unconfirmed ownership;
                         # the source may still have a healthy active recorder.
@@ -286,6 +303,7 @@ class RustWebRTCLivePublisher:
                             else self._unavailable()
                         )
                     self._helper = None
+                    self._isolated_input = False
                     self._status = LivePublisherStatus(
                         state=LivePublisherState.ERROR,
                         viewer_count=0,
@@ -299,6 +317,11 @@ class RustWebRTCLivePublisher:
                         "error_type": type(exc).__name__,
                     },
                 )
+                if isinstance(exc, _PreviewBudgetExceeded):
+                    return LivePublisherStartRefusal(
+                        reason=LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED,
+                        message="Preview requires another camera connection",
+                    )
                 return self._unavailable()
 
     def negotiate(
@@ -437,12 +460,11 @@ class RustWebRTCLivePublisher:
             generation = self._generation
             helper = self._helper
             self._helper = None
+            if helper is not None:
+                self._retiring_helpers.add(helper)
             self._status = LivePublisherStatus(state=LivePublisherState.STOPPING, viewer_count=0)
-        if helper is not None:
-            try:
-                helper.stop()
-            except (OSError, HelperError):
-                error = error or "WebRTC preview detach was not confirmed"
+        if not self._reap_detaching():
+            error = error or "WebRTC preview detach was not confirmed"
         with self._lock:
             # An old teardown must never overwrite the state of a newer activation.
             if self._generation == generation and self._helper is None:
@@ -464,6 +486,7 @@ class RustWebRTCLivePublisher:
             # Do not classify an intermediate media state as another failure.
             if self._startup_lock.locked():
                 continue
+            self._reap_detaching()
             self._poll_helper()
 
     def _poll_helper(self) -> None:
@@ -528,7 +551,49 @@ class RustWebRTCLivePublisher:
         if idle:
             self._stop_owned_helper(expected=helper, idle_since=idle_since)
 
+    def _acquire_input(self, helper: _PreviewHelper, *, shared: bool) -> None:
+        # Stop clears the current owner under this same lock before detaching
+        # and releasing it. A cancelled recovery must never reacquire its slot.
+        with self._lock:
+            if self._helper is not helper or self._shutdown.is_set():
+                raise HelperError("Preview activation was cancelled")
+            if self._admission is not None and not self._admission.acquire(
+                helper,
+                role="preview",
+                shared_url=self._rtsp_url if shared else None,
+                fallback=self._helper_factory is not None and not shared,
+            ):
+                raise _PreviewBudgetExceeded("Camera session budget exhausted")
+
+    def _reap_detaching(self) -> bool:
+        with self._lock:
+            retiring = tuple(self._retiring_helpers)
+        for helper in retiring:
+            try:
+                self._detach(helper)
+            except (OSError, HelperError):
+                continue
+        with self._lock:
+            return not self._retiring_helpers
+
+    def _detach(self, helper: _PreviewHelper) -> None:
+        try:
+            helper.stop()
+        except (OSError, HelperError):
+            if helper.process.poll() is None:
+                with self._lock:
+                    self._retiring_helpers.add(helper)
+                raise
+        with self._lock:
+            self._retiring_helpers.discard(helper)
+        if self._admission is not None:
+            self._admission.release(helper)
+
     def _start_media(self, helper: _PreviewHelper) -> _HelperMessage:
+        self._acquire_input(
+            helper,
+            shared=bool(getattr(helper, "shares_camera_input", False)) and not self._isolated_input,
+        )
         return helper.request(
             "start",
             rtsp_url=self._rtsp_url,
@@ -565,6 +630,8 @@ class RustWebRTCLivePublisher:
         detached = helper.request("stop_preview")
         if not detached.ok:
             raise HelperError("Native preview detach was not confirmed")
+        if self._admission is not None:
+            self._admission.release(helper)
         with self._lock:
             if (
                 self._helper is not helper
@@ -576,10 +643,15 @@ class RustWebRTCLivePublisher:
             self._isolated_input = True
             self._media_start_at = time.monotonic()
         logger.info(
-            "Using separate native preview input",
+            "Retrying preview with a separate native input",
             extra={"camera_name": self._camera_name, "event_type": "preview_backend_fallback"},
         )
-        return self._start_media(helper)
+        try:
+            return self._start_media(helper)
+        except _PreviewBudgetExceeded:
+            with self._lock:
+                self._isolated_input = False
+            raise
 
     def _running_status(self, response: _HelperMessage) -> LivePublisherStatus:
         return LivePublisherStatus(

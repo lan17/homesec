@@ -84,7 +84,75 @@ async def test_setup_readiness_and_connection_use_the_same_source_helper(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["missing", "incompatible", "insufficient"])
+@pytest.mark.parametrize(
+    ("codec", "stream", "connections", "probe_hardware"),
+    [
+        ("h264", {"disable_hwaccel": True}, 1, False),
+        ("h264", {"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2, False),
+        ("h264", {"disable_hwaccel": False}, 2, True),
+        ("hevc", {"disable_hwaccel": False}, 2, False),
+    ],
+)
+async def test_connection_checks_inputs_selected_by_runtime(
+    codec: str, stream: dict[str, object], connections: int, probe_hardware: bool, tmp_path: Path
+) -> None:
+    # Given: A single URL and a native helper that can decode on hardware.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':\n"
+            f"    inspection = dict(kind='metadata',video_codec={codec!r},audio_codec='aac',"
+            "width=320,height=240,fps=15.0,fps_raw='15/1')"
+        ),
+    )
+    app = _app(PreviewConfig(config={"helper_path": str(helper)}))
+    request = ConnectionRequest(
+        type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/main", "stream": stream}
+    )
+
+    # When: Setup tests this source without activating a camera worker.
+    response = await setup.test_connection(request, app)
+
+    # Then: Its capture probe accounts for the same inputs as the runtime selection.
+    assert response.success, response.message
+    overlaps = [
+        req["roles"] for req in inspection_requests(tmp_path) if req["command"] == "inspect_overlap"
+    ]
+    assert len(overlaps) == 1
+    assert len(overlaps[0]) == connections
+    hardware_requests = [
+        req for req in inspection_requests(tmp_path) if req["command"] == "inspect_decode"
+    ]
+    assert bool(hardware_requests) is probe_hardware
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_version", [None, 2])
+async def test_connection_reports_capture_version_mismatch_before_probing_camera(
+    tmp_path: Path, capture_version: int | None
+) -> None:
+    # Given: The chosen executable starts normally but lacks the required capture contract.
+    helper = inspection_helper(tmp_path, capture_version=capture_version)
+    app = _app(PreviewConfig(config={"helper_path": str(helper)}))
+    request = ConnectionRequest(
+        type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/live"}
+    )
+
+    # When: The operator tests a proposed camera.
+    result = await setup.test_connection(request, app)
+
+    # Then: The operator gets the rebuild action before the first camera request.
+    assert not result.success
+    assert "capture_protocol_mismatch" in result.message
+    assert "make dev-setup" in result.message
+    assert [r["command"] for r in inspection_requests(tmp_path, include_handshake=True)] == [
+        "inspect_capabilities",
+        "stop",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "preinspection", "incompatible", "insufficient"])
 async def test_readiness_rejects_invalid_override_without_default_fallback(
     failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -98,6 +166,10 @@ async def test_readiness_rejects_invalid_override_without_default_fallback(
     invalid_dir.mkdir()
     if failure == "missing":
         override = invalid_dir / "missing-helper"
+    elif failure == "preinspection":
+        override = invalid_dir / "older-helper"
+        override.write_text("#!/bin/sh\nexit 2\n")
+        override.chmod(0o700)
     else:
         override = inspection_helper(
             invalid_dir,
@@ -117,7 +189,10 @@ async def test_readiness_rejects_invalid_override_without_default_fallback(
 
     # Then: A separate default cannot hide a local missing/incompatible build.
     assert not result.passed
-    assert "inspection" in result.message.lower()
+    if failure in ("preinspection", "incompatible"):
+        assert "capture_protocol_mismatch" in result.message
+    else:
+        assert "inspection" in result.message.lower()
     assert inspection_requests(default_dir) == []
 
 

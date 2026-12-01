@@ -13,6 +13,7 @@ from homesec.preview_paths import (
     preview_playlist_path,
     sanitize_preview_camera_name,
 )
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import (
     CameraProbeResult,
@@ -27,7 +28,7 @@ from homesec.sources.rtsp.hardware import (
 )
 from homesec.sources.rtsp.helper_client import HelperError
 from homesec.sources.rtsp.hls_client import AudioMode, HlsOptions, HlsWorker
-from homesec.sources.rtsp.inspection import InspectionGroup
+from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,10 @@ class _CodecPlan:
     uses_hardware_encoder: bool = False
 
 
+def hls_needs_stream_probe(*, video_codec: str, audio_enabled: bool, audio_codec: str) -> bool:
+    return video_codec in ("auto", "h264") or (audio_enabled and audio_codec == "auto")
+
+
 class HLSLivePublisher(LivePublisher):
     """Runtime-owned RTSP preview publisher that writes a live HLS window."""
 
@@ -126,9 +131,11 @@ class HLSLivePublisher(LivePublisher):
         clock: Clock | None = None,
         stream_discovery: StreamDiscovery | None = None,
         inspection_helper_path: str = "homesec-webrtc",
+        admission: CameraSessionAdmission | None = None,
         background_maintenance: bool = True,
         maintenance_interval_s: float | None = None,
     ) -> None:
+        self._admission = admission
         self._camera_name = camera_name
         self._camera_slug = sanitize_preview_camera_name(camera_name)
         self._camera_key = build_camera_key(camera_name, rtsp_url)
@@ -265,6 +272,25 @@ class HLSLivePublisher(LivePublisher):
 
                 self._release_queued_start_waiter_locked(queued_start_token)
                 queued_start_token = 0
+                if self._active_inspection is not None:
+                    # A prior failed cleanup still owns its input until reaped.
+                    try:
+                        self._active_inspection.close()
+                    except InspectionFailure as exc:
+                        return self._set_error_locked(
+                            reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
+                            message="Previous preview inspection has not stopped",
+                            last_error=exc.code,
+                        )
+                    self._active_inspection = None
+                if self._admission is not None and not self._admission.acquire(
+                    self, role="preview"
+                ):
+                    return self._set_error_locked(
+                        reason=LivePublisherRefusalReason.SESSION_BUDGET_EXHAUSTED,
+                        message="Preview could not start because the camera session budget is exhausted",
+                        last_error="camera_session_budget_exceeded",
+                    )
                 self._start_in_progress = True
                 self._active_start_token += 1
                 start_token = self._active_start_token
@@ -277,6 +303,7 @@ class HLSLivePublisher(LivePublisher):
         finally:
             with self._lock:
                 self._start_in_progress = False
+                self._release_idle_input_locked()
                 if start_result is not None and self._queued_start_waiters.get(start_token, 0) > 0:
                     self._completed_start_results[start_token] = start_result
 
@@ -292,7 +319,14 @@ class HLSLivePublisher(LivePublisher):
             self._stop_locked(clear_error=True)
             self._last_cancellation_result = self._status
         if inspection is not None:
-            inspection.cancel()
+            self._cancel_inspection(inspection)
+
+    def _cancel_inspection(self, inspection: InspectionGroup) -> None:
+        inspection.cancel()
+        with self._lock:
+            if self._active_inspection is inspection:
+                self._active_inspection = None
+                self._release_idle_input_locked()
 
     def note_viewer_activity(self, viewer_id: str | None = None) -> None:
         with self._lock:
@@ -360,7 +394,7 @@ class HLSLivePublisher(LivePublisher):
             self._last_cancellation_result = self._recording_priority_refusal()
             inspection = self._active_inspection
         if inspection is not None:
-            inspection.cancel()
+            self._cancel_inspection(inspection)
 
     def shutdown(self) -> None:
         maintenance_thread: Thread | None = None
@@ -375,7 +409,7 @@ class HLSLivePublisher(LivePublisher):
             self._maintenance_thread = None
 
         if inspection is not None:
-            inspection.cancel()
+            self._cancel_inspection(inspection)
         if maintenance_thread is not None and maintenance_thread is not current_thread():
             maintenance_thread.join(timeout=2.0)
 
@@ -401,11 +435,20 @@ class HLSLivePublisher(LivePublisher):
                     inspection=inspection,
                 )
         try:
-            result = self._start_impl(start_token=start_token)
-        finally:
-            inspection.close()
+            try:
+                plans = self._build_codec_plans()
+            finally:
+                inspection.close()
+                with self._lock:
+                    self._active_inspection = None
+        except InspectionFailure as exc:
             with self._lock:
-                self._active_inspection = None
+                return self._set_error_locked(
+                    reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
+                    message="Preview inspection did not complete",
+                    last_error=exc.code,
+                )
+        result = self._start_impl(start_token=start_token, plans=plans)
         if isinstance(result, LivePublisherStartRefusal):
             with self._lock:
                 return self._maybe_downgrade_after_recording_preview_failure_locked(
@@ -418,8 +461,9 @@ class HLSLivePublisher(LivePublisher):
         self,
         *,
         start_token: int,
+        plans: tuple[_CodecPlan, ...],
     ) -> LivePublisherStatus | LivePublisherStartRefusal:
-        for codec_plan in self._build_codec_plans():
+        for codec_plan in plans:
             with self._lock:
                 if self._start_was_cancelled_locked(start_token):
                     self._stop_locked(clear_error=True)
@@ -548,6 +592,7 @@ class HLSLivePublisher(LivePublisher):
             self._terminate_process(worker)
             error_code = worker.error_code
             self._process = None
+            self._release_idle_input_locked()
             self._cleanup_live_dir_locked()
             self._viewer_activity.clear()
             self._anonymous_viewer_last_seen = None
@@ -640,10 +685,11 @@ class HLSLivePublisher(LivePublisher):
         )
 
     def _probe_stream_info(self) -> ProbeStreamInfo | None:
-        needs_probe = self._video_codec in ("auto", "h264") or (
-            self._audio_enabled and self._audio_codec == "auto"
-        )
-        if not needs_probe:
+        if not hls_needs_stream_probe(
+            video_codec=self._video_codec,
+            audio_enabled=self._audio_enabled,
+            audio_codec=self._audio_codec,
+        ):
             return None
 
         result = self._stream_discovery.probe(
@@ -839,9 +885,22 @@ class HLSLivePublisher(LivePublisher):
 
         return any(self._camera_dir.glob("segment_*.ts"))
 
+    def _release_idle_input_locked(self) -> None:
+        if (
+            self._admission is not None
+            and (
+                not self._start_in_progress
+                or self._start_was_cancelled_locked(self._active_start_token)
+            )
+            and self._process is None
+            and self._active_inspection is None
+        ):
+            self._admission.release(self)
+
     def _stop_locked(self, *, clear_error: bool) -> str | None:
         has_live_window = self._camera_dir.exists()
         if self._process is None and not has_live_window:
+            self._release_idle_input_locked()
             if clear_error:
                 self._status = self._idle_status_locked()
             return None
@@ -856,6 +915,7 @@ class HLSLivePublisher(LivePublisher):
                 teardown_errors.append(stop_error)
             if process.poll() is not None:
                 self._process = None
+        self._release_idle_input_locked()
         if self._process is None and not self._cleanup_live_dir_locked():
             teardown_errors.append("Preview live output could not be removed")
         self._viewer_activity.clear()

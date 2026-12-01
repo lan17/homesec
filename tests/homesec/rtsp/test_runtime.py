@@ -441,75 +441,11 @@ def test_detect_stream_defaults_to_main(tmp_path: Path) -> None:
     assert not source._detect_stream_available
 
 
-def test_session_limit_fallback_uses_default_recording_profile(tmp_path: Path) -> None:
-    """Session-limit fallback should reuse shared default recording profile builder."""
-    # Given: an RTSP source with default startup configuration
-    config = _make_config(tmp_path, rtsp_url="rtsp://host/stream")
-    source = RTSPSource(config, camera_name="cam")
-
-    # When: constructing the startup session-limit fallback outcome
-    outcome = source._build_fallback_preflight_outcome("cam-key")
-
-    # Then: fallback uses the canonical default recording profile
-    expected_profile = build_default_recording_profile(source.rtsp_url)
-    assert outcome.recording_profile == expected_profile
-    assert outcome.diagnostics.selected_recording_profile == expected_profile.profile_id()
-
-
-def test_startup_preflight_fallback_keeps_concurrent_preview_unclassified(
-    tmp_path: Path,
-) -> None:
-    """Session fallback should not force a process-local preview downgrade by itself."""
-
-    class _FailingPreflight:
-        def cancel(self) -> None:
-            pass
-
-        def run(
-            self,
-            *,
-            camera_name: str,
-            primary_rtsp_url: str,
-            detect_rtsp_url: str,
-            preview_rtsp_url: str | None = None,
-            preview_probe_rtsp_url: str | None = None,
-            preview_audio_enabled: bool = False,
-        ) -> PreflightError:
-            # Given: startup validation cannot classify the RTSP session topology
-            _ = camera_name, primary_rtsp_url, detect_rtsp_url
-            _ = preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
-            return PreflightError(
-                camera_key="cam-key",
-                stage="session_limit",
-                message="generic startup validation failure",
-            )
-
-    # Given: an RTSP source configured to request concurrent preview while recording
-    publisher = FakeLivePublisher()
-    config = _make_config(
-        tmp_path,
-        __runtime_preview__={
-            "enabled": True,
-            "backend": "hls",
-            "recording_policy": "allow_during_recording",
-        },
-    )
-    source = RTSPSource(config, camera_name="cam", live_publisher=publisher)
-    source._preflight = _FailingPreflight()  # noqa: SLF001
-
-    # When: startup falls back to the default single-stream profile
-    source._run_startup_preflight()  # noqa: SLF001
-
-    # Then: concurrent preview remains unclassified instead of being downgraded
-    assert source._preflight_outcome is not None  # noqa: SLF001
-    assert source._preflight_outcome.concurrent_preview_supported is None  # noqa: SLF001
-    assert source._preflight_outcome.concurrent_preview_downgrade_reason is None  # noqa: SLF001
-    assert publisher.concurrent_preview_downgrades == []
-
-
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", ["connect", "session_limit", "session_validation"])
 async def test_rtsp_start_degrades_when_startup_preflight_fails(
     tmp_path: Path,
+    failed_stage: str,
 ) -> None:
     """RTSP start() should not raise just because the camera is offline."""
 
@@ -529,13 +465,15 @@ async def test_rtsp_start_degrades_when_startup_preflight_fails(
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> PreflightError:
             _ = camera_name, primary_rtsp_url, detect_rtsp_url
             _ = preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
             self.calls += 1
             return PreflightError(
                 camera_key="cam-key",
-                stage="connect",
+                stage=failed_stage,
                 message="camera unavailable",
             )
 
@@ -566,6 +504,32 @@ async def test_rtsp_start_degrades_when_startup_preflight_fails(
     await source.shutdown()
 
 
+@pytest.mark.parametrize("disable_hwaccel", [False, True])
+def test_source_requires_capture_protocol_before_camera_or_hardware_probes(
+    tmp_path: Path, disable_hwaccel: bool
+) -> None:
+    # Given: A real helper process understands inspection but predates safe capture teardown.
+    helper = inspection_helper(tmp_path, capture_version=None)
+    config = _make_config(
+        tmp_path,
+        stream={"disable_hwaccel": disable_hwaccel},
+        __runtime_preview__={"enabled": False, "config": {"helper_path": str(helper)}},
+    )
+    source = RTSPSource(config, camera_name="cam")
+    try:
+        # When: Startup selects the normal software or hardware-enabled camera path.
+        with pytest.raises(RuntimeError, match="capture_protocol_mismatch.*make dev-setup"):
+            source._run_startup_preflight()
+
+        # Then: Neither eager hardware detection nor startup sent an RTSP address to the helper.
+        calls = inspection_requests(tmp_path, include_handshake=True)
+        assert any(call.get("report_capture_protocol") for call in calls)
+        assert all(call["command"] in {"inspect_capabilities", "stop"} for call in calls)
+        assert all("rtsp_url" not in call for call in calls)
+    finally:
+        source.cleanup()
+
+
 def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
     """Transient RTSP preflight failures should retry inside the source thread path."""
 
@@ -585,6 +549,8 @@ def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> CameraPreflightOutcome | PreflightError:
             _ = camera_name, preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
             self.calls += 1
@@ -646,6 +612,8 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
             preview_rtsp_url: str | None = None,
             preview_probe_rtsp_url: str | None = None,
             preview_audio_enabled: bool = False,
+            shared_media: bool = False,
+            shared_preview: bool = False,
         ) -> CameraPreflightOutcome:
             # Given: source startup asks preflight to validate current runtime topology
             _ = camera_name
@@ -2217,6 +2185,67 @@ def test_recording_survives_short_stall(tmp_path: Path) -> None:
     assert not recorder.stopped
     assert source.recording_process is not None
     assert pipeline.frames_read == 2
+
+
+@pytest.mark.parametrize("next_action", ["recovery", "stop", "recording"])
+def test_recovery_cleanup_failure_preserves_capture_and_retries_owned_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, next_action: str
+) -> None:
+    # Given: A healthy recorder on fallback and a transient failure closing a real metadata helper.
+    helper = inspection_helper(tmp_path)
+    recorder = FakeRecorder()
+    source = RTSPSource(
+        _make_config(
+            tmp_path,
+            rtsp_url="rtsp://host/stream?subtype=0",
+            __runtime_preview__={"enabled": False, "config": {"helper_path": str(helper)}},
+        ),
+        camera_name="cam",
+        frame_pipeline=FakeFramePipeline(frames=[b"0000"]),
+        recorder=recorder,
+        clock=FakeClock(),
+    )
+    source._session_admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url=source.rtsp_url,
+        recording_shared_url=source.rtsp_url,
+        stop_preview=lambda: None,
+    )
+    close = InspectionGroup.close
+    attempts: list[InspectionGroup] = []
+
+    def fail_initial_closes(inspection: InspectionGroup) -> None:
+        attempts.append(inspection)
+        if len(attempts) <= 2:
+            raise InspectionFailure("cleanup_failed")
+        close(inspection)
+
+    monkeypatch.setattr(InspectionGroup, "close", fail_initial_closes)
+    source.start_recording()
+    source._activate_detect_fallback(0)
+    try:
+        # When: Recovery encounters failed cleanup, and another probe tries to take its slot.
+        assert not source._maybe_recover_detect_stream(30)
+        assert not source._session_admission.acquire(object(), role="inspection")
+        assert not source._maybe_recover_detect_stream(31)
+        assert [r["command"] for r in inspection_requests(tmp_path)] == ["inspect_metadata"]
+        assert recorder.started and not recorder.stopped
+
+        # Then: Demand from recording can reap the inspector immediately, as can stop or recovery.
+        if next_action == "recording":
+            claimant = object()
+            assert source._session_admission.acquire(claimant, role="recording")
+            source._session_admission.release(claimant)
+        elif next_action == "stop":
+            source.stop()
+        else:
+            assert source._maybe_recover_detect_stream(60)
+        assert attempts[0] is attempts[1] is attempts[2]
+        assert source._session_admission.acquire(object(), role="inspection")
+        assert not recorder.stopped
+    finally:
+        source.cleanup()
 
 
 def test_detect_stream_recovers_after_probe(tmp_path: Path) -> None:

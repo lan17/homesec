@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from functools import cache
 from typing import TypeVar
 
 from pydantic import ValidationError
@@ -21,13 +22,18 @@ from homesec.services.setup_probe_support import (
 from homesec.services.setup_probes import SetupProbeContext, setup_probe
 from homesec.sources.rtsp.core import RTSPSourceConfig
 from homesec.sources.rtsp.discovery import build_camera_key
+from homesec.sources.rtsp.hardware import HardwareAccelDetector
 from homesec.sources.rtsp.inspection import (
     CapabilityEvidence,
     InspectionFailure,
     InspectionGroup,
     select_helper_path,
 )
-from homesec.sources.rtsp.preflight import PreflightError, RTSPStartupPreflight
+from homesec.sources.rtsp.preflight import (
+    CameraPreflightOutcome,
+    PreflightError,
+    RTSPStartupPreflight,
+)
 from homesec.sources.rtsp.url_derivation import derive_detect_rtsp_url
 
 logger = logging.getLogger(__name__)
@@ -195,15 +201,27 @@ async def test_rtsp_camera_connection(
         ),
         inspection=inspector,
     )
+
+    @cache
+    def shared_media() -> bool:
+        # Hardware detection touches the camera. Spend the setup budget on it
+        # only when two eligible roles would otherwise share one URL.
+        return validated.stream.allows_shared_input and (
+            validated.stream.disable_hwaccel
+            or not HardwareAccelDetector.detect(detect_url, inspection=inspector).is_available
+        )
+
+    def inspect() -> CameraPreflightOutcome | PreflightError:
+        return preflight.run(
+            camera_name=validated.camera_name or SETUP_TEST_CAMERA_NAME,
+            primary_rtsp_url=primary_url,
+            detect_rtsp_url=detect_url,
+            shared_media=shared_media,
+        )
+
     try:
         outcome = await _run_owned_inspection(
-            inspector,
-            lambda: preflight.run(
-                camera_name=validated.camera_name or SETUP_TEST_CAMERA_NAME,
-                primary_rtsp_url=primary_url,
-                detect_rtsp_url=detect_url,
-            ),
-            timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S,
+            inspector, inspect, timeout_s=RTSP_TEST_CONNECTION_TIMEOUT_S
         )
     except asyncio.TimeoutError:
         return build_test_connection_response(

@@ -183,6 +183,8 @@ def camera_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
+        shared_media: bool = False,
+        shared_preview: bool = False,
     ) -> CameraPreflightOutcome:
         return CameraPreflightOutcome(
             camera_key=camera_name,

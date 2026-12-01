@@ -47,12 +47,13 @@ from homesec.models.talk import (
     TalkState,
 )
 from homesec.sources.base import ThreadedClipSource
+from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscovery, ProbeStreamInfo
 from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
 from homesec.sources.rtsp.helper_client import HelperError
-from homesec.sources.rtsp.inspection import InspectionGroup, select_helper_path
+from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup, select_helper_path
 from homesec.sources.rtsp.live_publisher import (
     HLSLivePublisher,
     LivePublisher,
@@ -61,17 +62,16 @@ from homesec.sources.rtsp.live_publisher import (
     LivePublisherState,
     LivePublisherStatus,
     NoopLivePublisher,
+    hls_needs_stream_probe,
 )
 from homesec.sources.rtsp.motion import MotionDetector
 from homesec.sources.rtsp.motion_input import FrameMotionInput, MotionInput, MotionObservation
 from homesec.sources.rtsp.preflight import (
-    CameraPreflightDiagnostics,
     CameraPreflightOutcome,
     PreflightError,
     RTSPStartupPreflight,
 )
 from homesec.sources.rtsp.recorder import Recorder, RecordingHandle
-from homesec.sources.rtsp.recording_profile import MotionProfile, build_default_recording_profile
 from homesec.sources.rtsp.rust_motion import build_motion_input
 from homesec.sources.rtsp.shared_media import NativeRecorder, SharedMediaSession
 from homesec.sources.rtsp.talk.backend import validate_rtsp_talk_backend_config
@@ -172,6 +172,14 @@ class RTSPStreamConfig(BaseModel):
         default=False,
         description="Disable hardware-accelerated decoding.",
     )
+
+    @property
+    def allows_shared_input(self) -> bool:
+        return (
+            not self.ffmpeg_flags
+            and 0 < self.connect_timeout_s <= 120
+            and 0 < self.io_timeout_s <= 120
+        )
 
 
 class RTSPReconnectConfig(BaseModel):
@@ -485,6 +493,7 @@ class RTSPSource(ThreadedClipSource):
         self._recovery_inspection_lock = Lock()
         self._recovery_inspection: InspectionGroup | None = None
         self._preflight_outcome: CameraPreflightOutcome | None = None
+        self._session_admission = CameraSessionAdmission()
         self._preview_concurrency_requested = (
             config.runtime_preview is not None
             and config.runtime_preview.enabled
@@ -496,8 +505,10 @@ class RTSPSource(ThreadedClipSource):
             preview_hls_config = config.runtime_preview.config
             self._preview_audio_enabled = preview_hls_config.audio_enabled
             if isinstance(preview_hls_config, HLSPreviewConfig):
-                self._preview_startup_probe_required = preview_hls_config.video_codec == "auto" or (
-                    preview_hls_config.audio_enabled and preview_hls_config.audio_codec == "auto"
+                self._preview_startup_probe_required = hls_needs_stream_probe(
+                    video_codec=preview_hls_config.video_codec,
+                    audio_enabled=preview_hls_config.audio_enabled,
+                    audio_codec=preview_hls_config.audio_codec,
                 )
 
         if config.stream.disable_hwaccel:
@@ -547,10 +558,8 @@ class RTSPSource(ThreadedClipSource):
         if (
             self._owns_frame_pipeline
             and recorder is None
-            and not self._legacy_ffmpeg_flags
+            and config.stream.allows_shared_input
             and not (self.hwaccel_config.is_available and not self._hwaccel_failed)
-            and 0 < self.rtsp_connect_timeout_s <= 120
-            and 0 < self.rtsp_io_timeout_s <= 120
         ):
             resolved_helper = shutil.which(helper_path)
             if resolved_helper is not None:
@@ -593,6 +602,8 @@ class RTSPSource(ThreadedClipSource):
                 hwaccel_config=self.hwaccel_config,
                 on_hwaccel_failure=self._note_hwaccel_failure,
                 helper_path=helper_path,
+                admission=self._session_admission,
+                stop_event=self._stop_event,
                 on_frame=self._touch_heartbeat,
                 helper_factory=(
                     self._shared_media.motion_client if self._shared_media is not None else None
@@ -600,6 +611,7 @@ class RTSPSource(ThreadedClipSource):
             )
         self._recorder: Recorder = recorder or NativeRecorder(
             session=self._shared_media,
+            admission=self._session_admission,
             helper_path=helper_path,
             connect_timeout_s=self.rtsp_connect_timeout_s,
             io_timeout_s=self.rtsp_io_timeout_s,
@@ -647,10 +659,10 @@ class RTSPSource(ThreadedClipSource):
 
     def ensure_preview_active(self) -> LivePublisherStatus | LivePublisherStartRefusal:
         """Ensure the preview publisher is active for this camera."""
-        if self._webrtc_preview_preflight_pending():
+        if self._preview_preflight_pending():
             return LivePublisherStartRefusal(
                 reason=LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
-                message="WebRTC preview is waiting for camera discovery",
+                message="Preview is waiting for camera discovery",
             )
         try:
             return self._live_publisher.ensure_active()
@@ -680,18 +692,18 @@ class RTSPSource(ThreadedClipSource):
     ) -> PreviewAnswer | PreviewSessionRefusal:
         """Negotiate with the source-owned media helper, never the recording reader."""
         publisher = self._live_publisher
-        if self._webrtc_preview_preflight_pending():
+        if not isinstance(publisher, WebRTCPreviewPublisher):
+            return self._unsupported_preview_transport()
+        if self._preview_preflight_pending():
             return PreviewSessionRefusal(
                 reason=PreviewSessionRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE,
-                message="WebRTC preview is waiting for camera discovery",
+                message="Preview is waiting for camera discovery",
             )
-        if isinstance(publisher, WebRTCPreviewPublisher):
-            return publisher.negotiate(offer, lease_expires_at)
-        return self._unsupported_preview_transport()
+        return publisher.negotiate(offer, lease_expires_at)
 
-    def _webrtc_preview_preflight_pending(self) -> bool:
+    def _preview_preflight_pending(self) -> bool:
         return (
-            isinstance(self._live_publisher, RustWebRTCLivePublisher)
+            isinstance(self._live_publisher, (RustWebRTCLivePublisher, HLSLivePublisher))
             and self._preflight_outcome is None
         )
 
@@ -806,6 +818,7 @@ class RTSPSource(ThreadedClipSource):
     def stop(self, timeout: float | None = None) -> None:
         """Stop the source and release preview resources even if start never ran."""
         if self._thread is None:
+            self._cancel_recovery_inspection()
             self._shutdown_live_publisher_once()
             self._shutdown_talk_manager_once()
             return
@@ -826,10 +839,17 @@ class RTSPSource(ThreadedClipSource):
         try:
             self._preflight.cancel()
         finally:
+            self._cancel_recovery_inspection()
+
+    def _cancel_recovery_inspection(self) -> None:
+        with self._recovery_inspection_lock:
+            inspection = self._recovery_inspection
+        if inspection is not None:
+            inspection.cancel()
             with self._recovery_inspection_lock:
-                inspection = self._recovery_inspection
-            if inspection is not None:
-                inspection.cancel()
+                if self._recovery_inspection is inspection:
+                    self._session_admission.release(inspection)
+                    self._recovery_inspection = None
 
     def _on_stopped(self) -> None:
         logger.info("RTSPSource stopped")
@@ -920,6 +940,8 @@ class RTSPSource(ThreadedClipSource):
             camera_name=self.camera_name,
             primary_rtsp_url=self.rtsp_url,
             detect_rtsp_url=self.detect_rtsp_url,
+            shared_media=self._shared_media is not None,
+            shared_preview=isinstance(self._live_publisher, RustWebRTCLivePublisher),
             preview_rtsp_url=self.rtsp_url if self._preview_concurrency_requested else None,
             preview_probe_rtsp_url=(
                 self.rtsp_url
@@ -934,47 +956,20 @@ class RTSPSource(ThreadedClipSource):
             case CameraPreflightOutcome() as outcome:
                 self._apply_preflight_outcome(outcome)
             case PreflightError() as err:
-                if err.stage == "session_limit":
-                    logger.warning(
-                        "RTSP session-limit preflight failed for %s; falling back to single-stream defaults",
-                        self.camera_name,
-                    )
-                    fallback = self._build_fallback_preflight_outcome(err.camera_key)
-                    self._apply_preflight_outcome(fallback)
-                else:
-                    logger.warning(
-                        "RTSP startup preflight failed: camera=%s stage=%s reason=%s",
-                        self.camera_name,
-                        err.stage,
-                        err.message,
-                    )
-                    raise RuntimeError(
-                        f"RTSP preflight failed for {self.camera_name} at {err.stage}: {err.message}"
-                    ) from err
+                logger.warning(
+                    "RTSP startup preflight failed: camera=%s stage=%s reason=%s",
+                    self.camera_name,
+                    err.stage,
+                    err.message,
+                )
+                raise RuntimeError(
+                    f"RTSP preflight failed for {self.camera_name} at {err.stage}: {err.message}"
+                ) from err
             case _:
                 raise RuntimeError(
                     "RTSP startup preflight returned unexpected result type: "
                     f"{type(result).__name__}"
                 )
-
-    def _build_fallback_preflight_outcome(self, camera_key: str) -> CameraPreflightOutcome:
-        motion_profile = MotionProfile(input_url=self.rtsp_url)
-        recording_profile = build_default_recording_profile(self.rtsp_url)
-        diagnostics = CameraPreflightDiagnostics(
-            attempted_urls=[self.rtsp_url],
-            probes=[],
-            selected_motion_url=self.rtsp_url,
-            selected_recording_url=self.rtsp_url,
-            selected_recording_profile=recording_profile.profile_id(),
-            session_mode="single_stream",
-            notes=["Session-limit preflight failed; using single-stream fallback defaults"],
-        )
-        return CameraPreflightOutcome(
-            camera_key=camera_key,
-            motion_profile=motion_profile,
-            recording_profile=recording_profile,
-            diagnostics=diagnostics,
-        )
 
     def _apply_preflight_outcome(self, outcome: CameraPreflightOutcome) -> None:
         self._motion_rtsp_url = outcome.motion_profile.input_url
@@ -989,6 +984,7 @@ class RTSPSource(ThreadedClipSource):
 
         if self._owns_frame_pipeline:
             self._motion_input.set_motion_profile(outcome.motion_profile)
+        shared_recording = False
         if self._owns_recorder and isinstance(self._recorder, NativeRecorder):
             recording_probe = next(
                 (
@@ -998,11 +994,19 @@ class RTSPSource(ThreadedClipSource):
                 ),
                 None,
             )
-            self._recorder.configure_profile(
+            shared_recording = self._recorder.configure_profile(
                 outcome.recording_profile,
                 video_codec=recording_probe.video_codec if recording_probe is not None else None,
                 audio_codec=recording_probe.audio_codec if recording_probe is not None else None,
             )
+
+        self._session_admission.configure(
+            limit=outcome.diagnostics.session_limit,
+            validated_sessions=outcome.diagnostics.validated_sessions,
+            motion_shared_url=self._motion_rtsp_url if self._shared_media is not None else None,
+            recording_shared_url=outcome.recording_profile.input_url if shared_recording else None,
+            stop_preview=self._live_publisher.request_stop,
+        )
 
         if outcome.concurrent_preview_supported is False:
             reason = (
@@ -1311,11 +1315,13 @@ class RTSPSource(ThreadedClipSource):
                 recording_policy=preview_config.recording_policy,
                 rtsp_connect_timeout_s=self.rtsp_connect_timeout_s,
                 rtsp_io_timeout_s=self.rtsp_io_timeout_s,
+                admission=self._session_admission,
                 helper_factory=(
                     self._shared_media.preview_client if self._shared_media is not None else None
                 ),
             )
         return HLSLivePublisher(
+            admission=self._session_admission,
             camera_name=camera_name,
             inspection_helper_path=self._inspection_helper_path,
             rtsp_url=self.rtsp_url,
@@ -1360,6 +1366,20 @@ class RTSPSource(ThreadedClipSource):
     def _note_hwaccel_failure(self) -> None:
         self._hwaccel_failed = True
 
+    def _retry_recovery_cleanup(self, inspection: InspectionGroup) -> bool:
+        # Admission can ask from another consumer while stop or recovery owns the inspection.
+        if not self._recovery_inspection_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._recovery_inspection is inspection:
+                inspection.close()
+                self._recovery_inspection = None
+            return True
+        except InspectionFailure:
+            return False
+        finally:
+            self._recovery_inspection_lock.release()
+
     def _probe_stream_info(
         self,
         rtsp_url: str,
@@ -1369,12 +1389,20 @@ class RTSPSource(ThreadedClipSource):
         with self._recovery_inspection_lock:
             if self._stop_event.is_set():
                 return None
+            if self._recovery_inspection is not None:
+                # A failed cleanup retains the camera slot. Retry it before
+                # starting the next scheduled recovery probe.
+                self._recovery_inspection.close()
+                self._session_admission.release(self._recovery_inspection)
+                self._recovery_inspection = None
             inspection = InspectionGroup(
                 helper_path=self._inspection_helper_path,
                 total_timeout_s=timeout_s + 3.0,
                 connect_timeout_s=self.rtsp_connect_timeout_s,
                 io_timeout_s=self.rtsp_io_timeout_s,
             )
+            if not self._session_admission.acquire(inspection, role="inspection"):
+                return None
             self._recovery_inspection = inspection
         try:
             result = NativeStreamDiscovery(
@@ -1384,8 +1412,15 @@ class RTSPSource(ThreadedClipSource):
                 inspection=inspection,
             ).probe(camera_key=self.camera_name, candidate_urls=[rtsp_url])
         finally:
-            inspection.close()
             with self._recovery_inspection_lock:
+                try:
+                    inspection.close()
+                except InspectionFailure:
+                    self._session_admission.retain_until_detached(
+                        inspection, lambda: self._retry_recovery_cleanup(inspection)
+                    )
+                    raise
+                self._session_admission.release(inspection)
                 self._recovery_inspection = None
         if isinstance(result, CameraProbeResult):
             return next((stream for stream in result.streams if stream.probe_ok), None)
@@ -1922,7 +1957,13 @@ class RTSPSource(ThreadedClipSource):
         if self._detect_next_probe_at is not None and now < self._detect_next_probe_at:
             return False
 
-        info = self._probe_stream_info(self.detect_rtsp_url, timeout_s=3.0)
+        try:
+            info = self._probe_stream_info(self.detect_rtsp_url, timeout_s=3.0)
+        except InspectionFailure as exc:
+            # Recovery is optional. An unconfirmed inspection keeps its claim and
+            # its next scheduled attempt retries teardown before reopening.
+            logger.warning("Detect stream recovery deferred", extra={"reason": exc.code})
+            info = None
         if not info or not info.width or not info.height:
             self._schedule_detect_probe(now)
             return False
@@ -2037,6 +2078,10 @@ class RTSPSource(ThreadedClipSource):
     def cleanup(self) -> None:
         """Clean up resources."""
         logger.info("Cleaning up...")
+        try:
+            self._cancel_recovery_inspection()
+        except InspectionFailure as exc:
+            logger.warning("Detect stream inspection cleanup pending", extra={"reason": exc.code})
         try:
             self.stop_recording()
         except Exception:

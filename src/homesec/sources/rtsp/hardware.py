@@ -40,11 +40,21 @@ class HardwareAccelDetector:
     """Inspect the linked build and require decoded frames on the requested device."""
 
     @staticmethod
-    def detect(rtsp_url: str, *, helper_path: str = "homesec-webrtc") -> HardwareAccelConfig:
+    def detect(
+        rtsp_url: str,
+        *,
+        helper_path: str = "homesec-webrtc",
+        inspection: InspectionGroup | None = None,
+    ) -> HardwareAccelConfig:
         try:
-            with InspectionGroup(helper_path=helper_path, total_timeout_s=46.0) as inspection:
+            context = (
+                nullcontext(inspection)
+                if inspection is not None
+                else InspectionGroup(helper_path=helper_path, total_timeout_s=46.0)
+            )
+            with context as owner:
                 for backend, device in HardwareAccelDetector._candidates():
-                    capabilities = inspection.request(
+                    capabilities = owner.request(
                         "inspect_capabilities",
                         timeout_s=2.0,
                         backend=backend,
@@ -55,7 +65,7 @@ class HardwareAccelDetector:
                     if capabilities.device is None or not capabilities.device.available:
                         continue
                     try:
-                        evidence = inspection.request(
+                        evidence = owner.request(
                             "inspect_decode",
                             timeout_s=10.0,
                             rtsp_url=rtsp_url,

@@ -9,7 +9,7 @@ import pytest
 
 from homesec.sources.rtsp.discovery import CameraProbeResult, ProbeStreamInfo
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError
-from homesec.sources.rtsp.inspection import InspectionGroup
+from homesec.sources.rtsp.inspection import InspectionGroup, InspectionRole
 from homesec.sources.rtsp.preflight import (
     ConcurrentStreamOpenResult,
     PreflightError,
@@ -74,7 +74,11 @@ def test_preflight_selects_low_motion_and_high_recording_streams(
         return RecordingValidationResult(ok=True)
 
     monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
+    monkeypatch.setattr(
+        preflight,
+        "_validate_concurrent_stream_opens",
+        lambda _roles: ConcurrentStreamOpenResult.SUPPORTED,
+    )
 
     # When: running startup preflight
     outcome = preflight.run(
@@ -90,10 +94,10 @@ def test_preflight_selects_low_motion_and_high_recording_streams(
     assert outcome.diagnostics.session_mode == "dual_stream"
 
 
-def test_preflight_falls_back_to_single_stream_when_dual_fails(
+def test_preflight_retries_on_main_and_reports_independent_opens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preflight should fallback to single-stream mode when dual-stream open fails."""
+    """A common URL can still need two independent connections."""
     # Given: dual-stream validation fails but single-stream succeeds
     streams = [
         ProbeStreamInfo(
@@ -128,15 +132,15 @@ def test_preflight_falls_back_to_single_stream_when_dual_fails(
 
     call_count = 0
 
-    def _validate_session(_motion_url: str, _recording_url: str) -> bool:
+    def _validate_session(_roles: list[InspectionRole]) -> ConcurrentStreamOpenResult:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            return False
-        return True
+            return ConcurrentStreamOpenResult.SESSION_LIMIT
+        return ConcurrentStreamOpenResult.SUPPORTED
 
     monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", _validate_session)
+    monkeypatch.setattr(preflight, "_validate_concurrent_stream_opens", _validate_session)
 
     # When: running startup preflight
     outcome = preflight.run(
@@ -145,428 +149,246 @@ def test_preflight_falls_back_to_single_stream_when_dual_fails(
         detect_rtsp_url="rtsp://cam/low",
     )
 
-    # Then: it falls back to single-stream mode for motion+recording
+    # Then: both roles use the main URL and still need two camera opens.
     assert not isinstance(outcome, PreflightError)
     assert outcome.motion_profile.input_url == outcome.recording_profile.input_url
-    assert outcome.diagnostics.session_mode == "single_stream"
+    assert outcome.diagnostics.session_mode == "dual_stream"
 
 
-def test_preflight_classifies_concurrent_preview_when_requested(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("capacity", "use_substream", "shared_preview", "video_codec", "sizes", "can_preview", "limit"),
+    [
+        (1, False, True, "h264", [1, 1], True, None),
+        (1, True, True, "h264", [2, 1, 1], True, 1),
+        (2, True, True, "h264", [2, 2], True, None),
+        (2, True, False, "h264", [2, 3], False, 2),
+        (2, False, True, "hevc", [2, 2], True, None),
+    ],
+)
+def test_preflight_checks_actual_camera_inputs(
+    tmp_path: Path,
+    capacity: int,
+    use_substream: bool,
+    shared_preview: bool,
+    video_codec: str,
+    sizes: list[int],
+    can_preview: bool,
+    limit: int | None,
 ) -> None:
-    """Preflight should validate the motion, recording, and preview topology on request."""
-    # Given: dual stream validation succeeds and preview is allowed during recording
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
+    # Given: a native peer reports working streams and rejects opens above camera capacity.
+    main = "rtsp://camera/main"
+    sub = "rtsp://camera/sub" if use_substream else main
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':\n"
+            "    width = 320 if request['rtsp_url'].endswith('/sub') else 1280\n"
+            f"    inspection = dict(kind='metadata',video_codec={video_codec!r},"
+            "audio_codec='aac',width=width,height=720,fps=15)\n"
+            f"if command == 'inspect_overlap' and len(request['roles']) > {capacity}:"
+            " error = 'session_limit'"
         ),
-        ProbeStreamInfo(
-            url="rtsp://cam/low",
-            video_codec="h264",
-            audio_codec="aac",
-            width=640,
-            height=360,
-            fps=10.0,
-            fps_raw="10/1",
-            probe_ok=True,
-        ),
-    ]
+    )
     preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
-    )
-    preview_checks: list[tuple[str, str, str, bool]] = []
-
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    def _validate_preview(
-        motion_url: str,
-        recording_url: str,
-        preview_url: str,
-        *,
-        preview_audio_enabled: bool,
-    ) -> ConcurrentStreamOpenResult:
-        preview_checks.append((motion_url, recording_url, preview_url, preview_audio_enabled))
-        return ConcurrentStreamOpenResult.SUPPORTED
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        _validate_preview,
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
 
-    # When: running startup preflight with the actual preview input URL requested
+    # When: recording and audio-enabled preview negotiate sharing on the selected inputs.
     outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/low",
-        preview_rtsp_url="rtsp://cam/high",
+        camera_name="test",
+        primary_rtsp_url=main,
+        detect_rtsp_url=sub,
+        preview_rtsp_url=main,
+        shared_media=True,
+        shared_preview=shared_preview,
         preview_audio_enabled=True,
     )
 
-    # Then: the preview check uses motion low, recording high, preview high, and preview audio
+    # Then: preflight counts physical inputs, carries stream evidence, and preserves recording.
     assert not isinstance(outcome, PreflightError)
-    assert outcome.concurrent_preview_supported is True
-    assert outcome.concurrent_preview_downgrade_reason is None
-    assert outcome.diagnostics.selected_preview_url == "rtsp://cam/high"
-    assert preview_checks == [("rtsp://cam/low", "rtsp://cam/high", "rtsp://cam/high", True)]
-
-
-def test_preflight_validates_preview_startup_probe_when_required(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Preflight should validate the preview startup probe used by auto codecs."""
-    # Given: concurrent preview is requested and preview startup still needs stream probing
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
-        ),
-        ProbeStreamInfo(
-            url="rtsp://cam/low",
-            video_codec="h264",
-            audio_codec="aac",
-            width=640,
-            height=360,
-            fps=10.0,
-            fps_raw="10/1",
-            probe_ok=True,
-        ),
+    assert outcome.concurrent_preview_supported is can_preview
+    assert outcome.diagnostics.session_limit == limit
+    assert outcome.recording_profile.audio_mode == "copy"
+    assert outcome.motion_profile.input_url == (main if capacity == 1 else sub)
+    overlap = [
+        r["roles"] for r in inspection_requests(tmp_path) if r["command"] == "inspect_overlap"
     ]
+    assert [len(roles) for roles in overlap] == sizes
+    if can_preview:
+        assert any(r["rtsp_url"] == main and r["audio_mode"] == "copy" for r in overlap[-1])
+
+
+def test_shared_preview_requires_evidence_for_a_discovered_audio_track(
+    tmp_path: Path,
+) -> None:
+    # Given: a discovered H.264/AAC camera whose overlap inspection returns video only.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':"
+            " inspection = dict(kind='metadata', video_codec='h264', audio_codec='aac', width=1280, height=720)\n"
+            "if command == 'inspect_overlap':"
+            " inspection = dict(kind='overlap', status='supported', roles=["
+            "dict(role=r['role'],ok=True,frames_decoded=5,audio_packets=0) for r in request['roles']])"
+        ),
+    )
     preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
-    )
-    probe_checks: list[tuple[str, str, str]] = []
-    preview_checks: list[tuple[str, str, str, bool]] = []
-
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    def _validate_probe(
-        motion_url: str, recording_url: str, preview_probe_url: str
-    ) -> ConcurrentStreamOpenResult:
-        probe_checks.append((motion_url, recording_url, preview_probe_url))
-        return ConcurrentStreamOpenResult.SUPPORTED
-
-    def _validate_preview(
-        motion_url: str,
-        recording_url: str,
-        preview_url: str,
-        *,
-        preview_audio_enabled: bool,
-    ) -> ConcurrentStreamOpenResult:
-        preview_checks.append((motion_url, recording_url, preview_url, preview_audio_enabled))
-        return ConcurrentStreamOpenResult.SUPPORTED
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_probe_session_limits",
-        _validate_probe,
-    )
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        _validate_preview,
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
 
-    # When: running startup preflight with the preview probe URL requested
+    # When: preview asks for audio on the same input used for motion and recording.
     outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/low",
-        preview_rtsp_url="rtsp://cam/high",
-        preview_probe_rtsp_url="rtsp://cam/high",
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
+        preview_rtsp_url="rtsp://camera/live",
         preview_audio_enabled=True,
+        shared_media=True,
+        shared_preview=True,
     )
 
-    # Then: the probe and preview checks both validate the current runtime topology
-    assert not isinstance(outcome, PreflightError)
-    assert outcome.concurrent_preview_supported is True
-    assert probe_checks == [("rtsp://cam/low", "rtsp://cam/high", "rtsp://cam/high")]
-    assert preview_checks == [("rtsp://cam/low", "rtsp://cam/high", "rtsp://cam/high", True)]
-    assert outcome.diagnostics.selected_preview_probe_url == "rtsp://cam/high"
-
-
-def test_preflight_continues_preview_classification_after_probe_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Probe-only failures should not skip the actual preview stream capability check."""
-    # Given: startup probe classification is generic but the runtime preview stream hits a session limit
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
-        ),
-        ProbeStreamInfo(
-            url="rtsp://cam/low",
-            video_codec="h264",
-            audio_codec="aac",
-            width=640,
-            height=360,
-            fps=10.0,
-            fps_raw="10/1",
-            probe_ok=True,
-        ),
-    ]
-    preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
-    )
-    preview_checks: list[tuple[str, str, str, bool]] = []
-
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    def _validate_preview(
-        motion_url: str,
-        recording_url: str,
-        preview_url: str,
-        *,
-        preview_audio_enabled: bool,
-    ) -> ConcurrentStreamOpenResult:
-        preview_checks.append((motion_url, recording_url, preview_url, preview_audio_enabled))
-        return ConcurrentStreamOpenResult.SESSION_LIMIT
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_probe_session_limits",
-        lambda _m, _r, _p: ConcurrentStreamOpenResult.FAILED,
-    )
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        _validate_preview,
-    )
-
-    # When: running startup preflight with both auto-codec probe and preview validation requested
-    outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/low",
-        preview_rtsp_url="rtsp://cam/high",
-        preview_probe_rtsp_url="rtsp://cam/high",
-        preview_audio_enabled=True,
-    )
-
-    # Then: the actual preview stream check still classifies the process-local downgrade
-    assert not isinstance(outcome, PreflightError)
-    assert preview_checks == [("rtsp://cam/low", "rtsp://cam/high", "rtsp://cam/high", True)]
-    assert outcome.concurrent_preview_supported is False
-    assert (
-        outcome.concurrent_preview_downgrade_reason
-        == "concurrent_preview_unsupported_by_startup_preflight"
-    )
-
-
-def test_preflight_downgrades_concurrent_preview_when_three_stream_check_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Preflight should mark concurrent preview unsupported without failing startup."""
-    # Given: motion plus recording works but the three-stream preview check fails
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
-        ),
-        ProbeStreamInfo(
-            url="rtsp://cam/low",
-            video_codec="h264",
-            audio_codec="aac",
-            width=640,
-            height=360,
-            fps=10.0,
-            fps_raw="10/1",
-            probe_ok=True,
-        ),
-    ]
-    preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
-    )
-
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        lambda _m, _r, _p, **_kwargs: ConcurrentStreamOpenResult.SESSION_LIMIT,
-    )
-
-    # When: running startup preflight with concurrent preview requested
-    outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/low",
-        preview_rtsp_url="rtsp://cam/high",
-    )
-
-    # Then: startup succeeds while the process-local preview downgrade is classified
-    assert not isinstance(outcome, PreflightError)
-    assert outcome.concurrent_preview_supported is False
-    assert (
-        outcome.concurrent_preview_downgrade_reason
-        == "concurrent_preview_unsupported_by_startup_preflight"
-    )
-    assert outcome.diagnostics.concurrent_preview_supported is False
-    assert outcome.diagnostics.concurrent_preview_downgrade_reason == (
-        "concurrent_preview_unsupported_by_startup_preflight"
-    )
-
-
-def test_preflight_leaves_concurrent_preview_unclassified_on_generic_three_stream_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Preflight should not downgrade preview concurrency on transient validation failures."""
-    # Given: motion plus recording works but the preview classification has a generic failure
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
-        ),
-        ProbeStreamInfo(
-            url="rtsp://cam/low",
-            video_codec="h264",
-            audio_codec="aac",
-            width=640,
-            height=360,
-            fps=10.0,
-            fps_raw="10/1",
-            probe_ok=True,
-        ),
-    ]
-    preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
-    )
-
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        lambda _m, _r, _p, **_kwargs: ConcurrentStreamOpenResult.FAILED,
-    )
-
-    # When: running startup preflight with concurrent preview requested
-    outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/low",
-        preview_rtsp_url="rtsp://cam/high",
-    )
-
-    # Then: startup succeeds and preview concurrency remains process-local/unclassified
+    # Then: capture is viable, but the missing media cannot prove preview or a camera limit.
     assert not isinstance(outcome, PreflightError)
     assert outcome.concurrent_preview_supported is None
-    assert outcome.concurrent_preview_downgrade_reason is None
-    assert outcome.diagnostics.concurrent_preview_supported is None
-    assert outcome.diagnostics.concurrent_preview_downgrade_reason is None
+    assert outcome.diagnostics.validated_sessions == 1
+    assert outcome.diagnostics.session_limit is None
 
 
-def test_preflight_skips_three_stream_check_when_preview_not_requested(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("status", "error", "ok"),
+    [
+        ("supported", None, True),
+        ("failed", "timeout", False),
+        ("session_limit", "connection_failed", False),
+    ],
+)
+def test_failed_required_capture_evidence_cannot_trigger_session_limit_defaults(
+    tmp_path: Path, status: str, error: str | None, ok: bool
 ) -> None:
-    """Preflight should not run preview capability checks unless explicitly requested."""
-    # Given: a viable RTSP camera where preview concurrency was not requested
-    streams = [
-        ProbeStreamInfo(
-            url="rtsp://cam/high",
-            video_codec="h264",
-            audio_codec="aac",
-            width=1920,
-            height=1080,
-            fps=20.0,
-            fps_raw="20/1",
-            probe_ok=True,
+    # Given: capture negotiation succeeds, but a required input has no decoded frames
+    # or the reported capacity status lacks a matching per-input refusal.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            f"if command == 'inspect_overlap': inspection = dict(kind='overlap', status={status!r},"
+            f"roles=[dict(role=r['role'],ok={ok!r},error_code={error!r},frames_decoded=0,"
+            "video_packets=3) for r in request['roles']])"
         ),
-    ]
+    )
     preflight = RTSPStartupPreflight(
-        rtsp_connect_timeout_s=2.0,
-        rtsp_io_timeout_s=2.0,
-        discovery=_FakeDiscovery(streams),
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
     )
 
-    def _validate_profile(_profile: RecordingProfile) -> RecordingValidationResult:
-        return RecordingValidationResult(ok=True)
-
-    def _unexpected_preview_check(
-        _motion_url: str,
-        _recording_url: str,
-        _preview_url: str,
-        **_kwargs: object,
-    ) -> ConcurrentStreamOpenResult:
-        raise AssertionError("three-stream preview check should not run")
-
-    monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
-    monkeypatch.setattr(
-        preflight,
-        "_validate_concurrent_preview_session_limits",
-        _unexpected_preview_check,
-    )
-
-    # When: running startup preflight without a preview input URL
+    # When: the source checks its required motion and recording inputs.
     outcome = preflight.run(
-        camera_name="garage",
-        primary_rtsp_url="rtsp://cam/high",
-        detect_rtsp_url="rtsp://cam/high",
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
     )
 
-    # Then: preview capability remains unclassified for this startup run
+    # Then: startup retries validation instead of discarding the negotiated recording profile.
+    assert isinstance(outcome, PreflightError)
+    assert outcome.stage == "session_validation"
+    assert outcome.diagnostics is not None
+    assert outcome.diagnostics.session_limit is None
+    assert outcome.diagnostics.validated_sessions == 0
+    assert outcome.diagnostics.selected_recording_profile == "mp4:v=copy:a=copy"
+
+
+def test_capacity_denial_for_required_independent_capture_retains_evidence(tmp_path: Path) -> None:
+    # Given: a one-session H.264 camera and a configuration that needs independent inputs.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':"
+            " inspection = dict(kind='metadata', video_codec='h264', audio_codec='aac', width=1280, height=720)\n"
+            "if command == 'inspect_overlap' and len(request['roles']) > 1: error = 'session_limit'"
+        ),
+    )
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+    )
+
+    # When: capture is checked without a shared native helper.
+    outcome = preflight.run(
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
+    )
+
+    # Then: the source receives the refusal and discovery evidence to avoid an unsafe retry.
+    assert isinstance(outcome, PreflightError)
+    assert outcome.stage == "session_limit"
+    assert outcome.diagnostics is not None
+    assert outcome.diagnostics.session_limit == 1
+    assert outcome.diagnostics.probes[0].audio_codec == "aac"
+
+
+def test_wallclock_writer_keeps_separate_input_while_preview_shares_motion(tmp_path: Path) -> None:
+    # Given: a native H.264 camera whose stream clock requires a wall-clock recording input.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':"
+            " inspection = dict(kind='metadata',video_codec='h264',audio_codec='aac',width=1280,height=720)\n"
+            "if command == 'inspect_recording':\n"
+            "    pathlib.Path(request['output_path']).write_bytes(b'media')\n"
+            "    jitter = 0 if request['timestamp_mode'] == 'wallclock' else 8\n"
+            "    inspection = dict(kind='recording',finalized=True,video_packets=5,audio_packets=3,"
+            "output_bytes=5,signals=dict(non_monotonic_dts=jitter))"
+        ),
+    )
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+    )
+    url = "rtsp://camera/live"
+
+    # When: all three consumers select the same URL and run on a sharing-capable source.
+    outcome = preflight.run(
+        camera_name="test",
+        primary_rtsp_url=url,
+        detect_rtsp_url=url,
+        preview_rtsp_url=url,
+        shared_media=True,
+        shared_preview=True,
+        preview_audio_enabled=True,
+    )
+
+    # Then: the preview joins motion while the writer keeps its independent demux clock.
+    assert not isinstance(outcome, PreflightError)
+    assert outcome.recording_profile.timestamp_mode == "wallclock"
+    assert outcome.concurrent_preview_supported is True
+    overlap = [
+        r["roles"] for r in inspection_requests(tmp_path) if r["command"] == "inspect_overlap"
+    ]
+    assert [[role["role"] for role in roles] for roles in overlap] == [
+        ["motion", "recording"],
+        ["motion", "recording"],
+    ]
+    assert overlap[-1][0]["audio_mode"] == "copy"
+
+
+def test_no_preview_request_validates_only_capture(tmp_path: Path) -> None:
+    # Given: preview during recording was not requested.
+    helper = inspection_helper(tmp_path)
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+    )
+
+    # When: the source runs its startup checks.
+    outcome = preflight.run(
+        camera_name="test",
+        primary_rtsp_url="rtsp://camera/live",
+        detect_rtsp_url="rtsp://camera/live",
+    )
+
+    # Then: no preview role was tested and the policy remains unclassified.
     assert not isinstance(outcome, PreflightError)
     assert outcome.concurrent_preview_supported is None
-    assert outcome.diagnostics.concurrent_preview_supported is None
-    assert outcome.diagnostics.selected_preview_url is None
+    overlap = [
+        r["roles"] for r in inspection_requests(tmp_path) if r["command"] == "inspect_overlap"
+    ]
+    assert [[role["role"] for role in roles] for roles in overlap] == [["motion", "recording"]]
 
 
 def test_preflight_returns_negotiation_error_for_unusable_audio(
@@ -649,7 +471,11 @@ def test_preflight_discovers_stream2_candidate_from_stream1_url(
         return RecordingValidationResult(ok=True)
 
     monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
+    monkeypatch.setattr(
+        preflight,
+        "_validate_concurrent_stream_opens",
+        lambda _roles: ConcurrentStreamOpenResult.SUPPORTED,
+    )
 
     # When: running startup preflight with only stream1 configured
     outcome = preflight.run(
@@ -708,7 +534,11 @@ def test_preflight_enables_wallclock_timestamps_when_baseline_is_unstable(
         )
 
     monkeypatch.setattr(preflight, "_validate_recording_profile", _validate_profile)
-    monkeypatch.setattr(preflight, "_validate_session_limits", lambda _m, _r: True)
+    monkeypatch.setattr(
+        preflight,
+        "_validate_concurrent_stream_opens",
+        lambda _roles: ConcurrentStreamOpenResult.SUPPORTED,
+    )
 
     # When: running startup preflight
     outcome = preflight.run(
@@ -745,10 +575,12 @@ def test_native_trials_and_overlap_preserve_independent_roles(tmp_path: Path) ->
     requests = inspection_requests(tmp_path)
     overlap = [request for request in requests if request["command"] == "inspect_overlap"]
     assert [len(request["roles"]) for request in overlap] == [2, 3, 3]
+    assert all(request["duration_s"] == request["overlap_s"] == 1.0 for request in overlap)
     assert overlap[1]["roles"][2]["kind"] == "metadata"
     assert overlap[2]["roles"][2]["audio_mode"] == "copy"
     for request in requests:
         if request["command"] == "inspect_recording":
+            assert request["duration_s"] == 2.0
             assert not Path(request["output_path"]).exists()
 
 

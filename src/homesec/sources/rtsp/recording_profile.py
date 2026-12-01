@@ -45,6 +45,18 @@ class RecordingProfile(BaseModel):
         return base
 
 
+def can_share_recording(
+    profile: RecordingProfile, video_codec: str | None, audio_codec: str | None
+) -> bool:
+    """The shared camera input supports this subset of negotiated recording profiles."""
+    return (
+        video_codec == "h264"
+        and profile.timestamp_mode == "stream"
+        and profile.audio_mode in ("copy", "none")
+        and (profile.audio_mode == "none" or audio_codec in ("aac", "ac3"))
+    )
+
+
 def is_mp4_audio_copy_compatible(audio_codec: str | None) -> bool:
     if audio_codec is None:
         return False

@@ -7,7 +7,9 @@ import sys
 from pathlib import Path
 
 
-def inspection_helper(tmp_path: Path, *, behavior: str = "", ready_version: int = 1) -> Path:
+def inspection_helper(
+    tmp_path: Path, *, behavior: str = "", ready_version: int = 1, capture_version: int | None = 1
+) -> Path:
     helper = tmp_path / "inspection-helper"
     helper.write_text(
         f"#!{sys.executable}\n"
@@ -19,6 +21,9 @@ def inspection_helper(tmp_path: Path, *, behavior: str = "", ready_version: int 
         "    with log.open('a') as handle: handle.write(json.dumps(request) + '\\n')\n"
         "    command = request['command']\n"
         "    if command == 'stop': break\n"
+        "    if request.get('report_capture_protocol'):\n"
+        f"        print(json.dumps(dict(request_id=request['request_id'],ok=True,capture_protocol_version={capture_version!r})),flush=True)\n"
+        "        continue\n"
         "    error = None\n"
         "    inspection = None\n"
         + "\n".join("    " + line for line in behavior.splitlines())
@@ -41,6 +46,14 @@ def inspection_helper(tmp_path: Path, *, behavior: str = "", ready_version: int 
     return helper
 
 
-def inspection_requests(tmp_path: Path) -> list[dict[str, object]]:
+def inspection_requests(
+    tmp_path: Path, *, include_handshake: bool = False
+) -> list[dict[str, object]]:
+    """Return operation requests, optionally including the camera-free version handshake."""
     path = tmp_path / "inspection-requests.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    requests = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [
+        request
+        for request in requests
+        if include_handshake or not request.get("report_capture_protocol")
+    ]

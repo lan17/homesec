@@ -620,6 +620,14 @@ Implementation leads: [src/homesec/sources/rtsp/live_publisher.py](../src/homese
 | Concurrent preview is available | S | — |
 | Camera session capacity prevents preview | S | — |
 
+Ticket 192 adds a [camera reader-limit regression](../tests/homesec/rtsp/test_shared_session_camera.py).
+The test runs the RTSP source and native helper against MediaMTX on loopback.
+It verifies that motion-triggered recording and WebRTC publisher startup and
+teardown keep the same camera readers, then decodes the finalized MP4. Separate
+full-application Chromium runs received H.264 and Opus on the one- and two-input
+configurations with talk discovery disabled. An HLS run verified that recording
+could reclaim a connection from an already playing preview. [Media evidence](shared-rust-media.md#inspection-compatibility-evidence).
+
 ### Preview resources have bounded lifetimes
 
 Implementation leads: [native/webrtc/src/engine.rs](../native/webrtc/src/engine.rs). Existing admission-cap/negotiation-timeout coverage: `malformed_offers_and_negotiation_timeout_release_admission_capacity` in [native media delivery tests](../native/webrtc/tests/media_delivery.rs), inspected but not executed during this correction.
