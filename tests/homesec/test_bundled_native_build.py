@@ -403,9 +403,10 @@ if args[0] == 'install':
         "CC": str(compiler),
         "PATH": f"{tools}:{os.environ['PATH']}",
         "CARGO": str(tools / "cargo"),
+        "FFMPEG_JOBS": "3",
         "BUILD_CALLS": str(calls),
     }
-    command = [sys.executable, str(script), "--jobs", "3", "--", sys.executable, "-c", "pass"]
+    command = [sys.executable, str(script), "--", sys.executable, "-c", "pass"]
 
     # When: Two developers/check targets request the same build simultaneously.
     processes = [
