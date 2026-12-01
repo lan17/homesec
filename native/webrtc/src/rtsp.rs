@@ -349,7 +349,7 @@ pub(crate) fn profile_level_id(parameters: &VideoParameters) -> Result<u32> {
     Ok(profile)
 }
 
-fn validate_level(
+pub(crate) fn validate_level(
     profile: u32,
     dimensions: (u32, u32),
     frame_rate: Option<(u32, u32)>,

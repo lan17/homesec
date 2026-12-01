@@ -36,6 +36,29 @@ from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 
 logger = logging.getLogger(__name__)
 
+# Helper overrides can return arbitrary text. Log only known, actionable startup reasons.
+_PREVIEW_FAILURE_CODES = {
+    "authentication_failed",
+    "camera_session_budget_exceeded",
+    "media_queue_overflow",
+    "media_timestamp_invalid",
+    "preview_decoder_unavailable",
+    "preview_encoder_unavailable",
+    "preview_shape_invalid",
+    "preview_timestamp_invalid",
+    "rtsp_connection_failed",
+    "rtsp_keyframe_timeout",
+    "rtsp_stream_ended",
+    "rtsp_timeout",
+    "rtsp_timestamp_invalid",
+    "session_limit",
+    "source_timeout",
+    "unsupported_codec",
+    "unsupported_frame_reordering",
+    "unsupported_preview_audio_codec",
+    "unsupported_preview_codec",
+}
+
 
 @runtime_checkable
 class WebRTCPreviewPublisher(Protocol):
@@ -59,6 +82,12 @@ class _HelperMessage(HelperMessage):
     media_port: int | None = Field(default=None, ge=1, le=65535)
     native_preview: bool = False
     isolated_preview: bool = False
+
+    @property
+    def failure_reason(self) -> str:
+        if self.error_code is not None and self.error_code in _PREVIEW_FAILURE_CODES:
+            return self.error_code
+        return "preview_media_unavailable"
 
 
 class _PreviewSettings(BaseModel):
@@ -202,6 +231,7 @@ class RustWebRTCLivePublisher:
                 )
                 self._media_start_at = time.monotonic()
             helper: _PreviewHelper | None = None
+            failure_reason: str | None = None
             try:
                 if not self._reap_detaching():
                     raise HelperError("Previous preview input has not stopped")
@@ -265,7 +295,9 @@ class RustWebRTCLivePublisher:
                     except HelperError:
                         response = _HelperMessage(ok=False)
                     if not response.ok and self._can_isolate(helper):
-                        response = self._restart_isolated(helper, generation)
+                        response = self._restart_isolated(
+                            helper, generation, response.failure_reason
+                        )
                 elif self._config.video_codec == "copy" and not (
                     self._config.audio_enabled and self._audio_available
                 ):
@@ -276,6 +308,7 @@ class RustWebRTCLivePublisher:
                 else:
                     raise HelperError("Preview helper lacks native media support")
                 if not response.ok:
+                    failure_reason = response.failure_reason
                     raise HelperError("Preview media startup failed")
                 with self._lock:
                     if self._helper is not helper or generation != self._generation:
@@ -315,6 +348,7 @@ class RustWebRTCLivePublisher:
                         "camera_name": self._camera_name,
                         "event_type": "preview_start_failed",
                         "error_type": type(exc).__name__,
+                        "reason": failure_reason,
                     },
                 )
                 if isinstance(exc, _PreviewBudgetExceeded):
@@ -524,7 +558,9 @@ class RustWebRTCLivePublisher:
             if self._can_isolate(helper):
                 try:
                     with self._startup_lock:
-                        response = self._restart_isolated(helper, generation)
+                        response = self._restart_isolated(
+                            helper, generation, response.failure_reason
+                        )
                 except HelperError:
                     response = _HelperMessage(ok=False)
                 if response.ok:
@@ -616,7 +652,9 @@ class RustWebRTCLivePublisher:
                 and not self._isolated_input
             )
 
-    def _restart_isolated(self, helper: _PreviewHelper, generation: int) -> _HelperMessage:
+    def _restart_isolated(
+        self, helper: _PreviewHelper, generation: int, reason: str
+    ) -> _HelperMessage:
         with self._lock:
             if (
                 not self._can_isolate(helper)
@@ -644,7 +682,11 @@ class RustWebRTCLivePublisher:
             self._media_start_at = time.monotonic()
         logger.info(
             "Retrying preview with a separate native input",
-            extra={"camera_name": self._camera_name, "event_type": "preview_backend_fallback"},
+            extra={
+                "camera_name": self._camera_name,
+                "event_type": "preview_backend_fallback",
+                "reason": reason,
+            },
         )
         try:
             return self._start_media(helper)

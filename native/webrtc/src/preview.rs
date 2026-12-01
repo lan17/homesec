@@ -230,10 +230,13 @@ impl VideoTranscoder {
                 return Err("preview_parameters_changed");
             }
             None => {
+                // A camera may omit timing information from its SPS. Use a
+                // nominal encoder rate while preserving the actual packet PTS.
                 let frame_rate = self
                     .decoder
                     .frame_rate()
-                    .filter(|rate| rate.numerator() > 0 && rate.denominator() > 0);
+                    .filter(|rate| rate.numerator() > 0 && rate.denominator() > 0)
+                    .unwrap_or(Rational(25, 1));
                 self.encoding = Some(VideoEncoding::new(shape, frame_rate, self.hls.as_ref())?);
             }
             _ => {}
@@ -283,11 +286,7 @@ impl VideoTranscoder {
 }
 
 impl VideoEncoding {
-    fn new(
-        shape: VideoShape,
-        rate: Option<Rational>,
-        hls: Option<&HlsVideoOptions>,
-    ) -> Result<Self> {
+    fn new(shape: VideoShape, rate: Rational, hls: Option<&HlsVideoOptions>) -> Result<Self> {
         let mut graph = filter::Graph::new();
         // SAFETY: This private graph is not configured or shared yet.
         unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
@@ -319,19 +318,67 @@ impl VideoEncoding {
             .descriptor()
             .ok_or("preview_prepare_failed")?
             .name();
+        let mut output = shape;
+        let mut filters = format!("format=pix_fmts={name}");
+        if hls.is_none() {
+            (output.width, output.height) = preview_dimensions(shape.width, shape.height, rate)?;
+            if (output.width, output.height) != (shape.width, shape.height) {
+                filters = format!("scale={}:{},{filters}", output.width, output.height);
+                // Match the scale filter's pixel aspect ratio after even-pixel rounding.
+                output.aspect = shape.aspect
+                    * Rational(
+                        (shape.width * output.height) as i32,
+                        (shape.height * output.width) as i32,
+                    );
+            }
+        }
         graph
             .output("in", 0)
             .and_then(|parser| parser.input("out", 0))
-            .and_then(|parser| parser.parse(&format!("format=pix_fmts={name}")))
+            .and_then(|parser| parser.parse(&filters))
             .map_err(|_| "preview_prepare_failed")?;
         graph.validate().map_err(|_| "preview_prepare_failed")?;
-        let encoder = H264Encoder::new(shape, rate, pixel_format, hls)?;
+        let encoder = H264Encoder::new(output, rate, pixel_format, hls)?;
         Ok(Self {
             shape,
             graph,
             encoder,
         })
     }
+}
+
+/// Keep every camera timestamp. Fit the spatial resolution to the WebRTC
+/// receiver's level-3.1 frame size and macroblocks-per-second limits instead.
+fn preview_dimensions(width: u32, height: u32, frame_rate: Rational) -> Result<(u32, u32)> {
+    let rate = Some((
+        frame_rate.denominator() as u32,
+        frame_rate.numerator() as u32,
+    ));
+    let fits = |size| crate::rtsp::validate_level(0x42e01f, size, rate).is_ok();
+    if fits((width, height)) {
+        return Ok((width, height));
+    }
+
+    // Find the largest even size with the source proportions that fits the profile.
+    let long_side = width.max(height);
+    let dimensions = |pairs: u32| {
+        let scale = |side: u32| 2 * (side * pairs / long_side).max(1);
+        (scale(width), scale(height))
+    };
+    let mut lower = 0;
+    let mut upper = long_side / 2;
+    while lower + 1 < upper {
+        let mid = (lower + upper) / 2;
+        if fits(dimensions(mid)) {
+            lower = mid;
+        } else {
+            upper = mid;
+        }
+    }
+    if lower == 0 {
+        return Err("unsupported_codec");
+    }
+    Ok(dimensions(lower))
 }
 
 /// Keep encoder selection and keyframe policy in this private adapter.
@@ -346,7 +393,7 @@ struct H264Encoder {
 impl H264Encoder {
     fn new(
         shape: VideoShape,
-        rate: Option<Rational>,
+        rate: Rational,
         pixel_format: format::Pixel,
         hls: Option<&HlsVideoOptions>,
     ) -> Result<Self> {
@@ -366,10 +413,7 @@ impl H264Encoder {
         encoder.set_color_primaries(shape.color_primaries);
         encoder.set_color_transfer_characteristic(shape.color_transfer);
         encoder.set_time_base(VIDEO_CLOCK);
-        // Some camera SPS omit timing information. A nominal rate keeps x264
-        // from treating the 90kHz timestamp clock as the frame rate; actual
-        // frame spacing and IDR decisions still use the source presentation PTS.
-        encoder.set_frame_rate(Some(rate.unwrap_or(Rational(25, 1))));
+        encoder.set_frame_rate(Some(rate));
         encoder.set_max_b_frames(0);
         encoder.set_threading(codec::threading::Config::count(1));
         let mut options = ffmpeg::Dictionary::new();
@@ -883,6 +927,68 @@ mod tests {
         packet.set_dts(Some(timestamp));
         packet.set_duration(160);
         packet
+    }
+
+    #[test]
+    fn hd_preview_scales_to_a_decodable_profile_while_preserving_frame_timestamps() {
+        for (width, height, rate, expected_size) in [
+            (1920, 1080, 30, (1280, 720)),
+            (2560, 1920, 15, (1104, 828)),
+            (1080, 1920, 30, (720, 1280)),
+            (1920, 1088, 30, (1274, 720)),
+            (1280, 720, 60, (896, 504)),
+            (1280, 720, 30, (1280, 720)),
+        ] {
+            // Given: Decoded camera frames at the indicated size and rate.
+            let (parameters, clock, _) = packets(ffmpeg::media::Type::Video);
+            let mut transcoder = VideoTranscoder::new(parameters, clock).unwrap();
+            transcoder.decoder.set_frame_rate(Some(Rational(rate, 1)));
+
+            // When: The WebRTC filter graph and encoder prepare these frames.
+            let mut encoded = Vec::new();
+            let pts = [450_000, 450_000 + 90_000 / i64::from(rate)];
+            for timestamp in pts {
+                let mut source = frame::Video::new(format::Pixel::YUV420P, width, height);
+                for plane in 0..source.planes() {
+                    source.data_mut(plane).fill(128);
+                }
+                source.set_pts(Some(timestamp));
+                transcoder.process(&source, &mut encoded).unwrap();
+            }
+
+            // Then: The SDP profile check accepts the real SPS, and decoded
+            // pixels preserve the display aspect and original camera timestamps.
+            let nals = annex_nals(&encoded[0].data);
+            let sps = nals.iter().find(|nal| nal[0] & 31 == 7).unwrap();
+            let pps = nals.iter().find(|nal| nal[0] & 31 == 8).unwrap();
+            let parameters = retina::codec::h264::parameters_from_sps_and_pps(
+                sps,
+                pps,
+                retina::codec::h26x::Framing::AnnexB,
+            )
+            .unwrap();
+            assert!(crate::rtsp::profile_level_id(&parameters).is_ok());
+            let decoder = ffmpeg::decoder::find(codec::Id::H264).unwrap();
+            let mut decoder = codec::Context::new_with_codec(decoder)
+                .decoder()
+                .video()
+                .unwrap();
+            assert_eq!(encoded.len(), pts.len());
+            for (frame, timestamp) in encoded.iter().zip(pts) {
+                assert_eq!(frame.timestamp, timestamp);
+                decoder
+                    .send_packet(&ffmpeg::Packet::copy(&frame.data))
+                    .unwrap();
+                let mut decoded = frame::Video::empty();
+                decoder.receive_frame(&mut decoded).unwrap();
+                assert_eq!((decoded.width(), decoded.height()), expected_size);
+                assert_eq!(
+                    ratio_or(decoded.aspect_ratio(), Rational(1, 1))
+                        * Rational(decoded.width() as i32, decoded.height() as i32),
+                    Rational(width as i32, height as i32),
+                );
+            }
+        }
     }
 
     #[test]
