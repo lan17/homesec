@@ -162,6 +162,8 @@ pub struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_active: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_finished: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_finalized: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,

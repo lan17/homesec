@@ -1366,6 +1366,20 @@ class RTSPSource(ThreadedClipSource):
     def _note_hwaccel_failure(self) -> None:
         self._hwaccel_failed = True
 
+    def _retry_recovery_cleanup(self, inspection: InspectionGroup) -> bool:
+        # Admission can ask from another consumer while stop or recovery owns the inspection.
+        if not self._recovery_inspection_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._recovery_inspection is inspection:
+                inspection.close()
+                self._recovery_inspection = None
+            return True
+        except InspectionFailure:
+            return False
+        finally:
+            self._recovery_inspection_lock.release()
+
     def _probe_stream_info(
         self,
         rtsp_url: str,
@@ -1399,7 +1413,13 @@ class RTSPSource(ThreadedClipSource):
             ).probe(camera_key=self.camera_name, candidate_urls=[rtsp_url])
         finally:
             with self._recovery_inspection_lock:
-                inspection.close()
+                try:
+                    inspection.close()
+                except InspectionFailure:
+                    self._session_admission.retain_until_detached(
+                        inspection, lambda: self._retry_recovery_cleanup(inspection)
+                    )
+                    raise
                 self._session_admission.release(inspection)
                 self._recovery_inspection = None
         if isinstance(result, CameraProbeResult):

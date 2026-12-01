@@ -52,7 +52,7 @@ trace = Path(__file__).with_suffix('.calls')
 if trace.exists() and mode in (
     'reject_start', 'finish_failure', 'exit_on_status', 'lost_stop_reply',
     'missing_stop_ownership', 'lost_start_and_stop_replies', 'unretirable',
-    'publish_then_exit', 'publish_during_teardown', 'shared_input_limit',
+    'publish_then_exit', 'publish_during_teardown', 'shared_input_limit', 'shared_partial',
 ):
     mode = 'normal'
 recordings = {}
@@ -135,7 +135,10 @@ for line in sys.stdin:
                 emit({'request_id': pending, 'ok': False, 'error_code': 'cancelled'})
                 pending = None
     elif command == 'start_recording':
-        if mode == 'shared_input_limit':
+        if mode == 'shared_partial' and not trace.with_suffix('.warmed').exists():
+            Path(request['output_path'] + '.partial').write_bytes(b'unpublished')
+            reply.update(ok=False, error_code='rtsp_keyframe_timeout')
+        elif mode == 'shared_input_limit':
             reply.update(ok=False, error_code='camera_session_budget_exceeded')
         elif mode == 'reject_start' or trace.with_suffix('.reject-recording').exists():
             reply.update(ok=False, error_code='rtsp_keyframe_timeout')
@@ -167,6 +170,13 @@ for line in sys.stdin:
     elif command == 'stop_recording':
         if mode in ('lost_start_and_stop_replies', 'lost_stop_reply', 'unretirable'):
             continue
+        if mode in ('failed_retiring_reader', 'lost_failed_receipt'):
+            recordings.pop(request['recording_id'], None)
+            if mode == 'lost_failed_receipt':
+                continue
+            emit(dict(reply, ok=False, error_code='recording_finalize_failed',
+                      recording_active=True, recording_finished=True, recording_finalized=False))
+            continue
         if mode == 'missing_stop_ownership':
             emit({'request_id': request['request_id'], 'ok': False, 'error_code': 'recording_failed'})
             continue
@@ -190,6 +200,10 @@ for line in sys.stdin:
             reply['recording_finalized'] = True
         reply['recording_active'] = mode in ('retiring_reader', 'other_finalized_receipt')
     elif command == 'recording_status':
+        if mode in ('failed_retiring_reader', 'lost_failed_receipt') and request['recording_id'] not in recordings:
+            emit(dict(reply, recording_active=not trace.with_suffix('.detached').exists(),
+                      recording_finished=True, recording_finalized=False))
+            continue
         if mode == 'exit_on_status':
             sys.exit(2)
         if mode == 'exit_after_finalized_status':
@@ -336,10 +350,10 @@ def motion(
     )
 
 
-def start_motion(client: _MotionHelper) -> None:
+def start_motion(client: _MotionHelper, *, url: str = "rtsp://camera/main") -> None:
     assert client.request(
         "start",
-        rtsp_url="rtsp://camera/main",
+        rtsp_url=url,
         motion_config=_MotionSettings(
             pixel_threshold=47,
             min_changed_pct=30.0,
@@ -1571,6 +1585,88 @@ def test_finalized_writer_hands_off_before_releasing_its_camera_slot(
         else:
             helper.with_suffix(".detached").touch()
         assert admission.acquire(next_motion, role="motion", shared_url=url)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_failed_writer_keeps_other_consumers_alive_and_its_reader_counted(
+    tmp_path: Path, lost_reply: bool
+) -> None:
+    # Given: A writer and motion own two different readers in the same native helper.
+    helper = helper_script(
+        tmp_path, "lost_failed_receipt" if lost_reply else "failed_retiring_reader"
+    )
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    admission = CameraSessionAdmission()
+    recording = recorder(session, helper, admission)
+    motion_url = "rtsp://camera/sub"
+    url = profile().input_url
+    admission.configure(
+        limit=2,
+        validated_sessions=2,
+        motion_shared_url=motion_url,
+        recording_shared_url=url,
+        stop_preview=lambda: None,
+    )
+    assert admission.acquire(object(), role="motion", shared_url=motion_url)
+    client = session.motion_client(lambda _: None)
+    start_motion(client, url=motion_url)
+    output = tmp_path / "failed.mp4"
+    try:
+        handle = recording.start(output, tmp_path / "failed.log")
+        assert handle is not None and handle.pid == client.process.pid
+        # When: The writer fails to publish and its last reader is still closing.
+        assert not recording.stop(handle, output)
+        assert not output.exists()
+        assert output.with_name(output.name + ".partial").is_file()
+        assert client.request("discard_frame", wait_timeout_s=0.1).frame_available
+        assert not admission.acquire(object(), role="recording", shared_url=url)
+        # Then: Motion survives the failed writer and its old slot becomes available after detach.
+        helper.with_suffix(".detached").touch()
+        assert admission.acquire(object(), role="recording", shared_url=url)
+        os.kill(client.process.pid, 0)
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+def test_failed_shared_partial_uses_compatible_recording_at_next_fresh_path(
+    tmp_path: Path, slots: int
+) -> None:
+    # Given: The shared reader misses its first keyframe and leaves an unpublished partial.
+    helper = helper_script(tmp_path, "shared_partial")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    admission = CameraSessionAdmission()
+    recording = recorder(session, helper, admission)
+    url = profile().input_url
+    admission.configure(
+        limit=slots,
+        validated_sessions=slots,
+        motion_shared_url=url,
+        recording_shared_url=url,
+        stop_preview=lambda: None,
+    )
+    assert admission.acquire(object(), role="motion", shared_url=url)
+    first = tmp_path / "first.mp4"
+    try:
+        assert recording.start(first, tmp_path / "first.log") is None
+        original_pid = requests(helper)[0]["pid"]
+        # When: Policy retries at a new path, with or without a spare independent reader.
+        fresh = tmp_path / "fresh.mp4"
+        handle = recording.start(fresh, tmp_path / "fresh.log")
+        if slots == 1:
+            assert handle is None and recording.failure_reason == "camera_session_budget_exceeded"
+            helper.with_suffix(".warmed").touch()
+            handle = recording.start(fresh, tmp_path / "fresh.log")
+            assert handle is not None and handle.pid == original_pid
+        else:
+            assert handle is not None and handle.pid != original_pid
+        # Then: The available recorder finalizes while the first partial remains untouched.
+        assert recording.stop(handle, fresh)
+        assert first.with_name(first.name + ".partial").read_bytes() == b"unpublished"
+        assert not first.exists()
+        assert fresh.is_file()
     finally:
         session.shutdown()
 

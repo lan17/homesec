@@ -575,10 +575,12 @@ def test_native_trials_and_overlap_preserve_independent_roles(tmp_path: Path) ->
     requests = inspection_requests(tmp_path)
     overlap = [request for request in requests if request["command"] == "inspect_overlap"]
     assert [len(request["roles"]) for request in overlap] == [2, 3, 3]
+    assert all(request["duration_s"] == request["overlap_s"] == 1.0 for request in overlap)
     assert overlap[1]["roles"][2]["kind"] == "metadata"
     assert overlap[2]["roles"][2]["audio_mode"] == "copy"
     for request in requests:
         if request["command"] == "inspect_recording":
+            assert request["duration_s"] == 2.0
             assert not Path(request["output_path"]).exists()
 
 

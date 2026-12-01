@@ -149,7 +149,7 @@ class CameraSessionAdmission:
         return True
 
     def retain_until_detached(self, owner: object, detached: Callable[[], bool]) -> None:
-        """Transfer a published clip's claim to its still-closing physical input."""
+        """Keep counting a retiring input until its owner confirms cleanup."""
         with self._lock:
             if self._owners.pop(owner, None) is not None:
                 self._retiring[owner] = detached
@@ -157,8 +157,7 @@ class CameraSessionAdmission:
     def _reap_retiring(self) -> None:
         with self._lock:
             retiring = tuple(self._retiring.items())
-        # Each status query has a bounded deadline. Other consumers can release
-        # their own inputs while a slow helper answers.
+        # Run bounded owner cleanup outside the lock so other inputs can be released.
         for owner, detached in retiring:
             if detached():
                 with self._lock:
@@ -167,3 +166,4 @@ class CameraSessionAdmission:
     def release(self, owner: object) -> None:
         with self._lock:
             self._owners.pop(owner, None)
+            self._retiring.pop(owner, None)

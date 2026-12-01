@@ -139,6 +139,7 @@ class _SharedReply(_HelperMessage):
     observation: MotionObservation | None = None
     frame_available: bool = False
     recording_active: bool | None = None
+    recording_finished: bool = False
     recording_finalized: bool = False
     recording_clock_selection: bool = False
 
@@ -525,7 +526,15 @@ class NativeRecorder:
                 return handle
             if self._stop_event.is_set():
                 return None
-            if not retryable or self._output_exists(output_file):
+            if not retryable:
+                return None
+            if self._output_exists(output_file):
+                # A failed writer may have reserved this path. Try the compatible
+                # reader on the next fresh path without overwriting the partial.
+                self._shared_failed = self.failure_reason not in (
+                    "camera_session_budget_exceeded",
+                    "recording_path_exists",
+                )
                 return None
             logger.info(
                 "Using separate native recording input",
@@ -609,7 +618,7 @@ class NativeRecorder:
             self.failure_reason = "recording_worker_unavailable"
         # A lost or cancelled startup reply may still have allocated a writer.
         closed, finalized, _ = self._request_stop(handle, timeout_s=2.0)
-        if not closed and not finalized:
+        if closed is None:
             self._uncertain[handle.recording_id] = handle
             self._resolve_uncertain()
             return None, False
@@ -617,42 +626,46 @@ class NativeRecorder:
         if finalized:
             self.failure_reason = None
             return handle, False
-        return None, True
+        # Without admission evidence, never open another reader alongside a still-closing one.
+        return None, closed or self._admission is not None
 
     @staticmethod
     def _request_stop(
         handle: _NativeRecordingHandle, *, timeout_s: float
-    ) -> tuple[bool, bool, str | None]:
+    ) -> tuple[bool | None, bool, str | None]:
+        # None means writer ownership is unresolved. False means the writer has
+        # finished but its physical input is still retiring.
+        response = None
+        unconfirmed = "recording_worker_unavailable"
         try:
-            response = handle.helper.request(
-                "stop_recording",
-                recording_id=handle.recording_id,
-                report_finalized=True,
-                timeout_s=timeout_s,
-            )
-        except HelperTimeoutError:
-            # A lost stop reply can hide a completed file. Status carries the
-            # same recording-specific receipt without starting a second stop.
             try:
+                response = handle.helper.request(
+                    "stop_recording",
+                    recording_id=handle.recording_id,
+                    report_finalized=True,
+                    timeout_s=timeout_s,
+                )
+            except HelperTimeoutError:
+                # A lost stop reply or delayed reader can hide a finished (even failed) writer.
+                unconfirmed = "recording_stop_timeout"
                 response = handle.status(timeout_s=0.5)
-            except HelperError:
-                return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
-            if not response.recording_finalized and response.recording_active is not False:
-                return handle.helper.process.poll() is not None, False, "recording_stop_timeout"
         except HelperError:
-            return handle.helper.process.poll() is not None, False, "recording_worker_unavailable"
-        if response.recording_id != handle.recording_id:
-            return False, False, "recording_owner_unconfirmed"
-        closed = response.recording_active is False
-        finalized = (
-            response.ok and response.recording_finalized and response.recording_active is not None
-        )
-        reason = (
-            None
-            if finalized
-            else _recording_reason(response.error_code, "recording_finalize_failed")
-        )
-        return closed, finalized, reason
+            pass
+        if response is not None:
+            if response.recording_id != handle.recording_id:
+                return None, False, "recording_owner_unconfirmed"
+            finalized = response.ok and response.recording_finalized
+            if response.recording_active is False or (
+                response.recording_active is True and (response.recording_finished or finalized)
+            ):
+                reason = (
+                    None
+                    if finalized
+                    else _recording_reason(response.error_code, "recording_finalize_failed")
+                )
+                return response.recording_active is False, finalized, reason
+            unconfirmed = _recording_reason(response.error_code, unconfirmed)
+        return True if handle.helper.process.poll() is not None else None, False, unconfirmed
 
     def _settle(
         self, handle: _NativeRecordingHandle, finalized: bool, *, input_closed: bool = True
@@ -693,7 +706,7 @@ class NativeRecorder:
         if handle.finalized is not None:
             return handle.finalized
         closed, finalized, self.failure_reason = self._request_stop(handle, timeout_s=5.0)
-        if closed or finalized:
+        if closed is not None:
             self._settle(handle, finalized, input_closed=closed)
         else:
             handle.exit_code = 1

@@ -640,14 +640,16 @@ class RTSPStartupPreflight:
         inspection = self._inspection
         if inspection is None:
             raise InspectionFailure("helper_failure")
+        trial_duration = max(2.0, self._session_overlap_s + 0.5)
         try:
             evidence = inspection.request(
                 "inspect_overlap",
-                timeout_s=self._command_timeout_s
-                + len(roles) * max(2.0, self._session_overlap_s + 0.5),
+                timeout_s=self._command_timeout_s + len(roles) * trial_duration,
                 roles=roles,
                 overlap_s=self._session_overlap_s,
-                duration_s=max(2.0, self._session_overlap_s + 0.5),
+                duration_s=trial_duration
+                if any(role.kind == "recording" for role in roles)
+                else self._session_overlap_s,
             )
             if not isinstance(evidence, OverlapEvidence):
                 raise InspectionFailure("helper_failure")

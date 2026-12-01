@@ -579,6 +579,7 @@ impl SharedRuntime {
                     }
                 } else {
                     let completed = self.completed.iter().find(|(id, _)| id == &recording_id);
+                    reply.recording_finished = Some(completed.is_some());
                     reply.recording_active = Some(self.retiring_inputs.contains_key(&recording_id));
                     reply.recording_id = Some(recording_id);
                     reply.recording_finalized =
@@ -597,6 +598,7 @@ impl SharedRuntime {
                     reply.recording_active = state.as_ref().map(|state| {
                         !state.finished || self.retiring_inputs.contains_key(&recording_id)
                     });
+                    reply.recording_finished = state.as_ref().map(|s| s.finished);
                     reply.recording_finalized = Some(state.as_ref().is_some_and(|s| s.finalized));
                     if let Some(code) = failure_code(&recording.failure) {
                         Err(code)
@@ -605,6 +607,7 @@ impl SharedRuntime {
                     }
                 } else {
                     let completed = self.completed.iter().find(|(id, _)| id == &recording_id);
+                    reply.recording_finished = Some(completed.is_some());
                     reply.recording_active = Some(self.retiring_inputs.contains_key(&recording_id));
                     reply.recording_finalized =
                         Some(completed.is_some_and(|(_, finalized)| *finalized));
@@ -924,6 +927,7 @@ impl SharedRuntime {
                 };
                 reply.recording_id = Some(id.clone());
                 reply.recording_active = Some(input_retiring);
+                reply.recording_finished = Some(true);
                 reply.recording_finalized = Some(state.finalized);
                 self.replies.push(reply);
                 remove.push(id.clone());
@@ -2410,14 +2414,20 @@ mod tests {
 
     #[test]
     fn recording_receipt_distinguishes_published_output_from_reader_retirement() {
-        for early in [false, true] {
-            // Given: The writer published the file, but its last camera reader is still closing.
+        for (early, published) in [(false, true), (true, true), (false, false), (true, false)] {
+            // Given: The writer has finished, but its last camera reader is still closing.
             let (_poll, mut runtime) = runtime();
             active_test_recording(&mut runtime);
             {
                 let mut state = runtime.recordings["active"].state.lock().unwrap();
                 state.finished = true;
-                state.finalized = true;
+                state.finalized = published;
+                if !published {
+                    fail(
+                        &runtime.recordings["active"].failure,
+                        "recording_finalize_failed",
+                    );
+                }
             }
             let (release, wait) = mpsc::channel();
             runtime.retiring_inputs.insert(
@@ -2453,15 +2463,16 @@ mod tests {
                 .poll()
                 .into_iter()
                 .find(|reply| reply.request_id == "stop");
-            assert_eq!(stop.is_some(), early);
+            assert_eq!(stop.is_some(), early && published);
             if let Some(ref reply) = stop {
-                assert!(reply.ok);
+                assert_eq!(reply.ok, published);
                 assert_eq!(reply.recording_active, Some(true));
             }
             let pending = status(&mut runtime);
             assert_eq!(pending.recording_id.as_deref(), Some("active"));
             assert_eq!(pending.recording_active, Some(true));
-            assert_eq!(pending.recording_finalized, Some(true));
+            assert_eq!(pending.recording_finished, Some(true));
+            assert_eq!(pending.recording_finalized, Some(published));
 
             // Then: Both callers receive the same finalization and status confirms eventual closure.
             release.send(()).unwrap();
@@ -2478,17 +2489,19 @@ mod tests {
                 let closed = status(&mut runtime);
                 if closed.recording_active == Some(false) {
                     assert!(closed.ok);
-                    assert_eq!(closed.recording_finalized, Some(true));
+                    assert_eq!(closed.recording_finished, Some(true));
+                    assert_eq!(closed.recording_finalized, Some(published));
                     break;
                 }
                 assert!(Instant::now() < deadline);
                 thread::yield_now();
             }
             let stop = stop.unwrap();
-            assert!(stop.ok);
+            assert_eq!(stop.ok, published);
             assert_eq!(stop.recording_id.as_deref(), Some("active"));
-            assert_eq!(stop.recording_finalized, Some(true));
-            assert_eq!(stop.recording_active, Some(early));
+            assert_eq!(stop.recording_finished, Some(true));
+            assert_eq!(stop.recording_finalized, Some(published));
+            assert_eq!(stop.recording_active, Some(early && published));
         }
     }
 

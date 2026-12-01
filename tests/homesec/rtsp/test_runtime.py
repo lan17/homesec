@@ -2161,9 +2161,9 @@ def test_recording_survives_short_stall(tmp_path: Path) -> None:
     assert pipeline.frames_read == 2
 
 
-@pytest.mark.parametrize("stop_after_failure", [False, True])
+@pytest.mark.parametrize("next_action", ["recovery", "stop", "recording"])
 def test_recovery_cleanup_failure_preserves_capture_and_retries_owned_inspection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after_failure: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, next_action: str
 ) -> None:
     # Given: A healthy recorder on fallback and a transient failure closing a real metadata helper.
     helper = inspection_helper(tmp_path)
@@ -2189,13 +2189,13 @@ def test_recovery_cleanup_failure_preserves_capture_and_retries_owned_inspection
     close = InspectionGroup.close
     attempts: list[InspectionGroup] = []
 
-    def fail_first_close(inspection: InspectionGroup) -> None:
+    def fail_initial_closes(inspection: InspectionGroup) -> None:
         attempts.append(inspection)
-        if len(attempts) == 1:
+        if len(attempts) <= 2:
             raise InspectionFailure("cleanup_failed")
         close(inspection)
 
-    monkeypatch.setattr(InspectionGroup, "close", fail_first_close)
+    monkeypatch.setattr(InspectionGroup, "close", fail_initial_closes)
     source.start_recording()
     source._activate_detect_fallback(0)
     try:
@@ -2206,12 +2206,16 @@ def test_recovery_cleanup_failure_preserves_capture_and_retries_owned_inspection
         assert [r["command"] for r in inspection_requests(tmp_path)] == ["inspect_metadata"]
         assert recorder.started and not recorder.stopped
 
-        # Then: Stop or the next scheduled recovery reaps the same inspector before reuse.
-        if stop_after_failure:
+        # Then: Demand from recording can reap the inspector immediately, as can stop or recovery.
+        if next_action == "recording":
+            claimant = object()
+            assert source._session_admission.acquire(claimant, role="recording")
+            source._session_admission.release(claimant)
+        elif next_action == "stop":
             source.stop()
         else:
             assert source._maybe_recover_detect_stream(60)
-        assert attempts[0] is attempts[1]
+        assert attempts[0] is attempts[1] is attempts[2]
         assert source._session_admission.acquire(object(), role="inspection")
         assert not recorder.stopped
     finally:
