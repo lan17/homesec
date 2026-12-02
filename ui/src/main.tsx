@@ -7,6 +7,7 @@ import { QueryProvider } from './app/providers/QueryProvider'
 import { ThemeProvider } from './app/providers/ThemeProvider'
 import './styles/global.css'
 import './styles/tokens.css'
+import './styles/brutalist.css'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

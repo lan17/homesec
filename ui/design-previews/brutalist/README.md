@@ -3,9 +3,11 @@
 Approved visual direction for the HomeSec live-camera screen: dark-only
 surfaces, heavy typography, square borders, and signal-red accents.
 
-This is an isolated, interactive **design preview**, not an integration into
-the running HomeSec application. The existing application routes, camera
-protocols, authentication, and backend behavior are unchanged.
+This folder preserves the isolated, interactive **design preview** that was
+approved before integration. The same dark-only visual direction is now applied
+to the actual application through `ui/src/styles/brutalist.css`, the shared
+tokens, and the application shell. Production continues to use the real
+camera/API components, not the sample data in this folder.
 
 ## Run locally
 
