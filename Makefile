@@ -113,7 +113,7 @@ dev-setup:
 	$(MAKE) ui-build
 	@echo "Developer setup complete. WebRTC helper: $(WEBRTC_RELEASE_DIR)/homesec-webrtc"
 
-run:
+run: ui-build
 	@echo "Running database migrations..."
 	@$(UV_RUN) alembic -c alembic.ini upgrade head
 	PATH="$(WEBRTC_RELEASE_DIR):$$PATH" $(UV_RUN) python -m homesec.cli run --config $(HOMESEC_CONFIG) --log_level $(HOMESEC_LOG_LEVEL)

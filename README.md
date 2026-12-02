@@ -169,6 +169,30 @@ If you are contributing or running from source:
 
 ## Configuration
 
+### Building and serving the UI
+
+HomeSec serves the production UI from `ui/dist` by default (or the configured
+`server.ui_dist_dir` / `HOMESEC_SERVER_UI_DIST_DIR`). The application uses the
+dark-only brutalist operator-console design; `ui/design-previews/` is reference
+material and is not the application's entry point.
+
+- **Docker Compose from this checkout:** `docker compose up -d --build` builds
+  the checked-out source, including `pnpm build` in the UI image stage. The
+  HomeSec service uses `pull_policy: build` so startup does not replace this
+  branch with an older published `leva/homesec:latest` image.
+- **`make run`:** builds the current UI before applying migrations and starting
+  HomeSec. Run `make ui-install` first if UI dependencies are not installed.
+- **Direct CLI / source installation:** run `make ui-install ui-build` from the
+  repository root before `homesec run --config config.yaml`. A bare CLI start
+  serves the already-built assets; it does not rebuild frontend source.
+- **Existing prebuilt images or installations:** restarting an old image does
+  not pick up this change. Check out the branch containing it and rebuild, or
+  install a future release/image containing the integrated UI.
+
+The UI remains dark even if a browser previously saved a light-mode preference.
+Camera preview, talkback, events, configuration, and API authentication continue
+to use their existing implementations.
+
 Configuration is YAML-based and validated against core and plugin models. Reference secrets through environment-variable names (`*_env`) rather than putting credentials in YAML. The examples below are fragments to merge into a complete configuration.
 
 ### Configuration Examples

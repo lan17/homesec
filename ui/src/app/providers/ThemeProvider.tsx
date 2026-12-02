@@ -1,39 +1,26 @@
 import type { PropsWithChildren } from 'react'
-import { useEffect, useMemo, useState } from 'react'
-import { ThemeContext, type Theme, type ThemeContextValue } from './theme-context'
+import { useEffect } from 'react'
+import { ThemeContext, type ThemeContextValue } from './theme-context'
 
 const THEME_STORAGE_KEY = 'homesec.ui.theme'
 
-function resolveInitialTheme(): Theme {
-  if (typeof window === 'undefined') {
-    return 'dark'
-  }
-
-  const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY)
-  if (storedTheme === 'light' || storedTheme === 'dark') {
-    return storedTheme
-  }
-
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+// Retain the context contract for existing consumers, but never select light mode.
+const DARK_THEME: ThemeContextValue = {
+  theme: 'dark',
+  setTheme: () => {},
+  toggleTheme: () => {},
 }
 
 export function ThemeProvider({ children }: PropsWithChildren) {
-  const [theme, setTheme] = useState<Theme>(resolveInitialTheme)
-
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    document.documentElement.style.colorScheme = theme
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme)
-  }, [theme])
+    document.documentElement.dataset.theme = 'dark'
+    document.documentElement.style.colorScheme = 'dark'
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, 'dark')
+    } catch {
+      // Storage can be unavailable in private browsing; the UI stays dark.
+    }
+  }, [])
 
-  const value = useMemo<ThemeContextValue>(
-    () => ({
-      theme,
-      setTheme,
-      toggleTheme: () => setTheme((currentTheme) => (currentTheme === 'dark' ? 'light' : 'dark')),
-    }),
-    [theme],
-  )
-
-  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
+  return <ThemeContext.Provider value={DARK_THEME}>{children}</ThemeContext.Provider>
 }

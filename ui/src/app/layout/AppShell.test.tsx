@@ -59,6 +59,20 @@ describe('AppShell navigation', () => {
     useCamerasQueryMock.mockReset()
   })
 
+  it('uses the dark operator console without offering a light-mode switch', () => {
+    // Given: The application shell is mounted
+    renderShell('/live')
+
+    // When: The user sees the navigation and theme indicator
+    const darkIndicator = screen.getByText('Dark mode')
+
+    // Then: The shared production shell is dark-only, not the sample preview
+    expect(darkIndicator.tagName).toBe('SPAN')
+    expect(screen.queryByRole('button', { name: /light|dark/i })).toBeNull()
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(screen.queryByText(/sample camera data/i)).toBeNull()
+  })
+
   it('renders homeowner-first desktop navigation with System available', () => {
     // Given: App shell is mounted on the live route
     renderShell('/live')
