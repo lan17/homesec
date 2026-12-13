@@ -70,6 +70,7 @@ pub enum Operation {
     },
     StartRecording {
         recording_id: String,
+        completion_camera: Option<String>,
         rtsp_url: String,
         output_path: String,
         audio_mode: RecordingAudioMode,
@@ -168,6 +169,8 @@ pub struct Reply {
     pub recording_finished: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_finalized: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_completion: Option<crate::completion::Completion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from homesec.models.config import RetentionConfig
+from homesec.recordings import RecordingRoots
 from homesec.repository import ClipRepository
 from homesec.retention.pruner import LocalRetentionPruner
 
@@ -15,6 +16,7 @@ def build_local_retention_pruner(
     *,
     repository: ClipRepository,
     retention: RetentionConfig,
+    recordings: RecordingRoots | None = None,
 ) -> LocalRetentionPruner:
     """Construct LocalRetentionPruner from runtime state.
 
@@ -27,6 +29,7 @@ def build_local_retention_pruner(
     )
     return LocalRetentionPruner(
         repository=repository,
+        recordings=recordings,
         local_clip_dirs=[],
         max_local_size_bytes=retention.max_local_size_bytes,
     )

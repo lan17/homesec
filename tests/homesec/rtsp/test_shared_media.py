@@ -19,6 +19,7 @@ import pytest
 from homesec.models.clip import Clip
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.models.preview import PreviewAnswer, PreviewOffer
+from homesec.recordings import RecordingRoots
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
@@ -56,6 +57,7 @@ if trace.exists() and mode in (
 ):
     mode = 'normal'
 recordings = {}
+completions = {}
 completed_recordings = set()
 pending_recordings = set()
 peers = {}
@@ -66,10 +68,13 @@ motion_id = None
 motion_reads = 0
 
 def emit(value):
+    if value.get('recording_finalized') and mode != 'missing_completion':
+        value['recording_completion'] = completions.get(value['recording_id'])
     print(json.dumps(value), flush=True)
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
+      'recording_completion_version': None if mode == 'legacy_completion' else 1,
       'capture_protocol_version': None if mode == 'old_capture_protocol' else 1,
       'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
       'isolated_preview': mode != 'legacy_isolation'})
@@ -159,6 +164,15 @@ for line in sys.stdin:
             )
             path.with_name(path.name + '.partial').write_bytes(data)
             recordings[request['recording_id']] = path
+            completions[request['recording_id']] = {
+                'version': 1, 'source_backend': 'rtsp',
+                'identity': {
+                    'completion_id': request['recording_id'],
+                    'camera_name': request['completion_camera'],
+                    'clip_id': 'other' if mode == 'wrong_completion' else path.stem,
+                },
+                'start_us': 1700000000123456, 'end_us': 1700000001211111, 'duration_us': 1087655,
+            }
             reply['recording_active'] = True
             if mode == 'pending_recording_start' or (
                 mode == 'pending_recording_rotation' and len(recordings) > 1
@@ -323,6 +337,7 @@ def recorder(
     session: SharedMediaSession, helper: Path, admission: CameraSessionAdmission | None = None
 ) -> NativeRecorder:
     result = NativeRecorder(
+        camera_name="front",
         session=session,
         admission=admission,
         helper_path=str(helper),
@@ -877,6 +892,16 @@ def test_source_hands_off_only_finalized_native_files(
             }
         if clips:
             assert clips[0].local_path == final_files[0]
+            assert clips[0].camera_name == "front"
+            assert clips[0].clip_id == final_files[0].stem
+            assert clips[0].start_ts.isoformat() == "2023-11-14T22:13:20.123456+00:00"
+            assert clips[0].end_ts.isoformat() == "2023-11-14T22:13:21.211111+00:00"
+            assert clips[0].duration_s == 1.087655
+            assert str(clips[0].completion_id) == next(
+                entry["request"]["recording_id"]
+                for entry in requests(helper)
+                if entry["request"]["command"] == "start_recording"
+            )
         assert (
             len(
                 {
@@ -945,7 +970,14 @@ def test_source_keeps_native_finalization_receipt_after_helper_exit(tmp_path: Pa
     helper = helper_script(tmp_path, "exit_after_finalized_status", finalized_fixture=fixture)
     source = _source_with_compatible_recording(helper, tmp_path / "recordings")
     clips: list[Clip] = []
-    source.register_callback(clips.append)
+    roots = RecordingRoots([source.recording_root()])
+    scanned: list[Path] = []
+
+    def delayed_callback(clip: Clip) -> None:
+        scanned.extend(path for batch in roots.batches() for path in batch)
+        clips.append(clip)
+
+    source.register_callback(delayed_callback)
 
     try:
         # When: The helper acknowledges finalization and exits before another request.
@@ -956,6 +988,8 @@ def test_source_keeps_native_finalization_receipt_after_helper_exit(tmp_path: Pa
         assert commands(helper) == ["start_recording", "recording_status"]
         assert len(clips) == 1
         assert clips[0].local_path.read_bytes() == fixture.read_bytes()
+        assert not scanned
+        assert [path for batch in roots.batches() for path in batch] == [clips[0].local_path]
     finally:
         source.cleanup()
     assert len(clips) == 1
@@ -1009,6 +1043,7 @@ def test_cancelled_rotation_detaches_only_the_pending_writer(tmp_path: Path) -> 
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     stop = Event()
     recording = NativeRecorder(
+        camera_name="front",
         session=session,
         helper_path=str(helper),
         connect_timeout_s=2.0,
@@ -1136,9 +1171,31 @@ def test_compatible_profiles_use_separate_native_recording(
         session.shutdown()
 
 
-def test_mismatched_helper_refuses_writer_without_opening_any_camera(tmp_path: Path) -> None:
-    # Given: A configured helper predates the camera reader retirement protocol.
-    helper = helper_script(tmp_path, "old_capture_protocol")
+@pytest.mark.parametrize("mode", ["missing_completion", "wrong_completion"])
+def test_unverified_native_receipt_never_emits_a_clip(tmp_path: Path, mode: str) -> None:
+    # Given: The worker publishes a file but cannot prove its completion identity.
+    helper = helper_script(tmp_path, mode)
+    source = _source_with_compatible_recording(helper, tmp_path / "recordings")
+    clips: list[Clip] = []
+    source.register_callback(clips.append)
+    try:
+        # When: The worker acknowledges stop without giving a matching completion.
+        source.start_recording()
+        source.stop_recording()
+
+        # Then: Leave the file for recovery. Do not synthesize a clip from the path.
+        assert clips == []
+        assert len(list((tmp_path / "recordings").glob("*.mp4"))) == 1
+    finally:
+        source.cleanup()
+
+
+@pytest.mark.parametrize("mode", ["legacy_completion", "old_capture_protocol"])
+def test_mismatched_helper_refuses_writer_without_opening_any_camera(
+    tmp_path: Path, mode: str
+) -> None:
+    # Given: A configured helper predates reader retirement or recording completion.
+    helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     recording = recorder(session, helper)
     try:
@@ -1156,7 +1213,11 @@ def test_wallclock_profile_refuses_an_older_recording_worker(tmp_path: Path) -> 
     # Given: A wall-clock profile and a helper that can only use stream timestamps.
     helper = helper_script(tmp_path, "legacy_clock")
     recorder = NativeRecorder(
-        session=None, helper_path=str(helper), connect_timeout_s=2.0, io_timeout_s=3.0
+        camera_name="front",
+        session=None,
+        helper_path=str(helper),
+        connect_timeout_s=2.0,
+        io_timeout_s=3.0,
     )
     selected = profile().model_copy(update={"timestamp_mode": "wallclock"})
     recorder.configure_profile(selected, video_codec="h264", audio_codec="aac")

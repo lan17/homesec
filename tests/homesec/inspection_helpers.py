@@ -8,12 +8,57 @@ from pathlib import Path
 
 
 def inspection_helper(
-    tmp_path: Path, *, behavior: str = "", ready_version: int = 1, capture_version: int | None = 1
+    tmp_path: Path,
+    *,
+    behavior: str = "",
+    ready_version: int = 1,
+    capture_version: int | None = 1,
+    completion_version: int | None = 1,
+    capabilities: dict[str, object] | None = None,
 ) -> Path:
+    baseline = {
+        "kind": "capabilities",
+        "library_version": "8.1.3",
+        "build_id": "ffmpeg-8.1.3-0123456789abcdef0123",
+        "decoders": [
+            "h264",
+            "hevc",
+            "libdav1d",
+            "aac",
+            "aac_latm",
+            "pcm_alaw",
+            "pcm_mulaw",
+            "opus",
+            "ac3",
+            "eac3",
+            "alac",
+            "mp2",
+            "mp3",
+        ],
+        "encoders": ["aac", "libx264", "libopus", "h264_videotoolbox"],
+        "parsers": ["h264", "hevc", "aac", "av1"],
+        "demuxers": ["mov", "rtsp"],
+        "muxers": ["mp4", "mpegts", "hls"],
+        "filters": [
+            "buffer",
+            "buffersink",
+            "fps",
+            "scale",
+            "format",
+            "abuffer",
+            "abuffersink",
+            "aresample",
+            "anull",
+            "aformat",
+        ],
+        "hwaccels": ["videotoolbox"],
+        **(capabilities or {}),
+    }
     helper = tmp_path / "inspection-helper"
     helper.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, signal, sys, time\n"
+        f"baseline = {baseline!r}\n"
         f"log = pathlib.Path({str(tmp_path / 'inspection-requests.jsonl')!r})\n"
         f"print(json.dumps(dict(event='ready', ok=True, inspection_version={ready_version})), flush=True)\n"
         "for line in sys.stdin:\n"
@@ -22,7 +67,8 @@ def inspection_helper(
         "    command = request['command']\n"
         "    if command == 'stop': break\n"
         "    if request.get('report_capture_protocol'):\n"
-        f"        print(json.dumps(dict(request_id=request['request_id'],ok=True,capture_protocol_version={capture_version!r})),flush=True)\n"
+        "        print(json.dumps(dict(request_id=request['request_id'],ok=True,inspection=baseline,"
+        f"capture_protocol_version={capture_version!r},recording_completion_version={completion_version!r})),flush=True)\n"
         "        continue\n"
         "    error = None\n"
         "    inspection = None\n"
@@ -39,7 +85,7 @@ def inspection_helper(
         "        elif command == 'inspect_decode':\n"
         "            inspection = dict(kind='decode',frames_decoded=5,backend=request['backend'])\n"
         "        elif command == 'inspect_capabilities':\n"
-        "            inspection = dict(kind='capabilities',library_version='8.0',build_id='test',decoders=['h264','hevc','aac','aac_latm','pcm_alaw','pcm_mulaw','opus','ac3','eac3','alac','mp2','mp3'],encoders=['aac','libx264','libopus','h264_videotoolbox'],parsers=['h264','hevc','aac'],muxers=['mp4'],filters=['aresample'],hwaccels=['videotoolbox'],device=dict(backend=request.get('backend','software'),compiled=True,available=True))\n"
+        "            inspection = dict(baseline,device=dict(backend=request.get('backend','software'),compiled=True,available=True))\n"
         "    print(json.dumps(dict(request_id=request['request_id'],ok=error is None,error_code=error,inspection=inspection)),flush=True)\n"
     )
     helper.chmod(0o700)

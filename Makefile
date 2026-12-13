@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
-.PHONY: help up down docker-build docker-push dev-setup run db test coverage typecheck lint lock-check check rust-check rust-clip-check rust-build db-migrate db-migration publish ui-% fake-camera
+.PHONY: help up down docker-build docker-test-media docker-push dev-setup run db test coverage typecheck lint lock-check check rust-check rust-clip-check rust-build db-migrate db-migration publish ui-% fake-camera
 
 help:
 	@echo "Targets:"
@@ -10,6 +10,7 @@ help:
 	@echo "    make up            Start HomeSec + Postgres"
 	@echo "    make down          Stop all services"
 	@echo "    make docker-build  Build Docker image"
+	@echo "    make docker-test-media  Verify packaged capture and playback without media CLIs"
 	@echo "    make docker-push   Push to DockerHub"
 	@echo ""
 	@echo "  Local dev:"
@@ -65,7 +66,10 @@ down:
 docker-build:
 	docker build -t $(DOCKER_IMAGE):$(DOCKER_TAG) .
 
-docker-push: docker-build
+docker-test-media:
+	docker build --target test-media .
+
+docker-push: docker-build docker-test-media
 	@if [ -z "$(DOCKERHUB_USER)" ]; then \
 		echo "Error: DOCKERHUB_USER not set. Run: export DOCKERHUB_USER=yourusername"; \
 		exit 1; \
@@ -83,7 +87,7 @@ DEV_SETUP_NATIVE_ENV = jobs="$(FFMPEG_JOBS)"; \
 	export FFMPEG_JOBS="$$jobs" CARGO_BUILD_JOBS="$${CARGO_BUILD_JOBS:-$$jobs}";
 
 dev-setup:
-	@for tool in uv node ffmpeg ffprobe clang pkg-config make cmake; do \
+	@for tool in uv node clang pkg-config make cmake; do \
 		if ! command -v "$$tool" >/dev/null 2>&1; then \
 			echo "Missing $$tool. See docs/webrtc-preview.md for developer prerequisites."; \
 			exit 1; \

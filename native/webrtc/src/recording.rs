@@ -12,6 +12,7 @@ use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
 use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
 use h264_reader::rbsp::BitRead;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const COMPLETION_KEY: &CStr = c"org.homesec.completion";
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
 const IO_BUFFER_BYTES: usize = 32 * 1024;
 const MAX_STREAM_DTS_REGRESSION_MS: i64 = 50;
@@ -352,6 +354,7 @@ impl Mp4Recorder {
         // preserves both track clocks, including nonzero camera A/V offsets.
         let mut options = ffmpeg::Dictionary::new();
         options.set("movie_timescale", &movie_timescale.to_string());
+        options.set("movflags", "use_metadata_tags");
         output
             .write_header_with(options)
             .map_err(|_| "recording_header_failed")?;
@@ -502,6 +505,26 @@ impl Mp4Recorder {
             return Err("recording_write_failed");
         }
         Ok(WriteOutcome::Written)
+    }
+
+    /// The non-fragmented muxer emits these tags in moov during write_trailer.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn set_completion(&mut self, value: &str) -> Result<()> {
+        let value = CString::new(value).map_err(|_| "recording_completion_invalid")?;
+        // SAFETY: The writer exclusively owns this dictionary. av_dict_set
+        // copies the key and value and updates the muxer's own dictionary slot.
+        let result = unsafe {
+            ffmpeg::ffi::av_dict_set(
+                &raw mut (*self.output.as_mut_ptr()).metadata,
+                COMPLETION_KEY.as_ptr(),
+                value.as_ptr(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err("recording_finalize_failed");
+        }
+        Ok(())
     }
 
     /// Consume the writer to make finalization explicit and impossible twice.
@@ -1007,6 +1030,8 @@ mod tests {
     enum FinalizationFault {
         Seek,
         Flush,
+        #[cfg(unix)]
+        Sync,
     }
 
     struct FailedFinalization {
@@ -1075,12 +1100,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_trailer_seek_or_writer_flush_cannot_report_a_completed_clip() {
-        // Given: Real H.264 and a writer which refuses a trailer seek or final flush.
+    fn failed_trailer_seek_writer_flush_or_file_sync_cannot_report_a_completed_clip() {
+        // Given: Real H.264 and a writer which refuses a trailer seek, flush or file sync.
         ffmpeg::init().unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
-        for fault in [FinalizationFault::Seek, FinalizationFault::Flush] {
+        for fault in [
+            FinalizationFault::Seek,
+            FinalizationFault::Flush,
+            #[cfg(unix)]
+            FinalizationFault::Sync,
+        ] {
             let mut input = format::input(&path).unwrap();
             let stream = input.stream(0).unwrap();
             let video = StreamConfig::copy(stream.parameters(), stream.time_base()).unwrap();
@@ -1089,6 +1119,12 @@ mod tests {
                 fault,
             };
             let mut recorder = Mp4Recorder::from_writer(writer, video, None).unwrap();
+            #[cfg(unix)]
+            if matches!(fault, FinalizationFault::Sync) {
+                // A socket is a real descriptor on which fsync always fails.
+                let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+                recorder.file = Some(File::from(std::os::fd::OwnedFd::from(socket)));
+            }
             let (_, first) = input.packets().next().unwrap();
             // When: A keyframe reaches the writer and the actual MP4 muxer finalizes it.
             assert_eq!(
@@ -1102,7 +1138,8 @@ mod tests {
                 }),
                 Ok(WriteOutcome::Written)
             );
-            // Then: The caller cannot publish a completed clip after either failure.
+            recorder.set_completion("test trailer metadata").unwrap();
+            // Then: A metadata-bearing trailer still cannot authorize publication after a failure.
             assert_eq!(recorder.finish(), Err("recording_finalize_failed"));
         }
     }

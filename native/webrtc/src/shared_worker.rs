@@ -4,6 +4,7 @@ use crate::camera_input::{
     CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, MediaReadEnd, Metadata,
     PREVIEW_STARTUP_TIMEOUT,
 };
+use crate::completion::{Completion, Identity};
 use crate::decode::{GrayDecoder, GrayFrame};
 use crate::motion::{MotionConfig, MotionDetector};
 use crate::preview::{AudioTranscoder, VideoTranscoder};
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const PACKETS: usize = 16;
 const MAX_STREAMS: usize = 2;
@@ -141,11 +142,12 @@ struct DetectionResult {
     token: u64,
     reply: Reply,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RecordingState {
     started: bool,
     finished: bool,
     finalized: bool,
+    completion: Option<Completion>,
 }
 struct Recording {
     input: InputKey,
@@ -222,7 +224,7 @@ pub struct SharedRuntime {
     read: Option<PendingMotion>,
     pending_motion_start: Option<(Request, Instant)>,
     recordings: HashMap<String, Recording>,
-    completed: VecDeque<(String, bool)>,
+    completed: VecDeque<(String, RecordingState)>,
     preview: Option<Preview>,
     retired_motion: Option<JoinHandle<()>>,
     retired_preview: Option<JoinHandle<()>>,
@@ -382,7 +384,8 @@ impl SharedRuntime {
         let retiring = self.retiring_inputs.contains_key(recording_id);
         // This branch has no live writer, including when spawning one failed after subscription.
         reply.recording_finished = Some(retiring || completed.is_some());
-        reply.recording_finalized = Some(completed.is_some_and(|(_, finalized)| *finalized));
+        reply.recording_finalized = Some(completed.is_some_and(|(_, state)| state.finalized));
+        reply.recording_completion = completed.and_then(|(_, state)| state.completion.clone());
         reply.recording_active = Some(retiring);
     }
 
@@ -570,6 +573,7 @@ impl SharedRuntime {
             }
             Operation::StartRecording {
                 recording_id,
+                completion_camera,
                 rtsp_url,
                 output_path,
                 audio_mode,
@@ -581,6 +585,7 @@ impl SharedRuntime {
                 let result = self.start_recording(
                     id.clone(),
                     &recording_id,
+                    completion_camera,
                     rtsp_url,
                     output_path,
                     audio_mode,
@@ -635,6 +640,7 @@ impl SharedRuntime {
                     });
                     reply.recording_finished = state.as_ref().map(|s| s.finished);
                     reply.recording_finalized = Some(state.as_ref().is_some_and(|s| s.finalized));
+                    reply.recording_completion = state.and_then(|s| s.completion.clone());
                     if let Some(code) = failure_code(&recording.failure) {
                         Err(code)
                     } else {
@@ -782,6 +788,7 @@ impl SharedRuntime {
         &mut self,
         request: String,
         id: &str,
+        completion_camera: Option<String>,
         url: String,
         output: String,
         audio: RecordingAudioMode,
@@ -811,6 +818,9 @@ impl SharedRuntime {
         {
             return Err("recording_path_invalid");
         }
+        let identity = completion_camera
+            .map(|camera| Identity::new(id, &path, camera))
+            .transpose()?;
         let (mode, dts_policy) = match (clock, repair_small_stream_dts) {
             (RecordingTimestampMode::Wallclock, _) => (InputMode::Wallclock, DtsPolicy::Wallclock),
             (RecordingTimestampMode::Stream, true) => {
@@ -848,6 +858,7 @@ impl SharedRuntime {
                     packets,
                     hub,
                     &path,
+                    identity,
                     audio,
                     dts_policy,
                     startup_deadline,
@@ -862,6 +873,7 @@ impl SharedRuntime {
                 if let Ok(mut state) = thread_state.lock() {
                     state.finished = true;
                     state.finalized = outcome.is_ok();
+                    state.completion = outcome.ok().flatten();
                 }
                 let _ = waker.wake();
             })
@@ -968,6 +980,7 @@ impl SharedRuntime {
                 reply.recording_active = Some(input_retiring);
                 reply.recording_finished = Some(true);
                 reply.recording_finalized = Some(state.finalized);
+                reply.recording_completion = state.completion.clone();
                 self.replies.push(reply);
                 remove.push(id.clone());
             } else if state.finished
@@ -982,9 +995,13 @@ impl SharedRuntime {
         }
         for id in remove {
             if let Some(mut recording) = self.recordings.remove(&id) {
-                let finalized = recording.state.lock().is_ok_and(|state| state.finalized);
+                let state = recording
+                    .state
+                    .lock()
+                    .map(|state| state.clone())
+                    .unwrap_or_default();
                 self.unsubscribe(&recording.input, &id);
-                self.completed.push_back((id.clone(), finalized));
+                self.completed.push_back((id.clone(), state));
                 // A retiring reader still needs its publication receipt. Expire the
                 // oldest detached writer when trimming the bounded replay history.
                 if self.completed.len() > 32
@@ -1285,6 +1302,7 @@ fn record(
     packets: mpsc::Receiver<Packet>,
     hub: Arc<Mutex<Hub>>,
     path: &Path,
+    identity: Option<Identity>,
     audio: RecordingAudioMode,
     dts_policy: DtsPolicy,
     startup_deadline: Instant,
@@ -1292,7 +1310,7 @@ fn record(
     failure: &Failure,
     stop: &AtomicBool,
     waker: &Waker,
-) -> Result<()> {
+) -> Result<Option<Completion>> {
     if path.symlink_metadata().is_ok() {
         return Err("recording_path_invalid");
     }
@@ -1334,6 +1352,7 @@ fn record(
     let mut epoch = None;
     let mut audio_started = false;
     let mut count = 0_u64;
+    let mut capture_start = None;
     loop {
         if let Some(code) = failure_code(failure) {
             return Err(code);
@@ -1417,6 +1436,7 @@ fn record(
         }
         audio_started |= packet.track == Track::Audio;
         if count == 0 {
+            capture_start = Some((SystemTime::now(), Instant::now()));
             // Python stops the previous clip after this acknowledgement.
             // Header allocation is not enough: a validated IDR must already
             // be recorded, so rotation cannot introduce a wait-for-keyframe gap.
@@ -1428,17 +1448,37 @@ fn record(
             return Err("recording_packet_budget_exceeded");
         }
     }
+    let completion = match (identity, capture_start) {
+        (Some(identity), Some((start, clock))) => Some(identity.finish(start, clock.elapsed())?),
+        _ => None,
+    };
     if let Some(converter) = &mut converter {
         converter.finish(&mut |packet| write_audio(&mut writer, packet))?;
         if !converted_audio {
             return Err("recording_audio_unavailable");
         }
     }
+    if let Some(completion) = &completion {
+        writer.set_completion(&completion.encode()?)?;
+    }
     writer.finish()?;
     if let Some(code) = failure_code(failure) {
         return Err(code);
     }
-    publish_recording(&partial, path)
+    publish_recording(&partial, path)?;
+    if completion.is_some() {
+        sync_publication(path)?;
+    }
+    Ok(completion)
+}
+
+// A sync failure cannot roll back a visible final MP4. A scanner can
+// recover it, but the live owner cannot confirm durable publication.
+fn sync_publication(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or("recording_path_invalid")?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| "recording_publish_uncertain")
 }
 
 fn publish_recording(partial: &Path, path: &Path) -> Result<()> {
@@ -1855,6 +1895,30 @@ mod tests {
         assert_eq!(std::fs::read_link(output).unwrap(), other);
         assert_eq!(std::fs::read(partial).unwrap(), b"complete clip");
         assert!(!other.exists());
+    }
+
+    #[test]
+    fn unavailable_directory_after_publication_leaves_visible_file_for_recovery() {
+        // Given: The MP4 was atomically published, then the directory became inaccessible.
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("recordings");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&parent).unwrap();
+        let partial = parent.join("clip.mp4.partial");
+        let output = parent.join("clip.mp4");
+        std::fs::write(&partial, b"complete clip").unwrap();
+        publish_recording(&partial, &output).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+
+        // When: The native worker attempts to confirm publication durability.
+        let result = sync_publication(&output);
+
+        // Then: It cannot acknowledge success or remove the surviving final file.
+        assert_eq!(result, Err("recording_publish_uncertain"));
+        assert_eq!(
+            std::fs::read(moved.join("clip.mp4")).unwrap(),
+            b"complete clip"
+        );
     }
 
     fn attach(hub: &mut Hub, id: &str, audio: bool) -> (mpsc::Receiver<Packet>, Failure) {
@@ -2571,7 +2635,14 @@ mod tests {
             // Given: No writer remains. A failed spawn can leave a reader with no completion record.
             let (_poll, mut runtime) = runtime();
             if let Some(finalized) = published {
-                runtime.completed.push_back(("clip".into(), finalized));
+                runtime.completed.push_back((
+                    "clip".into(),
+                    RecordingState {
+                        finished: true,
+                        finalized,
+                        ..RecordingState::default()
+                    },
+                ));
             }
             let release = hold_retiring_input(&mut runtime, "clip");
             // Other completed clips fill and rotate the normal receipt history.

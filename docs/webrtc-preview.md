@@ -184,16 +184,15 @@ replacement invalidates old sessions and cleans up the source-owned helper.
 
 ## Native motion detection
 
-HomeSec prefers Rust motion detection for compatible H.264 CPU inputs when the
-helper is available. Rust calls the bundled FFmpeg decode and filter libraries
+HomeSec shares motion detection on compatible H.264 CPU inputs. Rust calls the bundled FFmpeg decode and filter libraries
 directly, then calls statically linked OpenCV 4.12.0 for Gaussian blur, absolute
 difference, thresholding, and changed-pixel counting. The detector borrows each
 prepared input frame for one call and reuses its owned image buffers.
 It prepares the same 320x240 grayscale frames at 10 fps and uses the existing
 motion settings, including blur normalization and recording sensitivity.
 If startup cannot supply its first frame within the source's existing read or
-readiness deadline, HomeSec detaches native motion and selects compatibility
-motion. Other shared consumers retain their input. This avoids repeated native
+readiness deadline, HomeSec detaches shared motion and starts a separate native
+motion worker. Other shared consumers retain their input. This avoids repeated native
 restarts for cameras with longer keyframe
 intervals. Once native input supplies a frame, missing frames continue through
 the existing source stall and reconnect policy.
@@ -248,8 +247,17 @@ VideoToolbox framework. Compiled adapters and successful device initialization
 do not establish camera decode support; native validation requires frames from
 the requested backend. The [hardware notice](../native/webrtc/HARDWARE-NOTICE.md)
 documents corresponding source and licenses.
-Ticket 196 removes the system FFmpeg executables from the application image and
-verifies the deployed workflows with the executables absent.
+
+The image contains neither `ffmpeg` nor `ffprobe`. The build checks the installed
+helper and clip reader against the library pin. Run `make docker-test-media` to
+repeat the publication check on a local Docker builder. A separate test stage
+uses synthetic loopback cameras with external networking disabled. It checks
+setup, discovery, motion-triggered AAC recording, clip recovery and frame
+preparation for YOLO and the analyzer with no model download,
+WebRTC publisher startup, HLS segments and detection-stream recovery. It also
+traces child processes, including failed launches by absolute path. The camera
+fixture and tracer stay in the test stage. This check uses software media paths
+and does not exercise model inference, a browser or a host GPU.
 
 The bundled FFmpeg license and source/build notice are installed in
 `/usr/share/licenses/homesec-ffmpeg/`. The
@@ -292,8 +300,6 @@ For a source checkout on Linux or macOS, install these developer tools first:
   On macOS, use Xcode Command Line Tools (`xcode-select --install`).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), Node.js 20.19+
   or 22.12+, and pnpm 10.15.1 (the version in `ui/package.json`).
-- FFmpeg, including `ffprobe`, for integration tests that generate or independently
-  verify media. The application runs using the bundled native helper.
 - `pkg-config` so the Rust build can find the privately built libraries.
 - CMake to compile the private OpenCV libraries.
 - Meson and Ninja compile dav1d on both platforms and libdrm/libva on Linux.
@@ -302,12 +308,12 @@ For a source checkout on Linux or macOS, install these developer tools first:
 - Optional NASM on x86 hosts for FFmpeg assembly optimizations. The build disables
   x86 assembly when NASM is unavailable.
 
-On Debian/Ubuntu, install the compiler tools, media test tools, and libraries
+On Debian/Ubuntu, install the compiler tools and libraries
 required by the existing OpenCV dependency:
 
 ```bash
 sudo apt-get update
-sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config ffmpeg nasm \
+sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config nasm \
   libgl1 libglib2.0-0
 ```
 
@@ -320,7 +326,7 @@ The locked build group can supply them with
 On macOS with Xcode Command Line Tools installed:
 
 ```bash
-brew install python cmake ffmpeg pkg-config
+brew install python cmake pkg-config
 ```
 
 `make rust-build` and `make rust-check` download exact
@@ -414,9 +420,19 @@ python3 native/webrtc/build_native.py -- cargo install --path native/webrtc --lo
 ```
 
 This normally installs it in `~/.cargo/bin`. Add that directory to the HomeSec
-service's `PATH`, or configure an absolute helper path. An absent or incompatible
-helper makes WebRTC preview unavailable and selects compatible legacy motion;
-it does not affect the HLS backend.
+service's `PATH`, or configure an absolute WebRTC helper path. HLS uses
+`homesec-webrtc` on `PATH`. RTSP startup and Test Connection require the matching
+helper even with preview disabled. The `ffmpeg` readiness check validates its
+capture and completion protocols, FFmpeg 8.1.3 build ID and compiled media
+capabilities before opening a camera. For `capture_protocol_mismatch` or
+`local_capability_unavailable`, check the configured executable and rebuild from
+the same revision as Python. Then restart HomeSec.
+
+Only development workflows need the system FFmpeg tools. Install `ffmpeg`
+and `ffprobe` for tests that generate or independently verify media
+(`sudo apt-get install ffmpeg` or `brew install ffmpeg`). `make fake-camera`
+also needs MediaMTX. The native test suite keeps a private same-build
+FFmpeg reference executable in the build cache.
 
 ```bash
 make rust-check # Formatting, Clippy, and Rust tests.

@@ -74,7 +74,7 @@ async def test_setup_readiness_and_connection_use_the_same_source_helper(
     assert readiness.name == "ffmpeg"
     assert readiness.passed, readiness.message
     assert "Native inspection ready" in readiness.message
-    assert "8.0" in readiness.message
+    assert "8.1.3" in readiness.message
     assert all(r["command"] in {"inspect_capabilities", "stop"} for r in after_readiness)
     assert response.success, response.message
     assert response.details is not None
@@ -127,12 +127,16 @@ async def test_connection_checks_inputs_selected_by_runtime(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("capture_version", [None, 2])
+@pytest.mark.parametrize(
+    ("capture_version", "completion_version"), [(None, None), (2, 1), (1, None), (1, 2)]
+)
 async def test_connection_reports_capture_version_mismatch_before_probing_camera(
-    tmp_path: Path, capture_version: int | None
+    tmp_path: Path, capture_version: int | None, completion_version: int | None
 ) -> None:
     # Given: The chosen executable starts normally but lacks the required capture contract.
-    helper = inspection_helper(tmp_path, capture_version=capture_version)
+    helper = inspection_helper(
+        tmp_path, capture_version=capture_version, completion_version=completion_version
+    )
     app = _app(PreviewConfig(config={"helper_path": str(helper)}))
     request = ConnectionRequest(
         type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/live"}
@@ -149,6 +153,40 @@ async def test_connection_reports_capture_version_mismatch_before_probing_camera
         "inspect_capabilities",
         "stop",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"library_version": "8.1.2"},
+        {"build_id": "ffmpeg-8.1.2-0123456789abcdef0123"},
+        {"muxers": ["mp4", "mpegts"]},
+        {"demuxers": ["rtsp"]},
+        {"demuxers": ["mov"]},
+        {"encoders": ["aac", "libx264"]},
+        {"filters": ["aresample"]},
+    ],
+)
+async def test_setup_rejects_unmatched_native_build_before_opening_camera(
+    tmp_path: Path, missing: dict[str, object]
+) -> None:
+    # Given: The expected protocol, but a stale build or incomplete media support.
+    helper = inspection_helper(tmp_path, capabilities=missing)
+    app = _app(PreviewConfig(config={"helper_path": str(helper)}))
+    request = ConnectionRequest(
+        type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/live"}
+    )
+
+    # When: Setup checks readiness and tests a proposed stream.
+    readiness = await setup._ffmpeg_check(app)
+    connection = await setup.test_connection(request, app)
+
+    # Then: Both fail locally without any RTSP operation.
+    assert not readiness.passed
+    assert not connection.success
+    assert "local_capability_unavailable" in connection.message
+    assert all(r["command"] == "stop" for r in inspection_requests(tmp_path))
 
 
 @pytest.mark.asyncio

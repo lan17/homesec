@@ -31,6 +31,23 @@ Two additional actual-code characterizations checked validation-only setup throu
 
 [Maintained spec](../openspec/specs/analysis-alerts/spec.md). S rows retain the source/test-attribution limit in the legend.
 
+### Native processing ownership and delivery
+
+The [pipeline tests](../tests/homesec/test_pipeline.py) exercise the stage
+runner against disposable PostgreSQL 16 with fake providers. Duplicate hints
+across two runtime instances produce one handled run, including exhausted
+upload, filter, analysis and notification attempts. A blocked upload thread
+outlives the shutdown grace period under a renewed claim. Queued uploads
+recheck ownership and file identity after a deletion or replacement.
+
+[Recovery tests](../tests/homesec/test_recording_recovery.py) cover 37 files,
+two competing runtimes, a copied file encountered before the canonical path,
+a live operation spanning an outage, claim and receipt uncertainty, unexpected
+failure and lost renewal. The [Postgres tests](../tests/homesec/test_clip_handoffs.py)
+also cover loss of a committed reply, lease expiry during a row lock wait,
+fenced writes and reconnect after an initial connection failure. A local
+migration upgrade and downgrade preserved the pre-existing product row.
+
 ### Native clip preparation implementation evidence
 
 | Scenario | Executed verification |
@@ -162,6 +179,26 @@ Implementation leads: [src/homesec/repository/clip_repository.py](../src/homesec
 
 [Maintained spec](../openspec/specs/capture-recording/spec.md). S rows retain the source/test-attribution limit in the legend.
 
+
+### Native publication and restart evidence
+
+- [Rust completion tests](../native/webrtc/src/completion.rs) recover 40
+  real muxed files independently of the 32-item reply history. They reject
+  invalid and oversized markers, path escapes and partials. The [shared
+  runtime test](../native/webrtc/tests/shared_runtime.rs) kills a helper after
+  publication without reading its reply and verifies the original capture clock.
+- [Inspector tests](../tests/homesec/rtsp/test_recording_completion.py)
+  verify identity, confinement and helper cleanup under timeout/cancellation.
+- The [synthetic IPyCam exercise](shared-rust-media.md#native-completion-and-recovery)
+  recorded three readable clips during a simulated database outage. With
+  the camera offline, a fresh process recovered all three, repeating two
+  previously unacknowledged local uploads. A third process did no uploads
+  after settlement and deletion. This exercised the recorder, recovery,
+  Postgres and local storage. Separate tests cover the remaining pipeline.
+- An additional run terminated a Python recovery worker immediately after a
+  verified local upload, before settlement. A new worker reclaimed the same
+  identity after a shortened one-second test lease. The next restart again
+  made zero uploads. Production uses a one-minute lease.
 
 ### Local folder ready-file ingestion
 
@@ -804,6 +841,18 @@ Implementation leads: [src/homesec/runtime/manager.py](../src/homesec/runtime/ma
 | Candidate startup or activation fails | S | — |
 
 ## storage-retention
+
+### Native retention and deletion evidence
+
+[Retention cases](../tests/homesec/test_recording_recovery.py) use real files
+and PostgreSQL 16. An active owner with an uploaded `DONE` snapshot stays
+protected. After settlement, only the separate, same-size local copy permits
+reclamation. Missing, truncated, hardlinked, replaced and conflicting files
+stay protected. An unlink error leaves the over-limit indication set.
+[Repository and API tests](../tests/homesec/test_clip_handoffs.py) cover an
+unconfirmed deletion mark, storage failure after a committed mark, stale
+writes and suppression when a copy remains. External provider side effects
+and uncontrolled filesystem replacements are outside database locking.
 
 [Maintained spec](../openspec/specs/storage-retention/spec.md). S rows retain the source/test-attribution limit in the legend.
 

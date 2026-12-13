@@ -7,12 +7,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
-from homesec.interfaces import WorkerCapacityConfigurable
+from homesec.interfaces import RecordingSource, WorkerCapacityConfigurable
 from homesec.models.enums import VLMRunMode
 from homesec.notifiers.multiplex import NotifierEntry
 from homesec.pipeline import ClipPipeline
 from homesec.plugins.analyzers import load_analyzer
 from homesec.plugins.filters import load_filter
+from homesec.recordings import RecordingRoots
 from homesec.repository import ClipRepository
 from homesec.retention import build_local_retention_pruner
 from homesec.runtime.disabled_vlm import DisabledVLMAnalyzer
@@ -89,9 +90,14 @@ class RuntimeAssembler:
             alert_policy = self._alert_policy_factory(config)
 
             sources, sources_by_camera = self._source_factory(config)
+            roots = [
+                source.recording_root() for source in sources if isinstance(source, RecordingSource)
+            ]
+            recordings = RecordingRoots(roots) if roots else None
             retention_pruner = build_local_retention_pruner(
                 repository=self._repository,
                 retention=config.retention,
+                recordings=recordings,
             )
 
             pipeline = ClipPipeline(
@@ -103,6 +109,7 @@ class RuntimeAssembler:
                 notifier=notifier,
                 alert_policy=alert_policy,
                 retention_pruner=retention_pruner,
+                recordings=recordings,
                 notifier_entries=notifier_entries,
             )
             pipeline.set_event_loop(asyncio.get_running_loop())
@@ -163,6 +170,7 @@ class RuntimeAssembler:
                 started_sources.append(source)
 
         if not startup_errors:
+            runtime.pipeline.start_recovery()
             return
 
         await self._safe_shutdown_sources(started_sources)

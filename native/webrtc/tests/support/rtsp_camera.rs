@@ -16,6 +16,7 @@ pub(crate) struct RtspCamera {
     pub(crate) url: String,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    offline: Arc<AtomicBool>,
     connections: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -35,10 +36,12 @@ impl RtspCamera {
         let url = format!("rtsp://{}/camera", listener.local_addr().unwrap());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let offline = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(Mutex::new(Vec::new()));
         let worker = {
             let calls = Arc::clone(&calls);
             let stop = Arc::clone(&stop);
+            let offline = Arc::clone(&offline);
             let connections = Arc::clone(&connections);
             let url = url.clone();
             thread::spawn(move || {
@@ -47,10 +50,12 @@ impl RtspCamera {
                     match listener.accept() {
                         Ok((socket, _)) => {
                             socket.set_nonblocking(false).unwrap();
-                            connections
-                                .lock()
-                                .unwrap()
-                                .push(socket.try_clone().unwrap());
+                            let mut sockets = connections.lock().unwrap();
+                            if offline.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            sockets.push(socket.try_clone().unwrap());
+                            drop(sockets);
                             let calls = Arc::clone(&calls);
                             let url = url.clone();
                             let frozen = Arc::clone(&frozen);
@@ -73,6 +78,7 @@ impl RtspCamera {
             url,
             calls,
             stop,
+            offline,
             connections,
             worker: Some(worker),
         }
@@ -86,14 +92,22 @@ impl RtspCamera {
             .filter(|call| *call == method)
             .count()
     }
+
+    pub(crate) fn set_offline(&self, offline: bool) {
+        self.offline
+            .store(offline, std::sync::atomic::Ordering::Release);
+        if offline {
+            for socket in self.connections.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
 }
 
 impl Drop for RtspCamera {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        for socket in self.connections.lock().unwrap().iter() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
+        self.set_offline(true);
         self.worker.take().unwrap().join().unwrap();
     }
 }
@@ -160,6 +174,8 @@ fn serve_rtsp_camera(
     let transport_stream = codec == "MP2T_EAC3";
     let nals = annex_b_nals(if hevc {
         include_bytes!("../fixtures/inspection/hevc.h265")
+    } else if codec == "SUBSTREAM" {
+        include_bytes!("../fixtures/decode/7fps-bt709-pc.h264")
     } else if multislice {
         include_bytes!("../fixtures/baseline-multislice-160x120.h264")
     } else {

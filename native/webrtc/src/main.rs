@@ -1,5 +1,6 @@
 //! Camera-local media worker with bounded media buffers. str0m owns the WebRTC protocols.
 mod camera_input;
+mod completion;
 mod decode;
 mod engine;
 mod hls_hardware;

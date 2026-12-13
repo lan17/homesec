@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
+from homesec.pipeline.core import ClipPipeline
 from homesec.runtime.assembly import RuntimeAssembler
 from homesec.runtime.models import RuntimeBundle
 
@@ -63,6 +65,7 @@ async def test_runtime_bundle_startup_fails_fast_when_any_source_fails() -> None
         alert_policy_factory=lambda _config: cast(Any, object()),
         source_factory=lambda _config: ([], {}),
     )
+    pipeline = Mock(spec=ClipPipeline)
     runtime = RuntimeBundle(
         generation=1,
         config=cast(Any, object()),
@@ -72,7 +75,7 @@ async def test_runtime_bundle_startup_fails_fast_when_any_source_fails() -> None
         filter_plugin=cast(Any, object()),
         vlm_plugin=cast(Any, object()),
         alert_policy=cast(Any, object()),
-        pipeline=cast(Any, object()),
+        pipeline=pipeline,
         sources=[good_source, bad_source],
         sources_by_camera={"front_door": good_source, "garage": bad_source},
     )
@@ -83,6 +86,7 @@ async def test_runtime_bundle_startup_fails_fast_when_any_source_fails() -> None
 
     # Then: Already-started sources are cleanly shut down
     assert good_source.shutdown_called
+    pipeline.start_recovery.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -107,6 +111,7 @@ async def test_runtime_bundle_startup_allows_background_rtsp_preflight_retries()
         alert_policy_factory=lambda _config: cast(Any, object()),
         source_factory=lambda _config: ([], {}),
     )
+    pipeline = Mock(spec=ClipPipeline)
     runtime = RuntimeBundle(
         generation=1,
         config=cast(Any, object()),
@@ -116,7 +121,7 @@ async def test_runtime_bundle_startup_allows_background_rtsp_preflight_retries()
         filter_plugin=cast(Any, object()),
         vlm_plugin=cast(Any, object()),
         alert_policy=cast(Any, object()),
-        pipeline=cast(Any, object()),
+        pipeline=pipeline,
         sources=[source],
         sources_by_camera={"garage": source},
     )
@@ -126,3 +131,4 @@ async def test_runtime_bundle_startup_allows_background_rtsp_preflight_retries()
 
     # Then: startup should not fail fast
     assert not source.shutdown_called
+    pipeline.start_recovery.assert_called_once_with()

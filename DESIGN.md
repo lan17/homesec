@@ -10,8 +10,8 @@ canonical sources rather than duplicating their schemas.
 
 1. **Postgres is the state store.** Workflow snapshots use the table `clip_states` with `clip_id TEXT PRIMARY KEY` plus a `data JSONB` column (schema evolves independently; include `schema_version` inside `data`). Lifecycle history is stored separately in `clip_events`. Persistence is best-effort; recording/upload are priorities during outages, not an end-to-end durability guarantee.
 2. **Use Pydantic everywhere.** All boundaries (YAML config, DB `data` JSONB, VLM outputs, MQTT payloads) should be validated/serialized via Pydantic models so interfaces stay clean and types stay honest.
-3. **Clips originate on the local filesystem.** Sources hand finalized local clips to the pipeline. Local files protect bytes from an immediate storage outage, but there is no durable whole-clip retry queue or automatic stage-resuming replay. See the [processing and retention limits](docs/reference.md#storage-retention).
-4. **Single async flow per clip.** In-process handoff with bounded concurrency (global + per-stage `asyncio.Semaphore`). Callback-based ClipSource interface for extensibility.
+3. **Clips originate on the local filesystem.** New native RTSP recordings carry their recovery metadata in the final MP4. The runtime can replay an interrupted clip from the beginning using the current configuration. See the [recovery limits](docs/reference.md#capture-recording).
+4. **One pipeline per runtime.** Source callbacks and native recovery use the same stage runner. Native admission uses bounded local capacity and a renewable Postgres claim. FTP and local-folder sources retain callback delivery.
 5. **Pluggable object detection and VLM analysis.** Specific models (YOLO, GPT-4, etc.) are abstracted behind async plugin interfaces. Pipeline is model-agnostic; plugins manage their own resources (GPU, process pools, API clients).
 6. **Errors as values.** Stage methods return `Result | StageError` instead of raising exceptions. This enables partial failures (e.g., upload fails but filter succeeds → still send alert). Stack traces are preserved in error objects. **Strict type checking required** (mypy --strict or pyright) to prevent runtime errors from missing `isinstance()` checks.
 7. **Type-safe enums for domain values.** Use `StrEnum`/`IntEnum` from `models/enums.py` for type safety, IDE support, and maintainability. See [Type Safety & Enums](#type-safety--enums) below.
@@ -372,7 +372,7 @@ validation-only has narrower checks than applying a configuration.
 ### Reliability & Correctness
 - **Best-effort idempotency:** avoid duplicate uploads/alerts when possible; duplicates are acceptable during outages.
 - **Bounded stage retries:** live processing retries configured stage failures. There is no end-to-end at-least-once delivery guarantee or automatic whole-clip replay.
-- **Concurrency:** semaphores bound active clip processing and stage work. Clip callbacks can still accumulate waiting tasks; the global limit is not a bounded admission queue.
+- **Concurrency**. Native discovery and processing share at most `max_clips_in_flight` native attempts. Excess work stays on disk. Other source callbacks can accumulate waiting tasks. All sources still share the global semaphore, so slow analysis can delay upload of subsequent clips.
 - **Graceful DB degradation:** with valid startup configuration, recording/uploading and processing remain best-effort during a database outage. State/history may be missing; there is no local persistence fallback for workflow metadata.
 - **Offline tolerance:** sources finalize clips locally and live upload attempts retry. Retry exhaustion leaves local bytes without guaranteeing a later upload; retention and operator recovery must account for protected/orphan files.
 - **Retention:** local cleanup is independent of notify and only deletes clips that are both uploaded and finalized (`storage_uri` present and `status == DONE`).
@@ -411,14 +411,31 @@ validation-only has narrower checks than applying a configuration.
 - **Plugins manage their own concurrency**: CPU/GPU-bound plugins (YOLO) manage `ProcessPoolExecutor` internally; I/O-bound plugins (OpenAI API) use async HTTP clients
 - Pipeline is model-agnostic; it just awaits plugin async methods
 
+**Native clip ownership**
+
+- The Rust recorder publishes a self-describing file without a database call.
+  Python discovers eligible files through each source's recording directory and
+  local reader. Discovery starts independently of camera connectivity. Live
+  hints and scans converge on the same completion UUID.
+- `ClipRepository` registers the UUID, immutable capture details, clip ID and
+  canonical path in `clip_handoffs`. A short transaction claims the row and
+  initializes the product snapshot. Stage writes and settlement require the
+  current attempt token. No connection stays checked out during a provider call.
+- The pipeline rechecks ownership and file identity after waiting for capacity.
+  It tracks submitted operations through cancellation and renews ownership
+  while draining them on shutdown. A crash or lost lease can leave external
+  effects unknown. Replaying under current settings can repeat them.
+- A settled receipt includes handled failures after stage retry exhaustion.
+  Deletion revokes the token and suppresses replay. Retention requires the
+  matching settled receipt, current uploaded `DONE` state, and a separate object
+  for local storage. See [recovery and retention](docs/reference.md#storage-retention).
+
 **Startup and recovery:**
 - Runtime assembly loads plugins, creates the pipeline, registers source callbacks,
   and starts sources. Startup cleanup tears down partially built bundles.
 - `LocalFolderSource` scans stable files and persists emitted IDs in its local
   manifest. It marks emission, not processing completion; a later failure does
-  not automatically cause replay on restart. FTP and RTSP have their own source
-  lifecycle. There is no generic "scan all recordings and resume last stage"
-  recovery loop.
+  not automatically cause replay on restart. FTP continues to deliver completed uploads through its source callback.
 - Saving configuration and activating it are separate operations. Apply/reload
   uses runtime generations and can fail independently of a successful save;
   see [setup/configuration](openspec/specs/setup-configuration/spec.md).

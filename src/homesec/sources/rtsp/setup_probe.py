@@ -102,7 +102,7 @@ async def rtsp_inspection_readiness(
             raise InspectionFailure("local_capability_unavailable")
         message = (
             f"Native inspection ready: FFmpeg {evidence.library_version}, build {evidence.build_id}. "
-            "Recording and preview execution dependencies remain separate."
+            "Compiled recording and preview capabilities verified."
         )
         passed = True
     except TimeoutError:
