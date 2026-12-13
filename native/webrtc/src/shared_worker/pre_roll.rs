@@ -2,15 +2,25 @@
 //! The input thread only retains references. The recorder validates and drains
 //! the prefix outside the hub lock while new packets enter its normal queue.
 
-use super::{Packet, RecordingAudioMode, Result, StreamConfig, Track};
+use super::{
+    Failure, MAX_PACKET_BYTES, MAX_PROBE_PACKETS, Packet, RecordingAudioMode, Result, StreamConfig,
+    Track, failure_code, receive,
+};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_SECONDS: f64 = 5.0;
 const KEYFRAME_MARGIN: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
+// Allow several AAC or AC-3 frames to arrive after video without making
+// startup depend on an audio track which may have gone silent.
+const AUDIO_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 struct Group {
@@ -101,9 +111,83 @@ impl Replay {
         self.0.front().map(|group| group.start)
     }
 
+    /// Establish both live clocks before writing history. No camera lock is
+    /// held here, and the pending packets keep their original demux order.
+    pub(super) fn join(
+        &mut self,
+        video: &StreamConfig,
+        packets: &mpsc::Receiver<Packet>,
+        deadline: Instant,
+        failure: &Failure,
+        stop: &AtomicBool,
+    ) -> Result<VecDeque<Packet>> {
+        let mut pending = VecDeque::new();
+        if self.0.is_empty() {
+            return Ok(pending);
+        }
+        let mut needs_audio = self
+            .0
+            .iter()
+            .any(|g| g.packets.iter().any(|p| p.track == Track::Audio));
+        let mut audio_deadline = None;
+        let mut bytes = 0;
+        loop {
+            if let Some(code) = failure_code(failure) {
+                return Err(code);
+            }
+            let now = Instant::now();
+            if stop.load(Ordering::Acquire) || now >= deadline {
+                return Err("recording_keyframe_timeout");
+            }
+            let packet = if let Some(until) = audio_deadline {
+                if now >= until {
+                    break;
+                }
+                let Ok(packet) = packets.recv_timeout(until - now) else {
+                    break;
+                };
+                packet
+            } else if let Some(packet) = receive(packets, stop)? {
+                packet
+            } else {
+                continue;
+            };
+            if packet.track == Track::Audio {
+                needs_audio = false;
+            } else if audio_deadline.is_none() {
+                let arrived = Instant::now();
+                let remaining = deadline.saturating_duration_since(arrived);
+                audio_deadline = Some(arrived + AUDIO_WAIT.min(remaining / 2));
+            }
+            bytes += packet.packet.size();
+            pending.push_back(packet);
+            if audio_deadline.is_some() && !needs_audio {
+                break;
+            }
+            if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
+                if audio_deadline.is_none() {
+                    // Excess audio without video. Wait for a new live IDR.
+                    self.0.clear();
+                    pending.clear();
+                    return Ok(pending);
+                }
+                break;
+            }
+        }
+        if needs_audio {
+            // There is no live timestamp against which to check the old audio.
+            // Video remains independently usable, including its original IDR.
+            for group in &mut self.0 {
+                group.packets.retain(|item| item.track == Track::Video);
+            }
+        }
+        self.validate(video, &mut pending);
+        Ok(pending)
+    }
+
     // Work backwards from the first live timestamps. A camera clock reset
     // invalidates the older timeline, including a GOP straddling the reset.
-    pub(super) fn validate(&mut self, video: &StreamConfig, live: &mut VecDeque<Packet>) {
+    fn validate(&mut self, video: &StreamConfig, live: &mut VecDeque<Packet>) {
         let mut video_dts = None;
         let mut audio_dts = None;
         let mut valid = |item: &Packet, require_picture: bool| {
@@ -121,12 +205,19 @@ impl Replay {
                 && (item.track != Track::Video
                     || video.accepts_buffered_video(packet, require_picture))
         };
-        // The pending queue ends with the first live video packet. If the
-        // lead-in is damaged, preserve a usable IDR after the bad packet.
-        if let Some(index) = live.iter().rposition(|item| !valid(item, true)) {
-            live.drain(..=index);
+        // A bad audio packet can precede or follow the first live IDR.
+        // Avoid sacrificing that IDR when falling back to live video.
+        for index in (0..live.len()).rev() {
+            if valid(&live[index], true) {
+                continue;
+            }
             self.0.clear();
-            return;
+            if live[index].track == Track::Audio {
+                live.remove(index);
+            } else {
+                live.drain(..=index);
+                return;
+            }
         }
         if let Some(index) = self
             .0
@@ -222,6 +313,7 @@ mod tests {
         for (data, duration) in [
             ([0, 0, 0, 9, 0x41, 0x80], 1),
             ([0, 0, 0, 2, 0x09, 0xf0], 1),
+            ([0, 0, 0, 2, 0x41, 0x80], 1),
             ([0, 0, 0, 2, 0x41, 0x80], 0),
         ] {
             let mut packet = Encoded::copy(&data);
@@ -244,8 +336,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_leading_audio_preserves_the_first_live_keyframe() {
-        // Given: An untimed audio packet immediately before a fresh live IDR.
+    fn invalid_audio_preserves_the_first_live_keyframe() {
+        // Given: Untimed audio immediately before or after a fresh live IDR.
         let (video, mut key) = h264_keyframe();
         let now = Instant::now();
         let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
@@ -254,25 +346,69 @@ mod tests {
         history.push(Track::Video, &Arc::new(key.clone()), now);
         key.set_pts(Some(1000));
         key.set_dts(Some(1000));
-        let mut live = VecDeque::from([
-            Packet {
-                track: Track::Audio,
-                packet: packet(false, 1),
-            },
-            Packet {
-                track: Track::Video,
-                packet: Arc::new(key),
-            },
-        ]);
+        let audio = Packet {
+            track: Track::Audio,
+            packet: packet(false, 1),
+        };
+        let picture = Packet {
+            track: Track::Video,
+            packet: Arc::new(key),
+        };
+        for mut live in [
+            VecDeque::from([audio.clone(), audio.clone(), picture.clone()]),
+            VecDeque::from([picture, audio]),
+        ] {
+            // When: The writer checks the join.
+            let mut replay = history.snapshot(now);
+            replay.validate(&video, &mut live);
 
-        // When: The writer checks the join.
+            // Then: The invalid audio cannot poison an independent live start.
+            assert!(replay.start().is_none());
+            assert_eq!(live.len(), 1);
+            assert!(live[0].packet.is_key());
+        }
+    }
+
+    #[test]
+    fn silent_live_audio_preserves_only_video_history() {
+        // Given: A recording with audio history, then a camera sending only video.
+        let (video, mut key) = h264_keyframe();
+        let now = Instant::now();
+        let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
+            .unwrap()
+            .unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        let mut audio = Encoded::new(1);
+        audio.set_pts(Some(0));
+        audio.set_dts(Some(0));
+        audio.set_duration(1);
+        history.push(Track::Audio, &Arc::new(audio), now);
+        key.set_pts(Some(1000));
+        key.set_dts(Some(1000));
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Packet {
+            track: Track::Video,
+            packet: Arc::new(key),
+        })
+        .unwrap();
+
+        // When: No live audio arrives within the short audio wait.
         let mut replay = history.snapshot(now);
-        replay.validate(&video, &mut live);
+        let live = replay
+            .join(
+                &video,
+                &rx,
+                now + Duration::from_secs(2),
+                &Failure::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
 
-        // Then: The invalid audio cannot poison an independent live start.
-        assert!(replay.start().is_none());
+        // Then: Video can start with its lead-in and the live picture is still queued.
         assert_eq!(live.len(), 1);
-        assert!(live[0].packet.is_key());
+        let mut prefix = replay.into_packets();
+        assert!(prefix.next().is_some_and(|item| item.track == Track::Video));
+        assert!(prefix.next().is_none());
     }
 
     #[test]

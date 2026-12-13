@@ -1403,37 +1403,7 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
-    // Look through the first live picture before committing older media to
-    // disk. Keep interleaved audio in order and bound the wait like startup.
-    let mut pending = VecDeque::new();
-    if replay.start().is_some() {
-        let mut bytes = 0;
-        loop {
-            if let Some(code) = failure_code(failure) {
-                return Err(code);
-            }
-            if stop.load(Ordering::Acquire) || Instant::now() >= startup_deadline {
-                return Err("recording_keyframe_timeout");
-            }
-            let Some(packet) = receive(&packets, stop)? else {
-                continue;
-            };
-            let picture = packet.track == Track::Video;
-            bytes += packet.packet.size();
-            pending.push_back(packet);
-            if picture {
-                replay.validate(&video, &mut pending);
-                break;
-            }
-            if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
-                // Excess audio before any live video. Resume normal live-only
-                // startup, which skips audio until the first keyframe.
-                pending.clear();
-                replay = Replay::default();
-                break;
-            }
-        }
-    }
+    let mut pending = replay.join(&video, &packets, startup_deadline, failure, stop)?;
     let historical_start = replay.start();
     let mut history = replay.into_packets();
     let mut converter = None;
@@ -2102,7 +2072,14 @@ mod tests {
 
     #[test]
     fn live_keyframe_after_a_clock_reset_starts_without_incompatible_history() {
-        // Given: A real H.264 keyframe retained just before a camera clock reset.
+        // Given: A camera resets its video clock or repeats its last audio timestamp.
+        // When: The live IDR arrives first, followed by audio.
+        // Then: Either clock discontinuity allows a fresh start on the same input.
+        assert_recording_clock_reset(Track::Video);
+        assert_recording_clock_reset(Track::Audio);
+    }
+
+    fn assert_recording_clock_reset(reset: Track) {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
         let mut input = ffmpeg::format::input(&fixture).unwrap();
@@ -2110,34 +2087,70 @@ mod tests {
             .packets()
             .find(|(s, p)| s.parameters().id() == ffmpeg::codec::Id::H264 && p.is_key())
             .unwrap();
+        let video = crate::camera_input::TrackInfo {
+            parameters: stream.parameters().clone(),
+            time_base: stream.time_base(),
+        };
+        let (stream, mut audio) = input
+            .packets()
+            .find(|(s, _)| s.parameters().id() == ffmpeg::codec::Id::AAC)
+            .unwrap();
+        let one_second = ffmpeg::Rational(1, 1);
+        let video_start = 1_i64.rescale(one_second, video.time_base);
+        let audio_start = 1_i64.rescale(one_second, stream.time_base());
         let mut hub = Hub::default();
         hub.deliver(CameraEvent::Ready(Metadata {
-            video: crate::camera_input::TrackInfo {
+            video,
+            audio: Some(crate::camera_input::TrackInfo {
                 parameters: stream.parameters().clone(),
                 time_base: stream.time_base(),
-            },
-            audio: None,
+            }),
         }));
-        hub.history = History::new(5.0, None).unwrap();
-        key.set_dts(Some(1000));
-        key.set_pts(Some(1000));
+        hub.history = History::new(5.0, Some(RecordingAudioMode::Copy)).unwrap();
+        let old_video = if reset == Track::Video {
+            video_start + 1
+        } else {
+            0
+        };
+        key.set_dts(Some(old_video));
+        key.set_pts(Some(old_video));
         hub.deliver(CameraEvent::Packet {
             track: Track::Video,
             packet: key.clone(),
         });
+        audio.set_pts(Some(audio_start));
+        audio.set_dts(Some(audio_start));
+        if reset == Track::Audio {
+            hub.deliver(CameraEvent::Packet {
+                track: Track::Audio,
+                packet: audio.clone(),
+            });
+        }
         let replay = hub.history.as_mut().unwrap().snapshot(Instant::now());
         assert!(replay.start().is_some());
-        let (packets, failure) = attach(&mut hub, "clip", false);
+        let (sender, packets) = mpsc::sync_channel(2);
+        let failure = Failure::default();
+        hub.consumers.insert(
+            "clip".to_owned(),
+            Consumer {
+                sender,
+                failure: Arc::clone(&failure),
+                audio: true,
+            },
+        );
         let (_poll, runtime) = runtime();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("clip.mp4");
 
-        // When: The first live keyframe has an earlier timestamp and the camera closes.
-        key.set_dts(Some(0));
-        key.set_pts(Some(0));
+        key.set_dts(Some(video_start));
+        key.set_pts(Some(video_start));
         hub.deliver(CameraEvent::Packet {
             track: Track::Video,
             packet: key,
+        });
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Audio,
+            packet: audio,
         });
         hub.deliver(CameraEvent::ReadEnded(MediaReadEnd::Eof));
         let outcome = record(
@@ -2146,7 +2159,7 @@ mod tests {
             Arc::new(Mutex::new(hub)),
             &path,
             None,
-            RecordingAudioMode::None,
+            RecordingAudioMode::Copy,
             DtsPolicy::Strict,
             Instant::now() + Duration::from_secs(2),
             &Mutex::new(RecordingState::default()),
@@ -2155,10 +2168,9 @@ mod tests {
             &runtime.waker,
         );
 
-        // Then: The existing input can still publish a clip starting at that live keyframe.
         outcome.unwrap();
         let mut clip = ffmpeg::format::input(&path).unwrap();
-        assert_eq!(clip.packets().count(), 1);
+        assert_eq!(clip.packets().count(), 2);
     }
 
     fn hold_retiring_input(runtime: &mut SharedRuntime, id: &str) -> mpsc::Sender<()> {

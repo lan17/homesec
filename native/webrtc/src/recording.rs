@@ -55,8 +55,8 @@ impl StreamConfig {
             return false;
         };
         config
-            .validate_packet(data, packet.is_key())
-            .is_ok_and(|picture| !require_picture || picture)
+            .validate_packet(data, packet.is_key(), require_picture || packet.is_key())
+            .is_ok()
     }
 
     pub fn copy(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
@@ -189,7 +189,7 @@ pub fn initial_video_parameters(
     // Container-demuxed AVCC packets retain their existing framing/header.
     // The startup correction applies to RTSP's Annex B access units only.
     if h264.length_bytes.is_some() {
-        h264.validate_packet(data, true)?;
+        h264.validate_packet(data, true, false)?;
         return Ok(parameters);
     }
     let nals = annex_b_nals(data)?;
@@ -442,7 +442,7 @@ impl Mp4Recorder {
         if let Some(video) = &stream.video {
             match video {
                 VideoConfig::H264(config) => {
-                    config.validate_packet(data, keyframe)?;
+                    config.validate_packet(data, keyframe, false)?;
                 }
                 VideoConfig::Hevc(config) => {
                     let picture = config.validate_packet(data, keyframe)?;
@@ -815,11 +815,12 @@ fn hevc_type(nal: &[u8]) -> Result<u8> {
 struct H264Config {
     length_bytes: Option<usize>,
     parameter_sets: Vec<Vec<u8>>,
+    context: h264_reader::Context,
 }
 
 impl H264Config {
     /// Valid parameter sets or access unit delimiters alone do not prove a new picture.
-    fn validate_packet(&self, data: &[u8], keyframe: bool) -> Result<bool> {
+    fn validate_packet(&self, data: &[u8], keyframe: bool, require_picture: bool) -> Result<()> {
         let nals = match self.length_bytes {
             Some(length_bytes) => length_prefixed_nals(data, length_bytes)?,
             None => annex_b_nals(data)?,
@@ -828,14 +829,27 @@ impl H264Config {
         let mut picture = false;
         for nal in nals {
             match nal[0] & 31 {
-                1..=5 if nal.len() > 1 && nal[0] & 0x80 == 0 => picture = true,
+                1 | 2 | 5 if require_picture => {
+                    let unit = RefNal::new(nal, &[], true);
+                    let header = unit.header().map_err(|_| "recording_packet_invalid")?;
+                    let (slice, ..) = h264_reader::nal::slice::SliceHeader::from_bits(
+                        &self.context,
+                        &mut unit.rbsp_bits(),
+                        header,
+                    )
+                    .map_err(|_| "recording_packet_invalid")?;
+                    picture |= slice.first_mb_in_slice == 0;
+                }
                 7 | 8 if !self.parameter_sets.iter().any(|original| original == nal) => {
                     return Err("recording_parameters_changed");
                 }
                 _ => {}
             }
         }
-        Ok(picture)
+        if require_picture && !picture {
+            return Err("recording_packet_invalid");
+        }
+        Ok(())
     }
 }
 
@@ -947,6 +961,7 @@ fn validate_h264(extra: &[u8], width: u32, height: u32) -> Result<H264Config> {
     }
     Ok(H264Config {
         length_bytes,
+        context,
         parameter_sets: nals.into_iter().map(<[u8]>::to_vec).collect(),
     })
 }
