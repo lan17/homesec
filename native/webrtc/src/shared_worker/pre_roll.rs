@@ -21,7 +21,16 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
 // A single AAC-LC packet at the lowest supported rate spans 1024 / 7350 s.
 // Allow one such interval plus jitter, bounded by the startup budget below.
-const MIN_AUDIO_WAIT: Duration = Duration::from_millis(200);
+const MIN_JOIN_WAIT: Duration = Duration::from_millis(200);
+
+fn packet_wait(packet: &Packet, time_base: ffmpeg_next::Rational) -> Duration {
+    if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
+        return MIN_JOIN_WAIT;
+    }
+    let ms = packet.packet.duration().rescale(time_base, (1, 1000));
+    let interval = Duration::from_millis(ms.max(0) as u64);
+    MIN_JOIN_WAIT.max(interval + interval / 2)
+}
 
 #[derive(Clone)]
 struct Group {
@@ -142,20 +151,8 @@ impl Replay {
         if self.0.is_empty() {
             return Ok(pending);
         }
-        // G.711 packets can span longer than one AAC frame. Wait for one
-        // source interval plus jitter, still reserving half the startup budget.
         let last_audio = self.last_packet(Track::Audio);
         let mut needs_audio = last_audio.is_some();
-        let audio_wait = last_audio
-            .zip(metadata.audio.as_ref())
-            .filter(|(_, track)| {
-                track.time_base.numerator() > 0 && track.time_base.denominator() > 0
-            })
-            .map_or(MIN_AUDIO_WAIT, |(packet, track)| {
-                let ms = packet.packet.duration().rescale(track.time_base, (1, 1000));
-                let interval = Duration::from_millis(ms.max(0) as u64);
-                MIN_AUDIO_WAIT.max(interval + interval / 2)
-            });
         let mut needs_video = true;
         let mut join_deadline = None;
         let mut bytes = 0;
@@ -167,31 +164,36 @@ impl Replay {
             if stop.load(Ordering::Acquire) || now >= deadline {
                 return Err("recording_keyframe_timeout");
             }
-            let packet = if let Some(until) = join_deadline {
-                if now >= until {
-                    break;
-                }
-                let Ok(packet) = packets.recv_timeout(until - now) else {
-                    break;
-                };
-                packet
-            } else if let Some(packet) = receive(packets, stop)? {
-                packet
-            } else {
-                continue;
+            if join_deadline.is_some_and(|until| now >= until) {
+                break;
+            }
+            let packet = match receive(packets, stop) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                // The input ended after live video arrived. Validate what we have.
+                Err(_) if join_deadline.is_some() => break,
+                Err(code) => return Err(code),
             };
             if packet.track == Track::Audio {
                 needs_audio = false;
             } else if join_deadline.is_none() {
-                let arrived = Instant::now();
-                let remaining = deadline.saturating_duration_since(arrived);
-                join_deadline = Some(arrived + audio_wait.min(remaining / 2));
                 // A tie at the join needs one more video timestamp to prove
-                // the repair fits. Use the same bounded wait as audio.
+                // the repair fits. Slow pictures may take longer than audio.
                 needs_video = dts_policy == DtsPolicy::CompatibleStream
                     && self
                         .last_packet(Track::Video)
                         .is_some_and(|last| last.packet.dts() == packet.packet.dts());
+                let mut wait = MIN_JOIN_WAIT;
+                if needs_video {
+                    wait = packet_wait(&packet, metadata.video.time_base);
+                }
+                if needs_audio && let Some((last, track)) = last_audio.zip(metadata.audio.as_ref())
+                {
+                    wait = wait.max(packet_wait(last, track.time_base));
+                }
+                let arrived = Instant::now();
+                let remaining = deadline.saturating_duration_since(arrived);
+                join_deadline = Some(arrived + wait.min(remaining / 2));
             } else {
                 needs_video = false;
             }
@@ -517,6 +519,69 @@ mod tests {
             assert_eq!(live.front().unwrap().packet.dts(), Some(10));
             assert_eq!(live.len(), 1 + usize::from(following.is_some()));
         }
+    }
+
+    #[test]
+    fn a_video_tie_waits_for_the_next_slow_picture_even_when_audio_arrives_first() {
+        // Given: A 4 fps camera with 20 ms G.711 packets and a repeated video DTS.
+        let (video, mut metadata, mut key) = h264_keyframe();
+        metadata.audio.as_mut().unwrap().time_base = (1, 8000).into();
+        let frame = 1_i64.rescale((1, 4), metadata.video.time_base);
+        key.set_dts(Some(0));
+        key.set_pts(Some(0));
+        key.set_duration(frame);
+        let mut audio = Encoded::new(160);
+        audio.set_dts(Some(0));
+        audio.set_pts(Some(0));
+        audio.set_duration(160);
+        let now = Instant::now();
+        let mut history = History::new(5.0, Some(RecordingAudioMode::Aac))
+            .unwrap()
+            .unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        history.push(Track::Audio, &Arc::new(audio.clone()), now);
+
+        // When: Live audio and the tied picture arrive before the next 250 ms frame.
+        let (tx, rx) = mpsc::sync_channel(3);
+        audio.set_dts(Some(160));
+        audio.set_pts(Some(160));
+        tx.send(Packet {
+            track: Track::Audio,
+            packet: Arc::new(audio),
+        })
+        .unwrap();
+        tx.send(Packet {
+            track: Track::Video,
+            packet: Arc::new(key.clone()),
+        })
+        .unwrap();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            key.set_dts(Some(2 * frame));
+            key.set_pts(Some(2 * frame));
+            tx.send(Packet {
+                track: Track::Video,
+                packet: Arc::new(key),
+            })
+            .unwrap();
+        });
+        let mut replay = history.snapshot(now);
+        let live = replay
+            .join(
+                &video,
+                &metadata,
+                &rx,
+                Instant::now() + Duration::from_secs(2),
+                &Failure::default(),
+                &AtomicBool::new(false),
+                DtsPolicy::CompatibleStream,
+            )
+            .unwrap();
+        producer.join().unwrap();
+
+        // Then: The isolated tie is repairable and both buffered tracks survive.
+        assert_eq!(replay.into_packets().count(), 2);
+        assert_eq!(live.len(), 3);
     }
 
     #[test]

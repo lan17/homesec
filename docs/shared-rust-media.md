@@ -135,11 +135,13 @@ picture and the first live audio timestamp. A clock reset, a timestamp gap
 longer than the ten-second history limit, or a damaged picture discards the
 affected group and earlier history. With stream-clock G.711 conversion the writer
 can repair one repeated video timestamp by moving it forward one tick, provided
-the next packet leaves room. If video arrives first, the writer waits for audio
-using the last buffered audio packet's duration plus 50% for jitter. The normal
-minimum is 200 ms, capped at half the remaining startup time.
-If audio stays silent, the writer keeps the video lead-in and skips the
-unverified buffered audio. Headers alone cannot confirm live video. If the first
+the next picture leaves room. To confirm a tie or wait for live audio, the
+writer allows one packet interval plus 50% for jitter on the slower outstanding
+track. The normal minimum is 200 ms, capped at half the remaining startup time.
+If audio is late, the writer keeps the video lead-in and skips unverified
+buffered audio. G.711 conversion still requires audio before the clip ends.
+If no AAC packet is produced, finalization fails with `recording_audio_unavailable`.
+Headers alone cannot confirm live video. If the first
 live packet is unusable, the writer can still start from a fresh keyframe on the
 same connection. A stalled camera cannot publish a clip from history alone.
 The first writer attempt for each event can use history, even if an earlier
