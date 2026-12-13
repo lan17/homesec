@@ -116,9 +116,12 @@ impl H264Assembler {
         }
         let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
         self.expected_sequence = Some(packet.sequence.wrapping_add(1));
-        // An empty packet consumes a sequence number, but cannot start a
-        // picture. In-band parameters may still follow on its timestamp.
-        if packet.payload.is_empty() {
+        if gap || packet.payload.is_empty() {
+            // A gap may have lost the first slice of this picture. An empty
+            // packet alone can precede in-band parameters at the same timestamp.
+            if gap {
+                self.timestamp = Some(packet.timestamp);
+            }
             self.discard_damaged_frame();
             return None;
         }
@@ -133,7 +136,7 @@ impl H264Assembler {
             self.damaged = false;
             self.keyframe = false;
         }
-        if gap || self.damaged || !self.append_payload(packet.payload) {
+        if self.damaged || !self.append_payload(packet.payload) {
             self.discard_damaged_frame();
             return None;
         }
@@ -458,6 +461,26 @@ mod tests {
         // Then: The empty packet is discarded without creating a second, artificial gap.
         assert!(empty.is_none());
         assert!(next.is_some_and(|frame| frame.keyframe));
+    }
+
+    #[test]
+    fn empty_payload_after_packet_loss_does_not_hide_a_missing_idr_slice() {
+        // Given: A complete picture followed by the loss of the first slice of the next IDR.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
+
+        // When: An empty packet at the new timestamp precedes the surviving slice.
+        let empty = assembler.push(packet(5, 18000, false, &[]));
+        let partial = assembler.push(packet(6, 18000, true, &[0x65, 0x4e]));
+        let dependent = assembler.push(packet(7, 27000, true, &[0x61, 1]));
+        let recovered = assembler.push(packet(8, 36000, true, &[0x65, 2]));
+
+        // Then: Only the complete keyframe resumes delivery.
+        assert!(empty.is_none());
+        assert!(partial.is_none());
+        assert!(dependent.is_none());
+        assert!(recovered.unwrap().keyframe);
     }
 
     #[test]
