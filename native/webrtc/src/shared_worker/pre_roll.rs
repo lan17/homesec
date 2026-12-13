@@ -3,9 +3,10 @@
 //! the prefix outside the hub lock while new packets enter its normal queue.
 
 use super::{
-    Failure, MAX_PACKET_BYTES, MAX_PROBE_PACKETS, Packet, RecordingAudioMode, Result, StreamConfig,
-    Track, failure_code, receive,
+    Failure, MAX_PACKET_BYTES, MAX_PROBE_PACKETS, Metadata, Packet, RecordingAudioMode, Result,
+    StreamConfig, Track, failure_code, receive,
 };
+use ffmpeg_next::Rescale;
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -14,7 +15,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime};
 
-const MAX_SECONDS: f64 = 5.0;
+const MAX_WINDOW: Duration = Duration::from_secs(5);
 const KEYFRAME_MARGIN: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
@@ -39,7 +40,7 @@ pub(super) struct History {
 
 impl History {
     pub(super) fn new(seconds: f64, audio: Option<RecordingAudioMode>) -> Result<Option<Self>> {
-        if !(0.0..=MAX_SECONDS).contains(&seconds) {
+        if !(0.0..=MAX_WINDOW.as_secs_f64()).contains(&seconds) {
             return Err("invalid_motion_config");
         }
         Ok((seconds > 0.0).then(|| Self {
@@ -116,6 +117,7 @@ impl Replay {
     pub(super) fn join(
         &mut self,
         video: &StreamConfig,
+        metadata: &Metadata,
         packets: &mpsc::Receiver<Packet>,
         deadline: Instant,
         failure: &Failure,
@@ -181,13 +183,22 @@ impl Replay {
                 group.packets.retain(|item| item.track == Track::Video);
             }
         }
-        self.validate(video, &mut pending);
+        self.validate(video, metadata, &mut pending);
         Ok(pending)
     }
 
     // Work backwards from the first live timestamps. A camera clock reset
     // invalidates the older timeline, including a GOP straddling the reset.
-    fn validate(&mut self, video: &StreamConfig, live: &mut VecDeque<Packet>) {
+    fn validate(&mut self, video: &StreamConfig, metadata: &Metadata, live: &mut VecDeque<Packet>) {
+        // A single gap longer than the entire history budget cannot belong
+        // to a continuous lead-in. Compare in each track's own clock.
+        let max_gap = (MAX_WINDOW + KEYFRAME_MARGIN).as_secs() as i64;
+        let video_limit = max_gap.rescale((1, 1), metadata.video.time_base);
+        let audio_limit = metadata
+            .audio
+            .as_ref()
+            .filter(|audio| audio.time_base.numerator() > 0 && audio.time_base.denominator() > 0)
+            .map_or(0, |audio| max_gap.rescale((1, 1), audio.time_base));
         let mut video_dts = None;
         let mut audio_dts = None;
         let mut valid = |item: &Packet, require_picture: bool| {
@@ -195,13 +206,15 @@ impl Replay {
             let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) else {
                 return false;
             };
-            let next = match item.track {
-                Track::Video => &mut video_dts,
-                Track::Audio => &mut audio_dts,
+            let (next, limit) = match item.track {
+                Track::Video => (&mut video_dts, video_limit),
+                Track::Audio => (&mut audio_dts, audio_limit),
             };
             packet.duration() > 0
                 && pts >= dts
-                && next.replace(dts).is_none_or(|later| dts < later)
+                && next
+                    .replace(dts)
+                    .is_none_or(|later| (1..=limit).contains(&later.saturating_sub(dts)))
                 && (item.track != Track::Video
                     || video.accepts_buffered_video(packet, require_picture))
         };
@@ -291,7 +304,7 @@ mod tests {
         }
     }
 
-    fn h264_keyframe() -> (StreamConfig, Encoded) {
+    fn h264_keyframe() -> (StreamConfig, Metadata, Encoded) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
         let mut input = format::input(&path).unwrap();
@@ -300,13 +313,24 @@ mod tests {
             .find(|(s, p)| s.parameters().id() == ffmpeg_next::codec::Id::H264 && p.is_key())
             .unwrap();
         let video = StreamConfig::copy(stream.parameters(), stream.time_base()).unwrap();
-        (video, key)
+        let track = |s: ffmpeg_next::Stream<'_>| crate::camera_input::TrackInfo {
+            parameters: s.parameters().clone(),
+            time_base: s.time_base(),
+        };
+        let metadata = Metadata {
+            video: track(stream),
+            audio: input
+                .streams()
+                .best(ffmpeg_next::media::Type::Audio)
+                .map(track),
+        };
+        (video, metadata, key)
     }
 
     #[test]
     fn only_a_valid_live_picture_can_continue_a_buffered_clip() {
         // Given: Decodable history and AVCC packets with invalid framing, no picture or no duration.
-        let (video, key) = h264_keyframe();
+        let (video, metadata, key) = h264_keyframe();
         let now = Instant::now();
         let mut history = History::new(5.0, None).unwrap().unwrap();
         history.push(Track::Video, &Arc::new(key), now);
@@ -327,7 +351,7 @@ mod tests {
 
             // When: The unusable video packet is first in the live queue.
             let mut replay = history.snapshot(now);
-            replay.validate(&video, &mut live);
+            replay.validate(&video, &metadata, &mut live);
 
             // Then: Startup waits for a new live keyframe without writing a stale prefix.
             assert!(replay.start().is_none(), "{data:?}");
@@ -338,7 +362,7 @@ mod tests {
     #[test]
     fn invalid_audio_preserves_the_first_live_keyframe() {
         // Given: Untimed audio immediately before or after a fresh live IDR.
-        let (video, mut key) = h264_keyframe();
+        let (video, metadata, mut key) = h264_keyframe();
         let now = Instant::now();
         let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
             .unwrap()
@@ -360,7 +384,7 @@ mod tests {
         ] {
             // When: The writer checks the join.
             let mut replay = history.snapshot(now);
-            replay.validate(&video, &mut live);
+            replay.validate(&video, &metadata, &mut live);
 
             // Then: The invalid audio cannot poison an independent live start.
             assert!(replay.start().is_none());
@@ -372,7 +396,7 @@ mod tests {
     #[test]
     fn slow_aac_keeps_audio_history_while_silence_preserves_only_video() {
         // Given: An 8 kHz AAC track carrying 1,024 samples per packet.
-        let (video, mut key) = h264_keyframe();
+        let (video, metadata, mut key) = h264_keyframe();
         let now = Instant::now();
         let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
             .unwrap()
@@ -411,6 +435,7 @@ mod tests {
             let live = replay
                 .join(
                     &video,
+                    &metadata,
                     &rx,
                     Instant::now() + Duration::from_secs(2),
                     &Failure::default(),
@@ -439,7 +464,7 @@ mod tests {
     #[test]
     fn broken_history_cannot_poison_a_later_decodable_start() {
         // Given: A real H.264 IDR and its stream metadata.
-        let (video, key) = h264_keyframe();
+        let (video, metadata, key) = h264_keyframe();
         let now = Instant::now();
         let next = now + Duration::from_secs(1);
 
@@ -464,7 +489,7 @@ mod tests {
             good.set_pts(Some(1));
             history.push(Track::Video, &Arc::new(good), next);
             let mut replay = history.snapshot(next);
-            replay.validate(&video, &mut VecDeque::new());
+            replay.validate(&video, &metadata, &mut VecDeque::new());
 
             // Then: Only the fresh keyframe is eligible for the writer.
             assert_eq!(replay.start().unwrap().1, next);

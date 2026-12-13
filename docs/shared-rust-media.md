@@ -105,8 +105,9 @@ discards its buffer. No additional RTSP connection or continuous disk write is n
 
 The embedded capture time includes the buffered lead-in. The recorder waits for
 fresh video before writing history. It checks backwards from the first live
-picture and the first live audio timestamp, discarding older groups across a
-clock reset or damaged picture. If the buffer includes audio and video arrives
+picture and the first live audio timestamp. A clock reset, a timestamp gap
+longer than the ten-second history limit, or a damaged picture discards the
+affected group and earlier history. If the buffer includes audio and video arrives
 first, the writer waits up to 200 ms for sound to allow for low-rate AAC.
 If audio stays silent, the writer keeps the video lead-in and skips the
 unverified buffered audio. Headers alone cannot confirm live video. If the first

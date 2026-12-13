@@ -1403,7 +1403,7 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
-    let mut pending = replay.join(&video, &packets, startup_deadline, failure, stop)?;
+    let mut pending = replay.join(&video, &metadata, &packets, startup_deadline, failure, stop)?;
     let historical_start = replay.start();
     let mut history = replay.into_packets();
     let mut converter = None;
@@ -2071,15 +2071,17 @@ mod tests {
     }
 
     #[test]
-    fn live_keyframe_after_a_clock_reset_starts_without_incompatible_history() {
-        // Given: A camera resets its video clock or repeats its last audio timestamp.
+    fn live_keyframe_after_a_clock_jump_starts_without_incompatible_history() {
+        // Given: A clock goes backwards, repeats a timestamp or jumps forward two minutes.
         // When: The live IDR arrives first, followed by audio.
         // Then: Either clock discontinuity allows a fresh start on the same input.
-        assert_recording_clock_reset(Track::Video);
-        assert_recording_clock_reset(Track::Audio);
+        assert_fresh_recording(2, None, 1);
+        assert_fresh_recording(0, Some(1), 1);
+        assert_fresh_recording(0, None, 120);
+        assert_fresh_recording(119, Some(0), 120);
     }
 
-    fn assert_recording_clock_reset(reset: Track) {
+    fn assert_fresh_recording(old_video_s: i64, old_audio_s: Option<i64>, live_s: i64) {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
         let mut input = ffmpeg::format::input(&fixture).unwrap();
@@ -2096,8 +2098,9 @@ mod tests {
             .find(|(s, _)| s.parameters().id() == ffmpeg::codec::Id::AAC)
             .unwrap();
         let one_second = ffmpeg::Rational(1, 1);
-        let video_start = 1_i64.rescale(one_second, video.time_base);
-        let audio_start = 1_i64.rescale(one_second, stream.time_base());
+        let old_video = old_video_s.rescale(one_second, video.time_base);
+        let video_start = live_s.rescale(one_second, video.time_base);
+        let audio_start = live_s.rescale(one_second, stream.time_base());
         let mut hub = Hub::default();
         hub.deliver(CameraEvent::Ready(Metadata {
             video,
@@ -2107,25 +2110,23 @@ mod tests {
             }),
         }));
         hub.history = History::new(5.0, Some(RecordingAudioMode::Copy)).unwrap();
-        let old_video = if reset == Track::Video {
-            video_start + 1
-        } else {
-            0
-        };
         key.set_dts(Some(old_video));
         key.set_pts(Some(old_video));
         hub.deliver(CameraEvent::Packet {
             track: Track::Video,
             packet: key.clone(),
         });
-        audio.set_pts(Some(audio_start));
-        audio.set_dts(Some(audio_start));
-        if reset == Track::Audio {
+        if let Some(seconds) = old_audio_s {
+            let old_audio = seconds.rescale(one_second, stream.time_base());
+            audio.set_pts(Some(old_audio));
+            audio.set_dts(Some(old_audio));
             hub.deliver(CameraEvent::Packet {
                 track: Track::Audio,
                 packet: audio.clone(),
             });
         }
+        audio.set_pts(Some(audio_start));
+        audio.set_dts(Some(audio_start));
         let replay = hub.history.as_mut().unwrap().snapshot(Instant::now());
         assert!(replay.start().is_some());
         let (sender, packets) = mpsc::sync_channel(2);
@@ -2170,6 +2171,11 @@ mod tests {
 
         outcome.unwrap();
         let mut clip = ffmpeg::format::input(&path).unwrap();
+        assert!(
+            (1..1_000_000).contains(&clip.duration()),
+            "MP4 duration {} us",
+            clip.duration()
+        );
         assert_eq!(clip.packets().count(), 2);
     }
 
