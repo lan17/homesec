@@ -290,9 +290,7 @@ impl VideoTranscoder {
 
 impl VideoEncoding {
     fn new(shape: VideoShape, rate: Rational, hls: Option<&HlsVideoOptions>) -> Result<Self> {
-        let mut graph = filter::Graph::new();
-        // SAFETY: This private graph is not configured or shared yet.
-        unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
+        let mut graph = crate::filter_graph::single_threaded();
         let mut arguments = format!(
             "video_size={}x{}:pix_fmt={}:time_base=1/90000:pixel_aspect={}",
             shape.width,
@@ -668,9 +666,7 @@ impl AudioTranscoder {
 
 impl AudioPreparation {
     fn new(shape: AudioShape) -> Result<Self> {
-        let mut graph = filter::Graph::new();
-        // SAFETY: This private graph is not configured or shared yet.
-        unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
+        let mut graph = crate::filter_graph::single_threaded();
         let arguments = format!(
             "time_base=1/48000:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
             shape.rate,

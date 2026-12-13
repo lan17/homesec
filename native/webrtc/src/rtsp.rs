@@ -398,10 +398,7 @@ pub(crate) fn validate_access_unit(data: &[u8]) -> Result<bool> {
     let mut has_slice = false;
     let mut has_primary_slice = false;
     while !remaining.is_empty() {
-        let end = remaining
-            .windows(4)
-            .position(|window| window == [0, 0, 0, 1])
-            .unwrap_or(remaining.len());
+        let end = memchr::memmem::find(remaining, &[0, 0, 0, 1]).unwrap_or(remaining.len());
         let nal = &remaining[..end];
         if nal.is_empty() {
             return Err("invalid_video_frame");
@@ -554,15 +551,19 @@ mod tests {
         let p_slice = [0, 0, 0, 1, 0x41, 0b1100_0000];
         let b_slice = [0, 0, 0, 1, 0x41, 0b1010_0000];
         let b_slice_all = [0, 0, 0, 1, 0x41, 0b1001_1100];
+        let mut late_b_slice = p_slice.to_vec();
+        late_b_slice.resize(65_534, 0x55);
+        late_b_slice.extend_from_slice(&b_slice);
         // When: inspecting complete access units before WebRTC delivery.
         let p_result = validate_access_unit(&p_slice);
         let b_results = [
             validate_access_unit(&b_slice),
             validate_access_unit(&b_slice_all),
+            validate_access_unit(&late_b_slice),
         ];
         // Then: P slices pass and both B slice encodings fail closed.
         assert_eq!(p_result, Ok(true));
-        assert_eq!(b_results, [Err("unsupported_frame_reordering"); 2]);
+        assert_eq!(b_results, [Err("unsupported_frame_reordering"); 3]);
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl Preparation {
         {
             return Err("motion_frame_invalid");
         }
-        let mut graph = filter::Graph::new();
+        let mut graph = crate::filter_graph::single_threaded();
         let mut args = format!(
             "video_size={}x{}:pix_fmt={}:time_base=1/90000:pixel_aspect={}/{}:frame_rate={}/{}",
             parameters.width,

@@ -839,6 +839,36 @@ fn changing_codec_or_backwards_camera_clock_fails_only_preview() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_motion_and_audio_conversion_do_not_spawn_per_cpu_pools() {
+    // Given: An idle helper and a camera requiring both video filtering and audio conversion.
+    let camera = RtspCamera::start("H264_PCMU");
+    let directory = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start(false);
+    let tasks = format!("/proc/{}/task", helper.child.id());
+    let threads = || std::fs::read_dir(&tasks).unwrap().count();
+    let idle = threads();
+
+    // When: Motion has processed a frame and the AAC recorder is active on that input.
+    helper.success(json!({"command": "start_recording", "recording_id": "clip",
+        "rtsp_url": camera.url, "output_path": directory.path().join("clip.mp4"),
+        "audio_mode": "aac", "connect_timeout_s": 5.0, "io_timeout_s": 5.0 }));
+    helper.start_motion(&camera, 5.0);
+    let read =
+        helper.success(json!({"command": "read_motion", "threshold": 0.1, "wait_timeout_s": 5.0}));
+    assert_eq!(read["frame_available"], true);
+    let active = threads();
+    helper.stop_recording("clip");
+    helper.success(json!({"command": "stop_motion"}));
+    helper.success(json!({"command": "stop"}));
+    helper.wait_exit();
+
+    // Then: Only the input, motion and recording workers are needed, regardless of CPU count.
+    assert_eq!(camera.count("PLAY"), 1);
+    assert!(active <= idle + 3, "{idle} idle threads, {active} active");
+}
+
 #[test]
 fn shared_recording_copies_aac_from_the_same_motion_camera_input() {
     // Given: One synthetic H.264/AAC camera already serves native motion.

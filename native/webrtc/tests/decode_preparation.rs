@@ -4,6 +4,8 @@
 mod decode;
 #[path = "support/ffmpeg_reference.rs"]
 mod ffmpeg_reference;
+#[path = "../src/filter_graph.rs"]
+mod filter_graph;
 #[path = "../src/packet.rs"]
 mod packet;
 #[path = "../src/video_decoder.rs"]

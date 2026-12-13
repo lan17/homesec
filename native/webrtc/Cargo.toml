@@ -41,6 +41,7 @@ clap = { version = "4", features = ["derive"] }
 ffmpeg-next = { version = "=9.0.0", default-features = false, features = ["codec", "filter", "format", "software-resampling", "software-scaling", "static"] }
 futures-util = "0.3"
 h264-reader = "0.8"
+memchr = "2"
 mio = { version = "1", features = ["net", "os-poll"] }
 # FFmpeg's bindgen enables clang-sys runtime loading; the OpenCV generator must
 # use the same mode when Cargo unifies their build dependencies.

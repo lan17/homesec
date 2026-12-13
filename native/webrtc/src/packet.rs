@@ -11,7 +11,7 @@ pub(crate) fn is_annex_b(data: &[u8]) -> bool {
 /// trailing zero bytes to the caller's framing or diagnostic policy.
 pub(crate) fn annex_b_nals(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     fn split_start_code(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-        let marker = bytes.windows(3).position(|window| window == [0, 0, 1])?;
+        let marker = memchr::memmem::find(bytes, &[0, 0, 1])?;
         let start = if marker > 0 && bytes[marker - 1] == 0 {
             marker - 1
         } else {
@@ -72,6 +72,23 @@ mod tests {
         // Then: Each start code is consumed exactly once, even at the end.
         assert_eq!(nals, [&[7, 0][..], &[], &[8, 0], &[]]);
         assert_eq!(annex_b_nals(&[7, 0, 0]).next(), None);
+    }
+
+    #[test]
+    fn annex_b_finds_mixed_start_codes_across_large_slice_boundaries() {
+        // Given: A large slice followed by a split three- or four-byte marker.
+        for marker in [&[0, 0, 1][..], &[0, 0, 0, 1]] {
+            let mut bytes = vec![0, 0, 0, 1, 0x65];
+            bytes.resize(65_535, 0x55);
+            bytes.extend_from_slice(marker);
+            bytes.extend_from_slice(&[0x61, 0x80]);
+            // When: Scanning to the next slice.
+            let mut nals = annex_b_nals(&bytes);
+            // Then: The marker belongs to neither slice.
+            assert_eq!(nals.next(), Some(&bytes[4..65_535]));
+            assert_eq!(nals.next(), Some(&[0x61, 0x80][..]));
+            assert_eq!(nals.next(), None);
+        }
     }
 
     #[test]
