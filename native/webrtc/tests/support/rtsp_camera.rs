@@ -1,7 +1,15 @@
 use ffmpeg_next::{Rational, Rescale};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct FrozenClocks {
+    pub(crate) video: AtomicBool,
+    pub(crate) audio: AtomicBool,
+}
 
 /// An RTSP/TCP camera at the actual source boundary, without a media subprocess.
 pub(crate) struct RtspCamera {
@@ -14,6 +22,10 @@ pub(crate) struct RtspCamera {
 
 impl RtspCamera {
     pub(crate) fn start(codec: &'static str) -> Self {
+        Self::start_with_clock_freeze(codec, Arc::default())
+    }
+
+    pub(crate) fn start_with_clock_freeze(codec: &'static str, frozen: Arc<FrozenClocks>) -> Self {
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -41,8 +53,9 @@ impl RtspCamera {
                                 .push(socket.try_clone().unwrap());
                             let calls = Arc::clone(&calls);
                             let url = url.clone();
+                            let frozen = Arc::clone(&frozen);
                             workers.push(thread::spawn(move || {
-                                serve_rtsp_camera(socket, &url, codec, calls)
+                                serve_rtsp_camera(socket, &url, codec, calls, frozen)
                             }));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -134,6 +147,7 @@ fn serve_rtsp_camera(
     url: &str,
     codec: &str,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    frozen: Arc<FrozenClocks>,
 ) {
     use std::sync::{
         Arc, Mutex,
@@ -390,6 +404,7 @@ fn serve_rtsp_camera(
             let stop = Arc::clone(&streaming_stop);
             let nals = nals.clone();
             let codec = codec.to_owned();
+            let frozen = Arc::clone(&frozen);
             streaming = Some(thread::spawn(move || {
                 if transport_stream {
                     stream_mpegts(writer, stop, video_channel);
@@ -405,11 +420,18 @@ fn serve_rtsp_camera(
                     }
                     let audio_writer = Arc::clone(&writer);
                     let audio_stop = Arc::clone(&stop);
+                    let frozen = Arc::clone(&frozen);
                     Some(thread::spawn(move || {
                         if let Some(codec) = copied_audio {
                             stream_copy_audio(audio_writer, audio_stop, audio_channel, codec);
                         } else {
-                            stream_aac(audio_writer, audio_stop, audio_channel, broken_audio);
+                            stream_aac(
+                                audio_writer,
+                                audio_stop,
+                                audio_channel,
+                                broken_audio,
+                                &frozen.audio,
+                            );
                         }
                     }))
                 } else {
@@ -435,7 +457,7 @@ fn serve_rtsp_camera(
                         Arc::clone(&stop),
                         video_channel,
                         nals,
-                        partial_idr,
+                        &frozen.video,
                         stale_pps || changing_preview || codec == "UNTIMED_INITIAL_IDR",
                         &codec,
                     );
@@ -460,7 +482,7 @@ fn stream_h264(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     nals: Vec<Vec<u8>>,
-    partial_idr: bool,
+    freeze_clock: &AtomicBool,
     inband_parameters: bool,
     mode: &str,
 ) {
@@ -488,6 +510,7 @@ fn stream_h264(
             }
         }
     }
+    let partial_idr = mode == "PARTIAL_IDR";
     let mut sequence = if partial_idr { 2_u16 } else { 1_u16 };
     let single_gop = mode == "UNTIMED_INITIAL_IDR";
     let mut timestamp = if single_gop { 360_000_u32 } else { 0 };
@@ -514,8 +537,10 @@ fn stream_h264(
             timestamp = 0;
         }
         let packet_timestamp = match (mode, frame_index) {
-            ("CLOCK_REPEATED", 14) => timestamp - 9000,
-            ("CLOCK_REPEATED", 15) => timestamp - 18_000,
+            ("CLOCK_REPEATED" | "CLOCK_OVERLAP", 14) => timestamp - 9000,
+            ("CLOCK_REPEATED" | "CLOCK_OVERLAP", 15) => timestamp - 18_000,
+            // After the ties, the camera rewinds by 323 ms, then advances normally.
+            ("CLOCK_OVERLAP", 16..) => timestamp - 3 * 9000 - 29_071,
             ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
             _ => timestamp,
         };
@@ -569,7 +594,9 @@ fn stream_h264(
             }
             sequence = sequence.wrapping_add(1);
         }
-        timestamp = timestamp.wrapping_add(9000);
+        if !freeze_clock.load(std::sync::atomic::Ordering::Acquire) {
+            timestamp = timestamp.wrapping_add(9000);
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -615,6 +642,7 @@ fn stream_aac(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     broken: bool,
+    freeze_clock: &AtomicBool,
 ) {
     let packets = if broken {
         vec![vec![0xff; 8]]
@@ -639,7 +667,9 @@ fn stream_aac(
             return;
         }
         sequence = sequence.wrapping_add(1);
-        timestamp = timestamp.wrapping_add(1024);
+        if !freeze_clock.load(std::sync::atomic::Ordering::Acquire) {
+            timestamp = timestamp.wrapping_add(1024);
+        }
         thread::sleep(Duration::from_micros(21_333));
     }
 }
