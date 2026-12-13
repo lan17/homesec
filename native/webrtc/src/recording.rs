@@ -46,9 +46,17 @@ impl StreamConfig {
     /// Check optional history before committing anything to the MP4. A damaged
     /// earlier picture must not prevent a clean live start at the next IDR.
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn accepts_buffered_video(&self, packet: &ffmpeg::Packet) -> bool {
-        matches!(&self.video, Some(VideoConfig::H264(config))
-            if packet.data().is_some_and(|data| config.validate_packet(data, packet.is_key()).is_ok()))
+    pub(crate) fn accepts_buffered_video(
+        &self,
+        packet: &ffmpeg::Packet,
+        require_picture: bool,
+    ) -> bool {
+        let (Some(VideoConfig::H264(config)), Some(data)) = (&self.video, packet.data()) else {
+            return false;
+        };
+        config
+            .validate_packet(data, packet.is_key())
+            .is_ok_and(|picture| !require_picture || picture)
     }
 
     pub fn copy(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
@@ -433,7 +441,9 @@ impl Mp4Recorder {
         let keyframe = packet.is_key();
         if let Some(video) = &stream.video {
             match video {
-                VideoConfig::H264(config) => config.validate_packet(data, keyframe)?,
+                VideoConfig::H264(config) => {
+                    config.validate_packet(data, keyframe)?;
+                }
                 VideoConfig::Hevc(config) => {
                     let picture = config.validate_packet(data, keyframe)?;
                     if !self.started && keyframe {
@@ -808,21 +818,24 @@ struct H264Config {
 }
 
 impl H264Config {
-    fn validate_packet(&self, data: &[u8], keyframe: bool) -> Result<()> {
+    /// Valid parameter sets or access unit delimiters alone do not prove a new picture.
+    fn validate_packet(&self, data: &[u8], keyframe: bool) -> Result<bool> {
         let nals = match self.length_bytes {
             Some(length_bytes) => length_prefixed_nals(data, length_bytes)?,
             None => annex_b_nals(data)?,
         };
         validate_idr_slices(&nals, keyframe)?;
+        let mut picture = false;
         for nal in nals {
             match nal[0] & 31 {
+                1..=5 if nal.len() > 1 && nal[0] & 0x80 == 0 => picture = true,
                 7 | 8 if !self.parameter_sets.iter().any(|original| original == nal) => {
                     return Err("recording_parameters_changed");
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(picture)
     }
 }
 

@@ -106,7 +106,9 @@ discards its buffer. No additional RTSP connection or continuous disk write is n
 The embedded capture time includes the buffered lead-in. The recorder waits for
 fresh video before writing history. It checks backwards from the first live picture
 and any preceding live audio, discarding older groups across a clock reset or
-damaged picture. A stalled camera cannot publish a clip from history alone.
+damaged picture. Headers alone cannot confirm live video. If the first live
+packet is unusable, the writer can still start from a fresh keyframe on the
+same connection. A stalled camera cannot publish a clip from history alone.
 The first writer attempt for each event can use history, even if an earlier
 event's retry delay postponed it. Retries and rotations skip history. The
 configured rotation interval counts live time from recorder readiness, so the

@@ -103,31 +103,37 @@ impl Replay {
 
     // Work backwards from the first live timestamps. A camera clock reset
     // invalidates the older timeline, including a GOP straddling the reset.
-    pub(super) fn validate(&mut self, video: &StreamConfig, live: &VecDeque<Packet>) {
-        let first_dts = |track| {
-            live.iter()
-                .find(|p| p.track == track)
-                .and_then(|p| p.packet.dts())
+    pub(super) fn validate(&mut self, video: &StreamConfig, live: &mut VecDeque<Packet>) {
+        let mut video_dts = None;
+        let mut audio_dts = None;
+        let mut valid = |item: &Packet, require_picture: bool| {
+            let packet = &item.packet;
+            let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) else {
+                return false;
+            };
+            let next = match item.track {
+                Track::Video => &mut video_dts,
+                Track::Audio => &mut audio_dts,
+            };
+            packet.duration() > 0
+                && pts >= dts
+                && next.replace(dts).is_none_or(|later| dts < later)
+                && (item.track != Track::Video
+                    || video.accepts_buffered_video(packet, require_picture))
         };
-        let mut video_dts = first_dts(Track::Video);
-        let mut audio_dts = first_dts(Track::Audio);
-        for (index, group) in self.0.iter().enumerate().rev() {
-            for item in group.packets.iter().rev() {
-                let packet = &item.packet;
-                let next = match item.track {
-                    Track::Video => &mut video_dts,
-                    Track::Audio => &mut audio_dts,
-                };
-                if packet.duration() <= 0
-                    || !matches!((packet.dts(), packet.pts()), (Some(dts), Some(pts)) if pts >= dts)
-                    || next.is_some_and(|later| packet.dts() >= Some(later))
-                    || (item.track == Track::Video && !video.accepts_buffered_video(packet))
-                {
-                    self.0.drain(..=index);
-                    return;
-                }
-                *next = packet.dts();
-            }
+        // The pending queue ends with the first live video packet. If the
+        // lead-in is damaged, preserve a usable IDR after the bad packet.
+        if let Some(index) = live.iter().rposition(|item| !valid(item, true)) {
+            live.drain(..=index);
+            self.0.clear();
+            return;
+        }
+        if let Some(index) = self
+            .0
+            .iter()
+            .rposition(|group| !group.packets.iter().rev().all(|item| valid(item, false)))
+        {
+            self.0.drain(..=index);
         }
     }
 
@@ -194,9 +200,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn broken_history_cannot_poison_a_later_decodable_start() {
-        // Given: A real H.264 IDR and its stream metadata.
+    fn h264_keyframe() -> (StreamConfig, Encoded) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
         let mut input = format::input(&path).unwrap();
@@ -205,6 +209,76 @@ mod tests {
             .find(|(s, p)| s.parameters().id() == ffmpeg_next::codec::Id::H264 && p.is_key())
             .unwrap();
         let video = StreamConfig::copy(stream.parameters(), stream.time_base()).unwrap();
+        (video, key)
+    }
+
+    #[test]
+    fn only_a_valid_live_picture_can_continue_a_buffered_clip() {
+        // Given: Decodable history and AVCC packets with invalid framing, no picture or no duration.
+        let (video, key) = h264_keyframe();
+        let now = Instant::now();
+        let mut history = History::new(5.0, None).unwrap().unwrap();
+        history.push(Track::Video, &Arc::new(key), now);
+        for (data, duration) in [
+            ([0, 0, 0, 9, 0x41, 0x80], 1),
+            ([0, 0, 0, 2, 0x09, 0xf0], 1),
+            ([0, 0, 0, 2, 0x41, 0x80], 0),
+        ] {
+            let mut packet = Encoded::copy(&data);
+            packet.set_dts(Some(1000));
+            packet.set_pts(Some(1000));
+            packet.set_duration(duration);
+            let mut live = VecDeque::from([Packet {
+                track: Track::Video,
+                packet: Arc::new(packet),
+            }]);
+
+            // When: The unusable video packet is first in the live queue.
+            let mut replay = history.snapshot(now);
+            replay.validate(&video, &mut live);
+
+            // Then: Startup waits for a new live keyframe without writing a stale prefix.
+            assert!(replay.start().is_none(), "{data:?}");
+            assert!(live.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_leading_audio_preserves_the_first_live_keyframe() {
+        // Given: An untimed audio packet immediately before a fresh live IDR.
+        let (video, mut key) = h264_keyframe();
+        let now = Instant::now();
+        let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
+            .unwrap()
+            .unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        key.set_pts(Some(1000));
+        key.set_dts(Some(1000));
+        let mut live = VecDeque::from([
+            Packet {
+                track: Track::Audio,
+                packet: packet(false, 1),
+            },
+            Packet {
+                track: Track::Video,
+                packet: Arc::new(key),
+            },
+        ]);
+
+        // When: The writer checks the join.
+        let mut replay = history.snapshot(now);
+        replay.validate(&video, &mut live);
+
+        // Then: The invalid audio cannot poison an independent live start.
+        assert!(replay.start().is_none());
+        assert_eq!(live.len(), 1);
+        assert!(live[0].packet.is_key());
+    }
+
+    #[test]
+    fn broken_history_cannot_poison_a_later_decodable_start() {
+        // Given: A real H.264 IDR and its stream metadata.
+        let (video, key) = h264_keyframe();
         let now = Instant::now();
         let next = now + Duration::from_secs(1);
 
@@ -229,7 +303,7 @@ mod tests {
             good.set_pts(Some(1));
             history.push(Track::Video, &Arc::new(good), next);
             let mut replay = history.snapshot(next);
-            replay.validate(&video, &VecDeque::new());
+            replay.validate(&video, &mut VecDeque::new());
 
             // Then: Only the fresh keyframe is eligible for the writer.
             assert_eq!(replay.start().unwrap().1, next);

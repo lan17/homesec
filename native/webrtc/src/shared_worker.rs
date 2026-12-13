@@ -1422,7 +1422,7 @@ fn record(
             bytes += packet.packet.size();
             pending.push_back(packet);
             if picture {
-                replay.validate(&video, &pending);
+                replay.validate(&video, &mut pending);
                 break;
             }
             if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
