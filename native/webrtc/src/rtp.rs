@@ -108,10 +108,7 @@ impl H264Assembler {
             return None;
         }
         if packet.payload.is_empty() {
-            self.recovering = true;
-            self.damaged = true;
-            self.data.clear();
-            self.fragment_start = None;
+            self.discard_damaged_frame();
             return None;
         }
         let new_frame = self.timestamp != Some(packet.timestamp);
@@ -125,22 +122,23 @@ impl H264Assembler {
             self.damaged = false;
             self.keyframe = false;
         }
-        if self.expected_sequence.is_some_and(|v| v != packet.sequence) {
-            self.recovering = true;
-            self.damaged = true;
-        }
+        let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
         self.expected_sequence = Some(packet.sequence.wrapping_add(1));
-        if !self.damaged && !self.append_payload(packet.payload) {
-            self.damaged = true;
-            self.recovering = true;
-            self.data.clear();
+        if gap || self.damaged || !self.append_payload(packet.payload) {
+            self.discard_damaged_frame();
+            return None;
         }
         if !packet.marker {
             return None;
         }
-        if self.damaged || self.fragment_start.is_some() || self.data.is_empty() {
+        if self.fragment_start.is_some() {
+            self.discard_damaged_frame();
+            return None;
+        }
+        if self.data.is_empty() {
+            // An empty aggregate has no partial picture to discard. A complete
+            // keyframe at this same timestamp can still restore the stream.
             self.recovering = true;
-            self.data.clear();
             return None;
         }
         let keyframe = self.keyframe && self.sps.is_some() && self.pps.is_some();
@@ -166,6 +164,14 @@ impl H264Assembler {
             keyframe,
             data: output,
         })
+    }
+
+    fn discard_damaged_frame(&mut self) {
+        // A fragment offset is valid only for the assembly buffer that owns it.
+        self.fragment_start = None;
+        self.data.clear();
+        self.damaged = true;
+        self.recovering = true;
     }
 
     fn append_payload(&mut self, payload: &[u8]) -> bool {
@@ -374,6 +380,36 @@ mod tests {
         let recovered = assembler.push(packet(5, 27000, true, &[0x65, 2]));
         // Then: invalid media and dependent frames drop until a fresh keyframe.
         assert!(empty.is_none() && end.is_none() && dependent.is_none());
+        assert!(recovered.unwrap().keyframe);
+    }
+
+    #[test]
+    fn empty_aggregate_allows_a_complete_keyframe_at_the_same_timestamp() {
+        // Given: A camera has announced valid parameter sets.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        // When: An empty STAP-A precedes the actual picture.
+        let empty = assembler.push(packet(3, 9000, true, &[0x78]));
+        let idr = assembler.push(packet(4, 9000, true, &[0x65, 1]));
+        // Then: The aggregate is ignored and the complete keyframe is available.
+        assert!(empty.is_none());
+        assert!(idr.unwrap().keyframe);
+    }
+
+    #[test]
+    fn early_marker_discards_the_open_fragment_until_a_fresh_keyframe() {
+        // Given: A camera ends a frame before its last fragment is complete.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let partial = assembler.push(packet(3, 9000, true, &[0x7c, 0x85, 1]));
+
+        // When: The late end fragment arrives on the same timestamp, followed by new video.
+        let late = assembler.push(packet(4, 9000, true, &[0x7c, 0x45, 2]));
+        let dependent = assembler.push(packet(5, 18000, true, &[0x61, 1]));
+        let recovered = assembler.push(packet(6, 27000, true, &[0x65, 3]));
+
+        // Then: Incomplete and dependent pictures are dropped and decoding can resume.
+        assert!(partial.is_none() && late.is_none() && dependent.is_none());
         assert!(recovered.unwrap().keyframe);
     }
 
