@@ -130,5 +130,6 @@ class RecordingRoots:
                             for source in self._roots[root]
                         )
                     ]
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
+            # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
             logger.warning("Recording directory unavailable for recovery: %s", root)

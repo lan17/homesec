@@ -13,6 +13,7 @@ import pytest
 
 from homesec.errors import NotifyError
 from homesec.interfaces import RecordingSource
+from homesec.models.alert import Alert
 from homesec.models.clip import Clip, ClipStateData
 from homesec.models.config import (
     AlertPolicyConfig,
@@ -29,6 +30,7 @@ from homesec.models.filter import FilterConfig, FilterOverrides, FilterResult
 from homesec.models.handoff import HandoffStatus
 from homesec.models.storage import StorageUploadResult
 from homesec.models.vlm import AnalysisResult, VLMConfig
+from homesec.notifiers.multiplex import NotifierEntry
 from homesec.pipeline import ClipPipeline, handoff
 from homesec.plugins.alert_policies.default import DefaultAlertPolicy, DefaultAlertPolicySettings
 from homesec.plugins.analyzers.openai import OpenAIConfig
@@ -1368,8 +1370,15 @@ class TestClipPipelineSemaphores:
 
 
 def native_pipeline(
-    config: Config, repo: ClipRepository, mocks: PipelineMocks, clip: Clip
+    config: Config,
+    repo: ClipRepository,
+    mocks: PipelineMocks,
+    clip: Clip,
+    *,
+    entries: list[NotifierEntry] | None = None,
+    pruner: MockRetentionPruner | None = None,
 ) -> ClipPipeline:
+    root = RecordingRoot(clip.local_path.parent, clip.camera_name, lambda path: clip)
     pipeline = ClipPipeline(
         config=config,
         storage=mocks.storage,
@@ -1378,10 +1387,11 @@ def native_pipeline(
         vlm_plugin=mocks.vlm,
         notifier=mocks.notifier,
         alert_policy=make_alert_policy(config),
-        retention_pruner=MockRetentionPruner(),
+        retention_pruner=pruner or MockRetentionPruner(),
+        notifier_entries=entries,
+        recordings=RecordingRoots([root]),
     )
-    root = RecordingRoot(clip.local_path.parent, clip.camera_name, lambda path: clip)
-    pipeline.start_recovery(RecordingRoots([root]))
+    pipeline.start_recovery()
     return pipeline
 
 
@@ -1547,7 +1557,9 @@ async def test_native_upload_rechecks_ownership_and_file_after_waiting_for_capac
         await state.shutdown()
 
 
+@pytest.mark.parametrize("reject_startup", [False, True])
 async def test_runtime_recovers_an_offline_camera_without_a_new_callback(
+    reject_startup: bool,
     base_config: Config,
     native_clip: Clip,
     mocks: PipelineMocks,
@@ -1565,7 +1577,10 @@ async def test_runtime_recovers_an_offline_camera_without_a_new_callback(
             pass
 
         async def start(self) -> None:
-            pass
+            if reject_startup:
+                # Another source may fail while this camera's files are already visible.
+                await asyncio.sleep(0.2)
+                raise RuntimeError("preflight rejected")
 
         async def shutdown(self, timeout: float | None = None) -> None:
             pass
@@ -1594,13 +1609,105 @@ async def test_runtime_recovers_an_offline_camera_without_a_new_callback(
                 await asyncio.sleep(0.01)
 
         try:
-            await assembler.start_bundle(runtime)
-            await asyncio.wait_for(uploaded(), 5)
+            if reject_startup:
+                with pytest.raises(RuntimeError, match="preflight rejected"):
+                    await assembler.start_bundle(runtime)
+            else:
+                await assembler.start_bundle(runtime)
+                await asyncio.wait_for(uploaded(), 5)
         finally:
             await assembler.shutdown_bundle(runtime)
 
-        # Then: The source-independent scanner submitted the clip through the existing stages.
-        assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.SETTLED
-        assert mocks.storage.put_count == mocks.filter.detect_count == mocks.vlm.analyze_count == 1
+        # Then: Only a runtime that passed preflight may process the backlog.
+        if reject_startup:
+            assert await repo.get_clip(native_clip.clip_id) is None
+            assert mocks.storage.put_count == 0
+        else:
+            assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.SETTLED
+            assert (
+                mocks.storage.put_count == mocks.filter.detect_count == mocks.vlm.analyze_count == 1
+            )
     finally:
         await state.shutdown()
+
+
+async def test_native_shutdown_drains_notifier_thread_while_sibling_is_in_backoff(
+    base_config: Config, native_clip: Clip, mocks: PipelineMocks, postgres_dsn: str
+) -> None:
+    # Given: One notifier is retrying while another is blocked in a provider thread.
+    base_config.retry.max_attempts = 2
+    base_config.retry.backoff_s = 20
+    started, finished = asyncio.Event(), asyncio.Event()
+    unblock = threading.Event()
+
+    class SlowNotifier(MockNotifier):
+        async def send(self, alert: Alert) -> None:
+            started.set()
+            await asyncio.to_thread(unblock.wait, 10)
+            finished.set()
+
+    entries = [
+        NotifierEntry("retry", MockNotifier(simulate_failure=True)),
+        NotifierEntry("slow", SlowNotifier()),
+    ]
+    store = PostgresStateStore(postgres_dsn)
+    assert await store.initialize()
+    try:
+        await reset_store_tables(store)
+        events = create_event_store_for_postgres_state_store(store)
+        repo = ClipRepository(store, events)
+        pipeline = native_pipeline(base_config, repo, mocks, native_clip, entries=entries)
+        pipeline.on_new_clip(native_clip)
+
+        async def in_backoff() -> None:
+            while True:
+                history = await events.get_events(native_clip.clip_id)
+                if any(e.event_type == EventType.NOTIFICATION_FAILED for e in history):
+                    return
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(in_backoff(), 3)
+
+        # When: Cancellation interrupts the retry immediately and also reaches the slow send.
+        shutdown = asyncio.create_task(pipeline.shutdown(timeout=0))
+        try:
+            done, _ = await asyncio.wait([shutdown], timeout=0.2)
+            assert not done
+        finally:
+            unblock.set()
+            await asyncio.wait_for(shutdown, 3)
+
+        # Then: The running provider drained, and cancellation did not settle the recording.
+        assert finished.is_set()
+        assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.BUSY
+    finally:
+        unblock.set()
+        await store.shutdown()
+
+
+async def test_native_arrival_triggers_retention_before_processing_capacity(
+    base_config: Config, native_clip: Clip, mocks: PipelineMocks
+) -> None:
+    # Given: The only processing slot is reserved by an earlier live callback.
+    base_config.concurrency.max_clips_in_flight = 1
+    pruner = MockRetentionPruner()
+    pipeline = native_pipeline(
+        base_config, make_repository(base_config, mocks), mocks, native_clip, pruner=pruner
+    )
+    pipeline.on_new_clip(native_clip)
+    other = native_clip.model_copy(
+        update={
+            "clip_id": "other",
+            "completion_id": uuid4(),
+            "local_path": native_clip.local_path.parent / "second" / "other.mp4",
+        }
+    )
+
+    # When: Another recording arrives in a different directory while there is no capacity.
+    pipeline.on_new_clip(other)
+    await pipeline.shutdown()
+
+    # Then: The normal single-flight prune still learns about both directories immediately.
+    assert pruner.registered_clip_local_paths == [native_clip.local_path, other.local_path]
+    assert pruner.reasons == ["clip_arrived"]

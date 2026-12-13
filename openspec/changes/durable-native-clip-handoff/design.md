@@ -45,7 +45,7 @@ Publication remains: write `.partial` → freeze metadata → successful trailer
 
 ### 2. Discover files through the source boundary, independently of new capture
 
-The RTSP source exposes its configured recording roots through a narrow optional typed source capability wired by `RuntimeAssembler`; pipeline/core does not parse RTSP configuration or import protocol modules. A runtime-owned reconciler starts when the processing pipeline is available, before awaiting camera connections. Live completion hints wake that same bounded path; they are not durable acknowledgements.
+The RTSP source exposes its configured recording roots through a narrow optional typed source capability wired by `RuntimeAssembler`; pipeline/core does not parse RTSP configuration or import protocol modules. The pipeline accepts live hints as sources start. It begins historical discovery only after source startup checks pass, without waiting for camera connections. Live hints wake the same bounded path and carry no durable acknowledgement.
 
 Deduplicate configured roots and enumerate top-level completed MP4s, matching the current flat native layout. Keep an incremental directory iterator/cursor between batches and eventually restart the pass to see new files; do not repeatedly take the first N entries or build a list of all paths. Yield between bounded inspection/database batches. A single root's error must not abort others. Use an off-loop, short-lived mode of the existing helper for local MP4 metadata inspection with fixed concurrency, deadline, cancellation/kill cleanup, no network opening, and no external media CLI. Current bundled FFmpeg already enables the `mov` demuxer and `file` protocol.
 

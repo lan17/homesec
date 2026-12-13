@@ -176,16 +176,25 @@ class ClipRepository:
         """Run a short local unlink under a current receipt and product-state guard."""
         if self._handoffs is None:
             return False
+        # The database guard is read-only. Losing the commit reply cannot
+        # undo a successful unlink or justify pruning another file in its place.
+        deleted = False
+
+        def guarded_unlink(state: ClipStateData) -> bool:
+            nonlocal deleted
+            deleted = unlink(state)
+            return deleted
+
         try:
-            return await asyncio.wait_for(
-                self._handoffs.prune_if_settled(clip, unlink),
+            await asyncio.wait_for(
+                self._handoffs.prune_if_settled(clip, guarded_unlink),
                 timeout=_HANDOFF_TIMEOUT_S,
             )
         except Exception as exc:
             logger.warning(
                 "Native retention guard failed for %s (%s)", clip.clip_id, type(exc).__name__
             )
-            return False
+        return deleted
 
     async def initialize_clip(self, clip: Clip) -> ClipStateData:
         """Create initial state + record clip received event."""

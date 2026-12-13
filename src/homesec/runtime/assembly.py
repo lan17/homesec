@@ -109,6 +109,7 @@ class RuntimeAssembler:
                 notifier=notifier,
                 alert_policy=alert_policy,
                 retention_pruner=retention_pruner,
+                recordings=recordings,
                 notifier_entries=notifier_entries,
             )
             pipeline.set_event_loop(asyncio.get_running_loop())
@@ -128,7 +129,6 @@ class RuntimeAssembler:
                 pipeline=pipeline,
                 sources=sources,
                 sources_by_camera=sources_by_camera,
-                recordings=recordings,
             )
         except Exception:
             await self._cleanup_partial_build(
@@ -144,9 +144,6 @@ class RuntimeAssembler:
         """Start runtime sources and fail fast on startup preflight errors."""
         started_sources: list[ClipSource] = []
         startup_errors: list[tuple[str, Exception]] = []
-
-        if runtime.recordings is not None:
-            runtime.pipeline.start_recovery(runtime.recordings)
 
         for source in runtime.sources:
             camera_name = getattr(source, "camera_name", source.__class__.__name__)
@@ -173,6 +170,7 @@ class RuntimeAssembler:
                 started_sources.append(source)
 
         if not startup_errors:
+            runtime.pipeline.start_recovery()
             return
 
         await self._safe_shutdown_sources(started_sources)

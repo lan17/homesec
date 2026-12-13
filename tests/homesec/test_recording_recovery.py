@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from asyncpg.transaction import Transaction
 
 from homesec.models.clip import Clip
 from homesec.models.handoff import HandoffStatus
@@ -88,7 +89,7 @@ async def test_offline_recovery_makes_progress_across_batches_with_two_runtimes(
     unblock = asyncio.Event()
     finished = asyncio.Event()
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         nonlocal running, peak
         running += 1
         peak = max(peak, running)
@@ -202,7 +203,7 @@ async def test_uncertain_claim_cannot_downgrade_and_receipt_retry_skips_provider
     repo.lose_receipt = True
     calls: list[int] = []
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         calls.append(len(repo.claims))
 
     # When: Filesystem reconciliation retries both uncertain writes.
@@ -235,7 +236,7 @@ async def test_outage_keeps_fresh_work_live_and_coalesces_on_reconnect(
     calls: list[str] = []
     started, restored, replayed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         calls.append(file.clip.clip_id)
         if file.clip == live:
             started.set()
@@ -280,7 +281,7 @@ async def test_interruption_releases_instead_of_acknowledging(
     repo.lose_lease = failure == "lease_loss"
     next_stage: list[str] = []
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         if failure == "exception":
             raise RuntimeError("interrupted")
         await asyncio.Event().wait()
@@ -354,8 +355,12 @@ async def test_retention_requires_current_receipt_identity_and_separate_object(
     assert clip.local_path.exists() is not removed
 
 
+@pytest.mark.parametrize("lose_copy_reply", [False, True])
 async def test_copy_seen_before_canonical_path_cannot_starve_recovery(
-    tmp_path: Path, repository: ClipRepository
+    tmp_path: Path,
+    repository: ClipRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    lose_copy_reply: bool,
 ) -> None:
     # Given: Postgres has a recoverable ownerless recording and its copy scans first.
     original = publish(tmp_path, "capture")
@@ -374,11 +379,20 @@ async def test_copy_seen_before_canonical_path_cannot_starve_recovery(
     calls: list[Clip] = []
     found = asyncio.Event()
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         calls.append(file.clip)
         found.set()
 
-    # When: Two available slots allow inspection to overlap the first claim.
+    commit = Transaction.commit
+
+    async def lose_first_reply(transaction: Transaction) -> None:
+        monkeypatch.setattr(Transaction, "commit", commit)
+        await commit(transaction)
+        raise ConnectionError("copy claim reply lost")
+
+    # When: The copy's claim is refused, possibly losing its response.
+    if lose_copy_reply:
+        monkeypatch.setattr(Transaction, "commit", lose_first_reply)
     worker = RecordingRecovery(roots, repository, 2, process)
     worker.start()
     try:
@@ -402,7 +416,7 @@ async def test_delayed_live_callback_does_not_override_known_receipt_during_outa
     repo = FaultRepository(known)
     calls: list[str] = []
 
-    async def process(file: Recording) -> None:
+    async def process(file: Recording, _live: bool) -> None:
         calls.append(file.clip.clip_id)
 
     worker = RecordingRecovery(roots, repo, 1, process)
@@ -422,3 +436,153 @@ async def test_delayed_live_callback_does_not_override_known_receipt_during_outa
 
     # Then: The same runtime does not start unclaimed work for a known receipt.
     assert len(repo.claims) == 2 and not calls
+
+
+async def test_copy_cannot_replace_unconfirmed_receipt_after_outage(tmp_path: Path) -> None:
+    # Given: A live run finished offline. Its copy comes first in the next scan.
+    original = publish(tmp_path, "capture")
+    copied = tmp_path / "backup"
+    copied.mkdir()
+    (copied / original.local_path.name).write_bytes(original.local_path.read_bytes())
+
+    def read(path: Path) -> Clip:
+        return original.model_copy(update={"local_path": path})
+
+    roots = RecordingRoots([RecordingRoot(p, "porch", read) for p in (copied, tmp_path)])
+    repo = FaultRepository(HandoffStatus.UNAVAILABLE, HandoffStatus.UNAVAILABLE)
+    calls: list[Clip] = []
+
+    async def process(file: Recording, _live: bool) -> None:
+        calls.append(file.clip)
+
+    worker = RecordingRecovery(roots, repo, 2, process)
+    worker.publish(original)
+
+    async def offline_attempt_finished() -> None:
+        while len(repo.claims) < 2:
+            await asyncio.sleep(0.01)
+
+    # When: The database comes back and the copy is seen before the original.
+    try:
+        await asyncio.wait_for(offline_attempt_finished(), 3)
+        worker.start()
+        await asyncio.wait_for(repo.settled.wait(), 3)
+    finally:
+        await worker.shutdown(1)
+
+    # Then: Reconcile the original token without repeating provider effects.
+    assert calls == [original]
+    assert repo.receipts == [repo.claims[0][1]]
+
+
+async def test_copy_of_running_recording_does_not_block_other_roots(tmp_path: Path) -> None:
+    # Given: A slow recording, its duplicate and unrelated work in scan order.
+    primary, mirror, other = (tmp_path / name for name in ("primary", "mirror", "other"))
+    for directory in (primary, mirror, other):
+        directory.mkdir()
+    slow = publish(primary, "slow")
+    (mirror / slow.local_path.name).write_bytes(slow.local_path.read_bytes())
+    ready = publish(other, "ready")
+
+    def read(path: Path) -> Clip:
+        return ready if path == ready.local_path else slow.model_copy(update={"local_path": path})
+
+    roots = RecordingRoots([RecordingRoot(p, "porch", read) for p in (primary, mirror, other)])
+    release, delivered = asyncio.Event(), asyncio.Event()
+    calls: list[Clip] = []
+
+    async def process(file: Recording, _live: bool) -> None:
+        calls.append(file.clip)
+        if file.clip == slow:
+            await release.wait()
+        else:
+            delivered.set()
+
+    # When: A second slot is available while the first attempt is blocked.
+    worker = RecordingRecovery(roots, FaultRepository(), 2, process)
+    worker.start()
+    try:
+        await asyncio.wait_for(delivered.wait(), 2)
+    finally:
+        release.set()
+        await worker.shutdown(1)
+
+    # Then: The second slot processed unrelated work without waiting for the first.
+    assert calls == [slow, ready]
+
+
+def test_loop_in_one_recording_root_does_not_abort_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: A directory starts looping after configuration, as reported by Python <=3.12.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    healthy = publish(tmp_path, "healthy")
+    roots = RecordingRoots(
+        [RecordingRoot(p, "porch", lambda _: healthy) for p in (broken, tmp_path)]
+    )
+    resolve = Path.resolve
+
+    def resolve_path(path: Path, strict: bool = False) -> Path:
+        if path == broken:
+            raise RuntimeError("Symlink loop")
+        return resolve(path, strict=strict)
+
+    # When: Recovery enumerates both roots.
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+    paths = [path for batch in roots.batches() for path in batch]
+
+    # Then: The healthy root is still scanned in this pass.
+    assert paths == [healthy.local_path]
+
+
+@pytest.mark.parametrize("race", ["reply_lost", "already_removed"])
+async def test_retention_counts_unlink_even_when_guard_cannot_confirm(
+    tmp_path: Path, repository: ClipRepository, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    # Given: Two settled recordings, with space for exactly one local copy.
+    clips = {name: publish(tmp_path, name) for name in ("first", "second")}
+    for clip in clips.values():
+        token = uuid4()
+        assert clip.completion_id is not None
+        assert await repository.claim_handoff(clip, token) == HandoffStatus.CLAIMED
+        with repository.handoff_attempt(clip, token):
+            await repository.record_upload_completed(
+                clip.clip_id, f"remote:{clip.clip_id}", None, 1
+            )
+            await repository.mark_done(clip.clip_id)
+        assert await repository.settle_handoff(clip.completion_id, token) == HandoffStatus.SETTLED
+    first, second = clips["first"].local_path, clips["second"].local_path
+
+    def inspect(path: Path) -> Clip:
+        if path == first and race == "already_removed":
+            path.unlink()
+        return clips[path.stem]
+
+    roots = RecordingRoots([RecordingRoot(tmp_path, "porch", inspect)])
+    size = first.stat().st_size
+    pruner = LocalRetentionPruner(
+        repository=repository,
+        recordings=roots,
+        local_clip_dirs=[tmp_path],
+        max_local_size_bytes=size,
+    )
+    commit = Transaction.commit
+
+    async def lose_reply(transaction: Transaction) -> None:
+        await commit(transaction)
+        if not first.exists():
+            raise ConnectionError("lost database reply after unlink")
+
+    # When: The first file is gone before the database guard finishes.
+    with monkeypatch.context() as patch:
+        if race == "reply_lost":
+            patch.setattr(Transaction, "commit", lose_reply)
+        summary = await pruner.prune_once(reason="test")
+
+    # Then: The first deletion reached the cap, so the newer file must survive.
+    assert not first.exists() and second.exists()
+    assert summary.deleted_files == int(race == "reply_lost")
+    assert summary.skipped_missing_race == int(race == "already_removed")
+    assert summary.reclaimed_bytes == size
+    assert not summary.blocked_over_limit

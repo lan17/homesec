@@ -351,6 +351,9 @@ class LocalRetentionPruner:
                 break
             try:
                 if not await self._unlink(candidate):
+                    # Another pass can remove the file during inspection or
+                    # while waiting for the database guard. Count that race too.
+                    candidate.local_path.lstat()
                     logger.info("Retention preserved unverified recording: %s", candidate.clip_id)
                     continue
                 deleted_files += 1

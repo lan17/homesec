@@ -65,6 +65,7 @@ class ClipPipeline:
         alert_policy: AlertPolicy,
         retention_pruner: RetentionPruner,
         notifier_entries: list[NotifierEntry] | None = None,
+        recordings: RecordingRoots | None = None,
     ) -> None:
         """Initialize pipeline with all dependencies."""
         self._config = config
@@ -79,7 +80,16 @@ class ClipPipeline:
 
         # Track in-flight processing
         self._tasks: set[asyncio.Task[None]] = set()
-        self._recovery: RecordingRecovery | None = None
+        self._recovery = (
+            RecordingRecovery(
+                recordings,
+                repository,
+                config.concurrency.max_clips_in_flight,
+                self._process_recording,
+            )
+            if recordings is not None
+            else None
+        )
         self._retention_prune_task: asyncio.Task[None] | None = None
 
         # Concurrency limits
@@ -171,19 +181,15 @@ class ClipPipeline:
         if self._retention_prune_task is task:
             self._retention_prune_task = None
 
-    def start_recovery(self, roots: RecordingRoots) -> None:
-        """Start recovery with the runtime, independently of camera connectivity."""
-        self._recovery = RecordingRecovery(
-            roots,
-            self._repository,
-            self._config.concurrency.max_clips_in_flight,
-            self._process_recording,
-        )
-        self._recovery.start()
+    def start_recovery(self) -> None:
+        """Start historical discovery once all source startup checks have passed."""
+        if self._recovery is not None:
+            self._recovery.start()
 
-    async def _process_recording(self, recording: Recording) -> None:
+    async def _process_recording(self, recording: Recording, live: bool) -> None:
         clip = recording.clip
-        self.request_retention_prune(reason="clip_arrived", clip_local_path=clip.local_path)
+        if not live:
+            self.request_retention_prune(reason="clip_arrived", clip_local_path=clip.local_path)
         await self._process_clip(clip, identity=recording.identity)
 
     def _create_task(self, loop: asyncio.AbstractEventLoop, clip: Clip) -> None:
@@ -193,11 +199,12 @@ class ClipPipeline:
                 self._recovery.publish(clip)
             else:
                 logger.error("Missing recovery owner for recording %s", clip.clip_id)
-            return
-        task = loop.create_task(self._process_clip(clip))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        task.add_done_callback(self._log_task_exception)
+        else:
+            task = loop.create_task(self._process_clip(clip))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(self._log_task_exception)
+        # Retention must see arrivals even when all processing slots are occupied.
         self.request_retention_prune(reason="clip_arrived", clip_local_path=clip.local_path)
 
     def _log_task_exception(self, task: asyncio.Task[None]) -> None:
@@ -444,7 +451,14 @@ class ClipPipeline:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
+            # Fan-out cleanup or shutdown can cancel this waiter again. The
+            # submitted provider may own a thread that cancellation cannot stop.
+            drain = asyncio.gather(task, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
             raise
 
     async def _upload_stage(self, clip: Clip) -> UploadOutcome | UploadError:

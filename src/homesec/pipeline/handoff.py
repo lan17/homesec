@@ -39,7 +39,7 @@ class RecordingRecovery:
         roots: RecordingRoots,
         repository: ClipRepository,
         capacity: int,
-        process: Callable[[Recording], Awaitable[None]],
+        process: Callable[[Recording, bool], Awaitable[None]],
     ) -> None:
         self._roots = roots
         self._repository = repository
@@ -84,10 +84,15 @@ class RecordingRecovery:
         if len(self._active) >= self._capacity:
             return
         attempt = self._pending.get(key)
-        if attempt is None or attempt.clip != clip:
-            attempt = _Attempt(clip, live, uuid4(), unconfirmed=attempt is not None)
-        else:
+        if attempt is not None and attempt.clip == clip:
             self._pending.pop(key)
+        elif attempt is not None and attempt.finished:
+            # A copy must not displace a finished run awaiting its receipt.
+            return
+        else:
+            # An uncertain claim on a copy may have been refused. Allow the
+            # canonical path to claim, but never downgrade to unowned work.
+            attempt = _Attempt(clip, live, uuid4(), unconfirmed=attempt is not None)
         self._active[key] = attempt
         task = asyncio.create_task(self._deliver(key, attempt, file))
         self._tasks.add(task)
@@ -123,6 +128,8 @@ class RecordingRecovery:
                                 key
                                 and (active := self._active.get(key))
                                 and active.clip != file.clip
+                                and active.processing is None
+                                and not active.finished
                             ):
                                 if self._stopping:
                                     return
@@ -249,8 +256,10 @@ class RecordingRecovery:
         with self._repository.handoff_attempt(clip, token, degraded=degraded) as owner:
             attempt.owner = owner
             attempt.identity = file.identity
-            processing = asyncio.ensure_future(self._process(file))
+            processing = asyncio.ensure_future(self._process(file, attempt.live))
         attempt.processing = processing
+        # A duplicate path only needs to wait for admission, never for providers.
+        self._space.set()
         try:
             while not processing.done():
                 interval = _RETRY_INTERVAL if degraded else _LEASE_SECONDS / 3
