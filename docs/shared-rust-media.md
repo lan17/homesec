@@ -133,8 +133,11 @@ The embedded capture time includes the buffered lead-in. The recorder waits for
 fresh video before writing history. It checks backwards from the first live
 picture and the first live audio timestamp. A clock reset, a timestamp gap
 longer than the ten-second history limit, or a damaged picture discards the
-affected group and earlier history. If the buffer includes audio and video arrives
-first, the writer waits up to 200 ms for sound to allow for low-rate AAC.
+affected group and earlier history. With stream-clock G.711 conversion the writer
+can repair one repeated video timestamp by moving it forward one tick, provided
+the next packet leaves room. If video arrives first, the writer waits for audio
+using the last buffered audio packet's duration plus 50% for jitter. The normal
+minimum is 200 ms, capped at half the remaining startup time.
 If audio stays silent, the writer keeps the video lead-in and skips the
 unverified buffered audio. Headers alone cannot confirm live video. If the first
 live packet is unusable, the writer can still start from a fresh keyframe on the
@@ -245,7 +248,10 @@ decode and timeout failures do not establish a camera's connection limit.
 The source counts a connection until its last owner detaches or the owning
 process exits. If a separate motion reader would leave no verified room for the
 recorder, motion waits for the shared input's first frame within the camera's
-connect and I/O timeouts.
+connect and I/O timeouts. When motion shares a wall-clock or G.711 recording
+input, it uses the recorder's first-keyframe budget even if a spare connection
+is available. That budget is the larger of ten seconds and the sum of the
+connect and I/O timeouts. A stalled input still expires on its I/O deadline.
 
 Runtime, readiness and Test Connection use the same source-owned helper selection:
 the existing WebRTC helper override is honored even when preview is disabled;

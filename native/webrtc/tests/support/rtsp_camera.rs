@@ -223,7 +223,9 @@ fn serve_rtsp_camera(
         "H264_MP2" => Some("mp2"),
         "H264_MP3" => Some("mp3"),
         "H264_PCMA" | "H264_PCMA_REWINDS" => Some("pcm_alaw"),
-        "H264_PCMU" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => Some("pcm_mulaw"),
+        "H264_PCMU" | "H264_PCMU_TIES" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => {
+            Some("pcm_mulaw")
+        }
         "H264_OPUS" => Some("libopus"),
         _ => None,
     };
@@ -566,7 +568,7 @@ fn stream_h264(
             ("CLOCK_OVERLAP", 16..) => timestamp - 3 * 9000 - 29_071,
             ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
             // Once per second, repeat a timestamp then rewind by 330 ms.
-            ("H264_PCMA_REWINDS", n) if n % 10 == 5 => timestamp - 9_000,
+            ("H264_PCMA_REWINDS" | "H264_PCMU_TIES", n) if n % 10 == 5 => timestamp - 9_000,
             ("H264_PCMA_REWINDS", n) if n % 10 == 6 => timestamp - 2 * 9_000 - 29_700,
             _ => timestamp,
         };

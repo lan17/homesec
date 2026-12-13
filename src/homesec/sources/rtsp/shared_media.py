@@ -412,10 +412,13 @@ class _SharedMotionClient:
                 response = self.helper.request_cancellable(
                     command, timeout_s=timeout_s, cancel_event=cancel_event, **fields
                 )
+                reply = _MotionReply.model_validate(response.model_dump())
                 if response.ok:
                     with self.owner._lock:
                         self.pre_roll_profile = profile
-                return _MotionReply.model_validate(response.model_dump())
+                    if profile is not None and profile.uses_compatible_input:
+                        reply.recording_startup_timeout_s = _RECORDING_STARTUP_TIMEOUT_S
+                return reply
         # Consuming a frame may wait on slow detection. Keep cancellation free
         # to detach it; the native owner ID rejects a delayed old dispatch.
         response = self.helper.request_cancellable(

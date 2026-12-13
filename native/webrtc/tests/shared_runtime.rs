@@ -166,6 +166,8 @@ impl Helper {
         motion["pre_roll_s"] = json!(5);
         motion["audio_mode"] = json!(audio_mode);
         motion["timestamp_mode"] = json!(timestamp_mode);
+        motion["repair_small_stream_dts"] =
+            json!(timestamp_mode == "stream" && audio_mode == "aac");
         // Do not count a queue of old frames as live time after a new writer starts.
         motion["frame_queue_size"] = json!(1);
         self.success(motion);
@@ -622,14 +624,14 @@ fn wallclock_motion_waits_for_a_keyframe_after_the_handshake_deadline() {
     // Given: Media arrives promptly but the first complete IDR takes over two seconds.
     let camera = RtspCamera::start("DELAYED_IDR");
     let mut helper = Helper::start(false);
-    let mut motion = Helper::start_motion_request(&camera, 2.0);
-    motion["io_timeout_s"] = json!(2.0);
+    let mut motion = Helper::start_motion_request(&camera, 1.0);
+    motion["io_timeout_s"] = json!(1.0);
     motion["timestamp_mode"] = json!("wallclock");
     motion["pre_roll_s"] = json!(5.0);
 
-    // When: Motion opens the negotiated input with the default transport deadlines.
+    // When: Motion opens the negotiated input with one-second connect and I/O deadlines.
     helper.success(motion);
-    let observation = helper.success(json!({"command":"discard_frame","wait_timeout_s":4.0}));
+    let observation = helper.success(json!({"command":"discard_frame","wait_timeout_s":5.0}));
 
     // Then: It gets a frame on the original connection within the startup budget.
     assert_eq!(observation["frame_available"], true);
@@ -948,6 +950,7 @@ fn record_motion_pre_roll(
             "command": "start_recording", "recording_id": id,
             "rtsp_url": camera.url, "output_path": path,
             "audio_mode": audio_mode, "timestamp_mode": timestamp_mode,
+            "repair_small_stream_dts": timestamp_mode == "stream" && audio_mode == "aac",
             "connect_timeout_s": 5.0, "io_timeout_s": 5.0
         })
     };
@@ -1045,6 +1048,18 @@ fn assert_motion_pre_roll(
             "{audio_codec:?} sample times {pair:?}"
         );
     }
+}
+
+#[test]
+fn converted_audio_on_shared_stream_keeps_pre_roll_across_isolated_video_ties() {
+    // Given: A G.711 camera repeats one video timestamp in each one-second GOP.
+    let directory = tempfile::tempdir().unwrap();
+
+    // When: Preflight keeps the camera clock and the live writer can repair each tie.
+    let (clip, _) = record_motion_pre_roll(directory.path(), "H264_PCMU_TIES", "aac", "stream");
+
+    // Then: The converted audio spans the five-second lead-in and continues into live video.
+    assert!(decoded_aac_samples(&clip, 8_000) >= 6 * 8_000);
 }
 
 #[test]
@@ -1669,13 +1684,18 @@ fn converted_audio_on_shared_stream_time_preserves_a_clip_when_the_camera_closes
     let camera = RtspCamera::start("H264_PCMU_LATE_CLOSE");
     let directory = tempfile::tempdir().unwrap();
     let clip = directory.path().join("early-end.mp4");
-    let mut helper = Helper::start(false);
+    let mut helper = Helper::start(true);
     let mut motion = Helper::start_motion_request(&camera, 5.0);
     motion["repair_small_stream_dts"] = json!(true);
     motion["pre_roll_s"] = json!(5.0);
     motion["audio_mode"] = json!("aac");
     helper.success(motion);
     helper.success(json!({"command":"discard_frame","wait_timeout_s":5.0}));
+
+    helper.success(json!({"command":"start", "rtsp_url":camera.url,
+        "repair_small_stream_dts":true,
+        "preview_settings":{"video_codec":"h264","audio_enabled":true},
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
 
     // When: The input ends while the writer is converting audio.
     helper.success(json!({"command":"start_recording","recording_id":"clip",
@@ -1687,7 +1707,9 @@ fn converted_audio_on_shared_stream_time_preserves_a_clip_when_the_camera_closes
             == false
     });
 
-    // Then: The same finalization policy as the separate writer preserves both tracks.
+    // Then: Preview reports the camera failure while recording preserves both tracks.
+    let status = helper.success(json!({"command":"status"}));
+    assert_eq!(status["error_code"], "rtsp_source_failed");
     helper.stop_recording("clip");
     assert_eq!(camera.count("PLAY"), 1);
     assert_decode(&clip, false);

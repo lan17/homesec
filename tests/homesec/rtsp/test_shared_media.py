@@ -2370,25 +2370,27 @@ def test_failed_separate_writer_keeps_the_shared_input_retryable(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("mode", "readiness_poll", "frame_timeout_s"),
+    ("mode", "readiness_poll", "frame_timeout_s", "slots"),
     [
-        ("delayed_first_frame", False, 0.04),
-        ("delayed_first_frame", True, 0.04),
-        ("slow_first_observation", False, 5.0),
+        ("delayed_first_frame", False, 0.04, 1),
+        ("delayed_first_frame", True, 0.04, 1),
+        ("slow_first_observation", False, 5.0, 1),
+        ("delayed_first_frame", False, 0.04, 2),
+        ("delayed_first_frame", True, 0.04, 2),
     ],
-    ids=["late-keyframe", "reconnect", "slow-detection"],
+    ids=["late-keyframe", "reconnect", "slow-detection", "shared-pre-roll", "shared-reconnect"],
 )
-def test_late_first_frame_keeps_a_one_connection_camera_warm(
-    tmp_path: Path, mode: str, readiness_poll: bool, frame_timeout_s: float
+def test_late_first_frame_keeps_the_recording_input_warm(
+    tmp_path: Path, mode: str, readiness_poll: bool, frame_timeout_s: float, slots: int
 ) -> None:
-    # Given: One proven connection and a camera whose first keyframe or detection takes time.
+    # Given: A camera with a slow first frame and optionally a spare session for preview.
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     url = profile().input_url
     admission = CameraSessionAdmission()
     admission.configure(
         limit=None,
-        validated_sessions=1,
+        validated_sessions=slots,
         motion_shared_url=url,
         recording_shared_url=url,
         stop_preview=lambda: None,
@@ -2408,6 +2410,12 @@ def test_late_first_frame_keeps_a_one_connection_camera_warm(
         admission=admission,
     )
     recording = recorder(session, helper, admission)
+    if slots == 2:
+        selected = profile("pcm_alaw", "aac").model_copy(update={"timestamp_mode": "wallclock"})
+        recording.configure_profile(
+            selected, video_codec="h264", audio_codec="pcm_alaw", shared_pre_roll=True
+        )
+        session.configure_pre_roll(selected, 5.0)
     output = tmp_path / "motion.mp4"
     try:
         # When: The camera delivers a late first frame on the original subscription.

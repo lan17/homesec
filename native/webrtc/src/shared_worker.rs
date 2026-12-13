@@ -97,8 +97,13 @@ impl Hub {
             CameraEvent::ReadEnded(end) => {
                 self.recording_input_end = Some(end);
                 self.history = None;
-                // Keep queued packets available in decode order, but signal
-                // disconnection when every accepted packet has been consumed.
+                // Only recorders drain on disconnect. Tell live consumers why the
+                // camera stopped before dropping their senders.
+                for id in ["motion", "preview"] {
+                    if let Some(consumer) = self.consumers.get(id) {
+                        fail(&consumer.failure, end.code());
+                    }
+                }
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
@@ -546,7 +551,7 @@ impl SharedRuntime {
                 let readiness = if input.mode == InputMode::Capture(DtsPolicy::Strict) {
                     connect
                 } else {
-                    connect + io
+                    recording_startup_timeout(connect, io)
                 };
                 let history = History::new(pre_roll_s, audio_mode)?;
                 let Feed {
@@ -1438,7 +1443,15 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
-    let mut pending = replay.join(&video, &metadata, &packets, startup_deadline, failure, stop)?;
+    let mut pending = replay.join(
+        &video,
+        &metadata,
+        &packets,
+        startup_deadline,
+        failure,
+        stop,
+        dts_policy,
+    )?;
     let historical_start = replay.start();
     let mut history = replay.into_packets();
     let mut converter = None;

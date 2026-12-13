@@ -78,6 +78,8 @@ class _MotionReply(HelperMessage):
     observation: MotionObservation | None = None
     motion_hardware_decode: bool = False
     frame_available: bool = False
+    # Set locally by the shared adapter when motion opens the recording input.
+    recording_startup_timeout_s: float = Field(default=0.0, ge=0, le=_MAX_NATIVE_WAIT_S)
 
 
 class _MotionHelper(Protocol):
@@ -133,6 +135,7 @@ class RustMotionInput:
         self._admission = admission
         self._stop_event = stop_event
         self._ready_deadline = 0.0
+        self._warming_recorder = False
         self._lock = RLock()
         self._helper: _MotionHelper | None = None
         self._url: str | None = None
@@ -214,8 +217,7 @@ class RustMotionInput:
             ):
                 self._close_helper()
                 return "camera_session_budget_exceeded"
-            if use_shared:
-                self._ready_deadline = time.monotonic() + self._connect_timeout + self._io_timeout
+            started_at = time.monotonic()
             reply = self._helper.request(
                 "start",
                 timeout_s=2.0,
@@ -226,6 +228,11 @@ class RustMotionInput:
                 io_timeout_s=self._io_timeout,
                 **fields,
             )
+            if use_shared:
+                self._warming_recorder = reply.recording_startup_timeout_s > 0
+                self._ready_deadline = started_at + max(
+                    self._connect_timeout + self._io_timeout, reply.recording_startup_timeout_s
+                )
             return None if reply.ok else "motion_worker_refused"
         except CaptureProtocolMismatch:
             raise
@@ -321,8 +328,12 @@ class RustMotionInput:
                 timeout_s > 0
                 and self._using_shared
                 and not self._has_frame
-                and self._admission is not None
-                and not self._admission.can_replace_motion(self)
+                and (
+                    self._warming_recorder
+                    or (
+                        self._admission is not None and not self._admission.can_replace_motion(self)
+                    )
+                )
             ):
                 # A new connection can still be discovering its streams or waiting
                 # for the first keyframe. Restarting it at each frame timeout can
