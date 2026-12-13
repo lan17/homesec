@@ -45,7 +45,12 @@ impl History {
         }
         Ok((seconds > 0.0).then(|| Self {
             window: Duration::from_secs_f64(seconds),
-            audio: audio == Some(RecordingAudioMode::Copy),
+            // Buffer the source packets. One converter per clip processes
+            // the prefix and the live queue without restarting the encoder.
+            audio: matches!(
+                audio,
+                Some(RecordingAudioMode::Copy | RecordingAudioMode::Aac)
+            ),
             groups: VecDeque::new(),
             bytes: 0,
             count: 0,

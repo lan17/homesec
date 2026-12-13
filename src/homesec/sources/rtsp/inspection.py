@@ -67,6 +67,7 @@ class InspectionRequest(InspectionModel):
     root: str | None = Field(default=None, max_length=4096)
     filename: str | None = Field(default=None, max_length=255)
     report_capture_protocol: bool | None = None
+    report_wallclock_aac_pre_roll: bool | None = None
     rtsp_url: str | None = Field(default=None, max_length=8192)
     operation_timeout_s: float | None = Field(default=None, gt=0, le=3600)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
@@ -262,6 +263,7 @@ class InspectionReply(HelperMessage):
     inspection_version: int | None = None
     capture_protocol_version: int | None = None
     recording_completion_version: int | None = None
+    wallclock_aac_pre_roll: bool = False
     inspection: InspectionEvidence | None = None
 
 
@@ -345,6 +347,7 @@ class InspectionGroup:
         self._lock = Lock()
         self._helper: HelperClient[InspectionRequest, InspectionReply] | None = None
         self._trial: Path | None = None
+        self.wallclock_aac_pre_roll = False
 
     def __enter__(self) -> InspectionGroup:
         self._deadline = time.monotonic() + self._total_timeout_s
@@ -431,6 +434,7 @@ class InspectionGroup:
             "inspect_capabilities",
             timeout_s=min(2.0, self._check_remaining()),
             report_capture_protocol=True,
+            report_wallclock_aac_pre_roll=True,
         )
         if not proof.ok:
             raise InspectionFailure(proof.error_code or "helper_failure", terminal=True)
@@ -445,6 +449,7 @@ class InspectionGroup:
             or not proof.inspection.baseline_ready()
         ):
             raise InspectionFailure("local_capability_unavailable", terminal=True)
+        self.wallclock_aac_pre_roll = proof.wallclock_aac_pre_roll
 
     def request(self, command: str, *, timeout_s: float, **fields: object) -> InspectionEvidence:
         try:

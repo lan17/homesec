@@ -1036,6 +1036,8 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
                 outcome.recording_profile,
                 video_codec=recording_probe.video_codec if recording_probe is not None else None,
                 audio_codec=recording_probe.audio_codec if recording_probe is not None else None,
+                shared_pre_roll=self.pre_roll_s > 0
+                and outcome.diagnostics.session_mode == "single_stream",
             )
 
         if (

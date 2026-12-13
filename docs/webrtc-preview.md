@@ -210,11 +210,13 @@ software. Nonempty deprecated stream flags retain separate inputs.
 
 ## Shared recording lifecycle
 
-Eligible H.264 copy profiles with optional AAC-LC or AC-3 audio can share their
-input. The helper also handles additional audio copy formats, AAC conversion,
-HEVC copy, and wall-clock capture through independent recording inputs.
-Wall-clock recording opens a separate RTSP connection. Each recorder starts,
-rotates, and finalizes clips through the same native protocol.
+Eligible H.264 inputs with optional AAC-LC or AC-3 audio can share one
+connection. With [motion pre-roll](shared-rust-media.md#motion-pre-roll),
+the same input can also use wall-clock timestamps and convert G.711 audio
+to AAC. A matching shared preview uses the selected recording clock even
+when it opens the camera first. HEVC and other audio profiles use independent
+recording inputs. Each recorder starts, rotates and finalizes clips through
+the same native protocol.
 
 Each native clip starts at a real IDR, preserves copied compressed packets and
 their presentation/decode timestamps, and keeps one audio/video epoch. Native

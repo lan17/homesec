@@ -75,7 +75,24 @@ The helper supports at most two selected stream URLs and two simultaneous record
 
 Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. Preview and live-only recordings wait for a complete keyframe. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
 
-The recorder shares stream-clock H.264 copy profiles with optional AAC-LC or AC-3 audio when the camera is eligible. Separate native recorders handle the other negotiated profiles, including HEVC copy, additional audio copy formats, AAC conversion, and wall-clock timestamps. A shared writer failure selects the separate native input after ownership is resolved. The preflight-selected audio mode and clock are sent as typed settings. Wall-clock capture uses its own RTSP connection. A separate stream-clock recorder can repair an isolated backward DTS step up to 50 ms while preserving the PTS–DTS offset. Larger or consecutive clock reversals still fail the clip. When a separate camera input reaches EOF or stops sending packets after recording starts, the native writer drains and finalizes the validated media. During a motion outage, the source checks for that completion between reconnect attempts and hands off the confirmed clip. Deprecated stream flags still select separate input ownership and have no effect on media arguments.
+The recorder can share H.264 video with no audio or copied AAC-LC or AC-3.
+With motion pre-roll enabled it can also share wall-clock capture and convert
+G.711 A-law or μ-law to AAC. Preflight chooses the audio mode and clock.
+For a shared input, the first consumer opens the camera with that clock,
+even if WebRTC preview starts first. Wall-clock mode uses packet arrival
+time and advances tied timestamps by one tick per track. A clock reset
+still breaks continuity.
+
+Separate native recorders handle HEVC, other audio profiles and configurations
+that cannot share the input. A shared writer failure selects the separate
+native input after ownership is resolved. Separate stream-clock recorders and
+shared G.711 conversion can repair an isolated backward DTS step up to 50 ms
+while preserving the PTS–DTS offset. Larger or consecutive clock reversals still
+fail the clip. On EOF or read timeout these recorders and wall-clock recorders
+drain and finalize the validated media. During a motion outage, the source
+checks for that completion between reconnect attempts and hands off the confirmed
+clip. Deprecated stream flags still select separate input ownership and have
+no effect on media arguments.
 
 The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packets, embeds the completion document, writes the MP4 trailer, flushes, and syncs the file. The helper then publishes the final name without overwriting it and syncs the containing directory. Normal stop, health checks and rotation require a matching completion reply before Python emits the live callback. A lost startup or stop reply keeps the uncertain writer under supervision until its closure or the helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
 
@@ -90,11 +107,20 @@ On eligible cameras, preflight first tries one main stream for both motion and r
 This can increase CPU use and change motion sensitivity on cameras that previously
 used a smaller substream. Set the value to 0 to restore the earlier stream preference
 and disable history. Hardware motion, separate inputs and incompatible recording
-profiles keep their live-only path. A helper missing the optional pre-roll capability
-logs a warning through Python and still records live.
+profiles keep their live-only path.
 
-While motion owns that shared input, Rust retains compressed video and the selected
-copy audio in RAM. Each new motion event snapshots packet references and attaches a
+Upgrade Python and the native helper together. Older helpers keep live recording
+for profiles that require wall-clock timestamps or audio conversion. On a host
+that selects hardware motion decoding, set `stream.disable_hwaccel: true` under
+the individual camera's `source.config` to use software motion. Restart the source
+and check the preflight log for `session_mode=single_stream`. For example,
+`profile=mp4:v=copy:a=aac:ts=wallclock` can now share one input. If main-stream
+decode fails validation, preflight can retry motion on the substream.
+
+While motion owns that shared input, Rust retains compressed video and source
+audio in RAM. For G.711, a single AAC encoder per clip processes buffered and
+live packets in order. Encoding starts only when recording starts.
+Each new motion event snapshots packet references and attaches a
 live queue under the same lock. Closely spaced events can reuse the same history.
 The writer starts at the keyframe at or just before the target
 when available. Each history holds up to 16 MiB of payload and 2,048 packets,
@@ -212,8 +238,8 @@ and profiles than inspection.
 
 Startup groups eligible motion, recording and WebRTC consumers by the shared
 worker's exact input URL. It tests selected main and detection streams separately.
-HLS, wall-clock recording and separate-worker configurations still require their
-own opens. Successful media reads establish the number of inputs that worked.
+HLS and separate-worker configurations still require their own opens.
+Successful media reads establish the number of inputs that worked.
 An explicit RTSP capacity refusal bounds additional opens. Authentication,
 decode and timeout failures do not establish a camera's connection limit.
 The source counts a connection until its last owner detaches or the owning

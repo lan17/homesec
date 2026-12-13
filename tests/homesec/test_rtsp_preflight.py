@@ -154,8 +154,82 @@ def test_shared_main_preference_requires_a_shareable_recording_and_source(
     )
 
 
+@pytest.mark.parametrize(
+    ("audio_codec", "unstable", "capable", "enabled", "expected_audio", "single"),
+    [
+        ("pcm_alaw", True, True, True, "aac", True),
+        ("pcm_mulaw", False, True, True, "aac", True),
+        ("aac", True, True, True, "copy", True),
+        (None, True, True, True, "none", True),
+        ("opus", True, True, True, "aac", False),
+        ("pcm_alaw", True, False, True, "aac", False),
+        ("pcm_alaw", True, True, False, "aac", False),
+    ],
+)
+def test_shared_pre_roll_preserves_negotiated_clock_and_audio(
+    tmp_path: Path,
+    audio_codec: str | None,
+    unstable: bool,
+    capable: bool,
+    enabled: bool,
+    expected_audio: str,
+    single: bool,
+) -> None:
+    # Given: A main stream, a smaller substream and a camera with measured timestamp behavior.
+    main = "rtsp://camera/stream1"
+    sub = "rtsp://camera/stream2"
+    helper = inspection_helper(
+        tmp_path,
+        wallclock_aac_pre_roll=capable,
+        behavior=(
+            "if command == 'inspect_metadata':\n"
+            "    width = 2560 if request['rtsp_url'].endswith('/stream1') else 320\n"
+            f"    inspection = dict(kind='metadata',video_codec='h264',audio_codec={audio_codec!r},"
+            "width=width,height=240)\n"
+            "if command == 'inspect_recording':\n"
+            "    pathlib.Path(request['output_path']).write_bytes(b'media')\n"
+            f"    jitter = 8 if {unstable!r} and request['timestamp_mode'] == 'stream' else 0\n"
+            "    inspection = dict(kind='recording',finalized=True,video_packets=5,audio_packets=3,"
+            "output_bytes=5,signals=dict(non_monotonic_dts=jitter))"
+        ),
+    )
+    preflight = RTSPStartupPreflight(
+        rtsp_connect_timeout_s=2, rtsp_io_timeout_s=2, helper_path=str(helper)
+    )
+
+    # When: Preflight selects capture inputs and checks whether a viewer needs another session.
+    outcome = preflight.run(
+        camera_name="test",
+        primary_rtsp_url=main,
+        detect_rtsp_url=sub,
+        preview_rtsp_url=main,
+        shared_media=True,
+        shared_preview=True,
+        prefer_shared_main=enabled,
+    )
+
+    # Then: Only a supported main input joins all consumers on the negotiated recording clock.
+    assert not isinstance(outcome, PreflightError)
+    clock = "wallclock" if unstable else "stream"
+    assert outcome.recording_profile.timestamp_mode == clock
+    assert outcome.recording_profile.audio_mode == expected_audio
+    assert outcome.motion_profile.input_url == (main if single else sub)
+    assert outcome.diagnostics.session_mode == ("single_stream" if single else "dual_stream")
+    overlaps = [
+        r["roles"] for r in inspection_requests(tmp_path) if r["command"] == "inspect_overlap"
+    ]
+    assert [[r["role"] for r in roles] for roles in overlaps] == (
+        [["motion"]] if single else [["motion", "recording"], ["motion", "recording", "preview"]]
+    )
+    assert overlaps[0][0]["timestamp_mode"] == (clock if single else "stream")
+    if not single:
+        assert all(roles[1]["timestamp_mode"] == clock for roles in overlaps)
+
+
+@pytest.mark.parametrize("wallclock", [False, True])
 def test_shared_main_motion_decode_failure_retries_substream_and_keeps_recording(
     tmp_path: Path,
+    wallclock: bool,
 ) -> None:
     # Given: the shared main input provides packets but no decoded motion frames.
     main = "rtsp://camera/main"
@@ -166,6 +240,11 @@ def test_shared_main_motion_decode_failure_retries_substream_and_keeps_recording
             "if command == 'inspect_metadata':\n"
             "    width = 320 if request['rtsp_url'].endswith('/sub') else 1280\n"
             "    inspection = dict(kind='metadata',video_codec='h264',width=width,height=720)\n"
+            "if command == 'inspect_recording':\n"
+            "    pathlib.Path(request['output_path']).write_bytes(b'media')\n"
+            f"    jitter = 8 if {wallclock!r} and request['timestamp_mode'] == 'stream' else 0\n"
+            "    inspection = dict(kind='recording',finalized=True,video_packets=5,"
+            "audio_packets=0,output_bytes=5,signals=dict(non_monotonic_dts=jitter))\n"
             "if command == 'inspect_overlap':\n"
             "    roles = [dict(role=r['role'],ok=True,video_packets=5,"
             "frames_decoded=0 if r['rtsp_url'].endswith('/main') else 5) "
@@ -199,10 +278,17 @@ def test_shared_main_motion_decode_failure_retries_substream_and_keeps_recording
     overlaps = [
         r["roles"] for r in inspection_requests(tmp_path) if r["command"] == "inspect_overlap"
     ]
-    assert [[(r["rtsp_url"], r["kind"]) for r in roles] for roles in overlaps] == [
-        [(main, "decode")],
-        [(sub, "decode"), (main, "metadata")],
-        [(sub, "decode"), (main, "decode")],
+    clock = "wallclock" if wallclock else "stream"
+    motion = (sub, "decode", "stream")
+    recording = (main, "metadata", clock)
+    preview = (main, "decode", "stream")
+    # With separate wall-clock recording the viewer needs its own camera connection.
+    assert [
+        [(r["rtsp_url"], r["kind"], r["timestamp_mode"]) for r in roles] for roles in overlaps
+    ] == [
+        [(main, "decode", clock)],
+        [motion, recording],
+        [motion, recording, preview] if wallclock else [motion, preview],
     ]
 
 

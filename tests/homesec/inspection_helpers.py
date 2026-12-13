@@ -14,6 +14,7 @@ def inspection_helper(
     ready_version: int = 1,
     capture_version: int | None = 1,
     completion_version: int | None = 1,
+    wallclock_aac_pre_roll: bool = True,
     capabilities: dict[str, object] | None = None,
 ) -> Path:
     baseline = {
@@ -68,7 +69,9 @@ def inspection_helper(
         "    if command == 'stop': break\n"
         "    if request.get('report_capture_protocol'):\n"
         "        print(json.dumps(dict(request_id=request['request_id'],ok=True,inspection=baseline,"
-        f"capture_protocol_version={capture_version!r},recording_completion_version={completion_version!r})),flush=True)\n"
+        f"capture_protocol_version={capture_version!r}, recording_completion_version={completion_version!r},"
+        f"**({{'wallclock_aac_pre_roll':True}} if {wallclock_aac_pre_roll!r} "
+        "and request.get('report_wallclock_aac_pre_roll') else {}))),flush=True)\n"
         "        continue\n"
         "    error = None\n"
         "    inspection = None\n"

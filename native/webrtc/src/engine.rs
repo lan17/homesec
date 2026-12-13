@@ -268,6 +268,7 @@ pub fn run(options: Options) -> Result<()> {
         &serde_json::json!({"event":"ready", "media_port":candidate_addr.port(),
         "native_preview":true, "isolated_preview":true, "recording_clock_selection":true,
         "recording_completion_version":crate::completion::VERSION, "recording_pre_roll":true,
+        "wallclock_aac_pre_roll":true,
         "capture_protocol_version":crate::protocol::CAPTURE_PROTOCOL_VERSION}),
     )?;
     let mut peers: HashMap<String, Peer> = HashMap::new();
@@ -413,6 +414,7 @@ pub fn run(options: Options) -> Result<()> {
                     connect_timeout_s,
                     io_timeout_s,
                     preview_settings,
+                    timing,
                 } => {
                     if started.is_some() || pending_stop.is_some() {
                         reply = Reply::error(request.request_id, "preview_temporarily_unavailable");
@@ -433,7 +435,7 @@ pub fn run(options: Options) -> Result<()> {
                         settings.isolated_input |= native_preview && !options.shared;
                         let source = if native_preview {
                             shared
-                                .start_preview(url, connect, io, settings)
+                                .start_preview(url, connect, io, settings, timing)
                                 .map(|()| MediaInput::Shared)
                         } else {
                             RtspSource::start(url, connect, io, Arc::clone(&waker))

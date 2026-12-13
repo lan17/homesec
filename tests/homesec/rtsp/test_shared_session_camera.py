@@ -46,15 +46,21 @@ def _run_process(args: list[str]) -> Iterator[None]:
 
 @pytest.mark.subprocess
 @pytest.mark.parametrize(
-    ("with_substream", "disable_pre_roll"),
-    [(False, False), (True, False), (True, True)],
-    ids=["one-input", "shared-main-with-substream", "separate-motion"],
+    ("with_substream", "disable_pre_roll", "audio_codec"),
+    [
+        (False, False, "aac"),
+        (True, False, "aac"),
+        (True, False, "pcm_alaw"),
+        (True, True, "aac"),
+    ],
+    ids=["one-input", "shared-main-with-substream", "shared-g711", "separate-motion"],
 )
 def test_shared_capture_and_preview_respect_camera_reader_limits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_substream: bool,
     disable_pre_roll: bool,
+    audio_codec: str,
     unused_tcp_port_factory: Callable[[], int],
     unused_udp_port_factory: Callable[[], int],
 ) -> None:
@@ -166,7 +172,8 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
                         "-g",
                         "15",
                         "-c:a",
-                        "aac",
+                        audio_codec,
+                        *(["-ar", "8000", "-ac", "1"] if audio_codec == "pcm_alaw" else []),
                         "-f",
                         "rtsp",
                         "-rtsp_transport",

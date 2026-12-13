@@ -40,6 +40,11 @@ class RecordingProfile(BaseModel):
     timestamp_mode: RecordingTimestampMode = "stream"
     output_extension: Literal["mp4"] = "mp4"
 
+    @property
+    def uses_compatible_input(self) -> bool:
+        """Keep the recording clock and drain behavior on matching shared inputs."""
+        return self.timestamp_mode == "wallclock" or self.audio_mode == "aac"
+
     def profile_id(self) -> str:
         base = f"{self.container}:v={self.video_mode}:a={self.audio_mode}"
         if self.timestamp_mode == "wallclock":
@@ -48,15 +53,18 @@ class RecordingProfile(BaseModel):
 
 
 def can_share_recording(
-    profile: RecordingProfile, video_codec: str | None, audio_codec: str | None
+    profile: RecordingProfile,
+    video_codec: str | None,
+    audio_codec: str | None,
+    *,
+    shared_pre_roll: bool = False,
 ) -> bool:
     """The shared camera input supports this subset of negotiated recording profiles."""
-    return (
-        video_codec == "h264"
-        and profile.timestamp_mode == "stream"
-        and profile.audio_mode in ("copy", "none")
-        and (profile.audio_mode == "none" or audio_codec in ("aac", "ac3"))
-    )
+    if video_codec != "h264" or (profile.uses_compatible_input and not shared_pre_roll):
+        return False
+    if profile.audio_mode == "aac":
+        return audio_codec in ("pcm_alaw", "pcm_mulaw")
+    return profile.audio_mode == "none" or audio_codec in ("aac", "ac3")
 
 
 def is_mp4_audio_copy_compatible(audio_codec: str | None) -> bool:

@@ -29,7 +29,7 @@ cameras:
           # Omit deprecated ffmpeg_flags to allow shared native inputs.
           connect_timeout_s: 2.0  # RTSP connect timeout (seconds)
           io_timeout_s: 2.0       # RTSP I/O timeout (seconds)
-          disable_hwaccel: false
+          disable_hwaccel: false  # Set true for software motion when hardware prevents shared pre-roll
         motion:
           pixel_threshold: 45        # Pixel difference threshold (0-255)
           min_changed_pct: 1.0       # Min % of frame that must change (idle)

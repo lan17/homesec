@@ -156,6 +156,21 @@ impl Helper {
         self.success(Self::start_motion_request(camera, connect));
     }
 
+    fn start_buffered_motion(
+        &mut self,
+        camera: &RtspCamera,
+        audio_mode: &str,
+        timestamp_mode: &str,
+    ) {
+        let mut motion = Self::start_motion_request(camera, 5.0);
+        motion["pre_roll_s"] = json!(5);
+        motion["audio_mode"] = json!(audio_mode);
+        motion["timestamp_mode"] = json!(timestamp_mode);
+        // Do not count a queue of old frames as live time after a new writer starts.
+        motion["frame_queue_size"] = json!(1);
+        self.success(motion);
+    }
+
     fn start_recording(&mut self, camera: &RtspCamera, id: &str, path: &Path) -> Value {
         self.request(json!({ "command": "start_recording", "recording_id": id,
             "rtsp_url": camera.url, "output_path": path, "audio_mode": "none",
@@ -603,6 +618,27 @@ fn shared_preview_waits_for_a_keyframe_on_an_active_recording_input() {
 }
 
 #[test]
+fn wallclock_motion_waits_for_a_keyframe_after_the_handshake_deadline() {
+    // Given: Media arrives promptly but the first complete IDR takes over two seconds.
+    let camera = RtspCamera::start("DELAYED_IDR");
+    let mut helper = Helper::start(false);
+    let mut motion = Helper::start_motion_request(&camera, 2.0);
+    motion["io_timeout_s"] = json!(2.0);
+    motion["timestamp_mode"] = json!("wallclock");
+    motion["pre_roll_s"] = json!(5.0);
+
+    // When: Motion opens the negotiated input with the default transport deadlines.
+    helper.success(motion);
+    let observation = helper.success(json!({"command":"discard_frame","wait_timeout_s":4.0}));
+
+    // Then: It gets a frame on the original connection within the startup budget.
+    assert_eq!(observation["frame_available"], true);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn independent_recording_allows_a_keyframe_after_the_connection_deadline() {
     // Given: An RTSP camera responds promptly and sends video continuously, but
     // its first complete IDR comes after the default transport timeout.
@@ -882,25 +918,22 @@ fn shared_recording_replays_five_seconds_of_motion_history_then_continues_live()
     assert_motion_pre_roll("H264_AC3", ffmpeg_next::codec::Id::AC3, 1536);
 }
 
-fn assert_motion_pre_roll(
+fn record_motion_pre_roll(
+    directory: &Path,
     camera_mode: &'static str,
-    audio_codec: ffmpeg_next::codec::Id,
-    samples: i64,
-) {
-    use ffmpeg_next::{Rational, Rescale, codec, format};
+    audio_mode: &str,
+    timestamp_mode: &str,
+) -> (PathBuf, PathBuf) {
+    use ffmpeg_next::format;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     // Given: A 10 fps main stream with one-second GOPs has more than five seconds of history.
     let camera = RtspCamera::start(camera_mode);
-    let directory = tempfile::tempdir().unwrap();
-    let clip = directory.path().join("front_motion.mp4");
-    let next = directory.path().join("rotation.mp4");
+    let clip = directory.join("front_motion.mp4");
+    let next = directory.join("rotation.mp4");
     let id = "08446150-8ed7-4509-82c8-d941741cdab2";
     let mut helper = Helper::start(false);
-    let mut motion = Helper::start_motion_request(&camera, 5.0);
-    motion["pre_roll_s"] = json!(5);
-    motion["audio_mode"] = json!("copy");
-    helper.success(motion);
+    helper.start_buffered_motion(&camera, audio_mode, timestamp_mode);
     let advance = |helper: &mut Helper, frames| {
         for _ in 0..frames {
             let reply = helper.success(json!({"command": "discard_frame", "wait_timeout_s": 5.0}));
@@ -913,7 +946,8 @@ fn assert_motion_pre_roll(
     let recording = |id: &str, path: &Path| {
         json!({
             "command": "start_recording", "recording_id": id,
-            "rtsp_url": camera.url, "output_path": path, "audio_mode": "copy",
+            "rtsp_url": camera.url, "output_path": path,
+            "audio_mode": audio_mode, "timestamp_mode": timestamp_mode,
             "connect_timeout_s": 5.0, "io_timeout_s": 5.0
         })
     };
@@ -928,14 +962,19 @@ fn assert_motion_pre_roll(
     advance(&mut helper, 20);
     helper.success(recording("next", &next));
     helper.stop_recording(id);
+    if audio_mode == "aac" {
+        // The fresh encoder must receive audio before the rotation can finalize.
+        advance(&mut helper, 5);
+    }
     helper.stop_recording("next");
     helper.success(json!({"command": "stop"}));
     helper.wait_exit();
 
     // Then: The embedded capture interval starts at the preceding IDR and extends past the trigger.
+    wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 1);
     assert_eq!(camera.count("PLAY"), 1);
     assert_decode(&clip, false);
-    let mut output = format::input(&clip).unwrap();
+    let output = format::input(&clip).unwrap();
     let completion: Value =
         serde_json::from_str(output.metadata().get("org.homesec.completion").unwrap()).unwrap();
     let start_us = completion["start_us"].as_u64().unwrap();
@@ -949,6 +988,27 @@ fn assert_motion_pre_roll(
         "{completion}, trigger {trigger_us}"
     );
 
+    // The short rotation gets a fresh IDR without replaying the same history.
+    assert_decode(&next, false);
+    let rotation = format::input(&next).unwrap();
+    let video = rotation
+        .streams()
+        .best(ffmpeg_next::media::Type::Video)
+        .unwrap();
+    assert!(video.frames() < 10, "{} rotation frames", video.frames());
+    (clip, next)
+}
+
+fn assert_motion_pre_roll(
+    camera_mode: &'static str,
+    audio_codec: ffmpeg_next::codec::Id,
+    samples: i64,
+) {
+    use ffmpeg_next::{Rational, Rescale, codec, format};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (clip, _) = record_motion_pre_roll(directory.path(), camera_mode, "copy", "stream");
+    let mut output = format::input(&clip).unwrap();
     // Both tracks keep their original cadence across the history-to-live boundary.
     let mut video_frames = 0;
     let mut audio = Vec::new();
@@ -985,15 +1045,94 @@ fn assert_motion_pre_roll(
             "{audio_codec:?} sample times {pair:?}"
         );
     }
+}
 
-    // The immediately stopped rotation gets a fresh IDR without replaying the same history.
-    assert_decode(&next, false);
-    let rotation = format::input(&next).unwrap();
-    let video = rotation
-        .streams()
-        .best(ffmpeg_next::media::Type::Video)
-        .unwrap();
-    assert!(video.frames() < 10, "{} rotation frames", video.frames());
+#[test]
+fn wallclock_pre_roll_converts_rewinding_pcma_and_rotates_on_one_play() {
+    use ffmpeg_next::{Rescale, codec, format};
+
+    // Given: A synthetic H.264 and G.711 A-law camera rewinds both RTP clocks every second.
+    let directory = tempfile::tempdir().unwrap();
+
+    // When: Software motion and both writers share the same wall-clock input.
+    let (clip, next) =
+        record_motion_pre_roll(directory.path(), "H264_PCMA_REWINDS", "aac", "wallclock");
+
+    // Then: Both clips decode AAC, with audio spanning the buffered and live portions.
+    assert!(decoded_aac_samples(&clip, 8_000) >= 6 * 8_000);
+    assert!(decoded_aac_samples(&next, 8_000) >= 1024);
+    let mut output = format::input(&clip).unwrap();
+    let mut last_video = None;
+    let mut last_audio = None;
+    let mut video_frames = 0;
+    for (stream, packet) in output.packets() {
+        let dts = packet.dts().unwrap();
+        assert_eq!(packet.pts(), Some(dts));
+        let us = dts.rescale(stream.time_base(), (1, 1_000_000));
+        let last = match stream.parameters().id() {
+            codec::Id::H264 => {
+                if video_frames == 0 {
+                    assert!(packet.is_key());
+                    assert_eq!(us, 0);
+                }
+                video_frames += 1;
+                &mut last_video
+            }
+            codec::Id::AAC => &mut last_audio,
+            other => panic!("unexpected codec {other:?}"),
+        };
+        // Bound both clock steps and initial AAC priming, including the join.
+        if let Some(previous) = last.replace(us) {
+            assert!(
+                (1..500_000).contains(&(us - previous)),
+                "{previous} -> {us}"
+            );
+        } else {
+            assert!(us.abs() < 500_000, "first packet at {us}");
+        }
+    }
+    assert!(video_frames >= 65, "{video_frames} video frames");
+    assert!(last_video.unwrap().abs_diff(last_audio.unwrap()) < 500_000);
+}
+
+#[test]
+fn wallclock_motion_and_recording_keep_the_input_opened_by_preview() {
+    // Given: Preview opens the negotiated camera clock before motion subscribes.
+    let camera = RtspCamera::start("H264_PCMA_REWINDS");
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("after-preview.mp4");
+    let mut helper = Helper::start(true);
+    helper.success(json!({"command":"start", "rtsp_url":camera.url,
+        "timestamp_mode":"wallclock",
+        "preview_settings":{"video_codec":"h264","audio_enabled":true}}));
+    helper.start_buffered_motion(&camera, "aac", "wallclock");
+    let read = json!({"command":"read_motion","threshold":0.1,"wait_timeout_s":5.0});
+    assert_eq!(helper.success(read.clone())["frame_available"], true);
+    assert_eq!(
+        helper.success(json!({"command":"status"}))["state"],
+        "ready"
+    );
+
+    // When: The viewer leaves and a recorder starts on that input.
+    helper.success(json!({"command":"stop_preview"}));
+    helper.success(json!({"command":"start_recording","recording_id":"clip",
+        "rtsp_url":camera.url, "output_path":clip, "use_pre_roll":true,
+        "timestamp_mode":"wallclock","audio_mode":"aac",
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
+
+    // Then: More observations arrive than the queue could have retained at detach.
+    for _ in 0..5 {
+        assert_eq!(helper.success(read.clone())["frame_available"], true);
+    }
+    helper.stop_recording("clip");
+    assert_decode(&clip, false);
+    assert!(decoded_aac_samples(&clip, 8_000) >= 1024);
+    assert_eq!(camera.count("TEARDOWN"), 0);
+    helper.success(json!({"command":"stop_motion"}));
+    wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 1);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
 }
 
 #[test]
@@ -1343,8 +1482,6 @@ fn standalone_av1_recording_starts_at_an_independently_decodable_frame() {
 
 #[test]
 fn shared_recording_converts_g711_and_opus_to_aac_across_rotation() {
-    use ffmpeg_next::{codec, format, frame, media};
-
     // Given: An RTSP camera whose audio is negotiated for AAC conversion.
     ffmpeg_next::init().unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -1370,35 +1507,41 @@ fn shared_recording_converts_g711_and_opus_to_aac_across_rotation() {
         // stream. Encoder priming never pushes presentation ahead of clip zero.
         for path in &clips {
             assert_decode(path, false);
-            let mut output = format::input(path).unwrap();
-            let audio = output.streams().best(media::Type::Audio).unwrap();
-            assert_eq!(audio.parameters().id(), codec::Id::AAC);
-            assert!(audio.start_time() >= 0);
-            let audio_index = audio.index();
-            let mut decoder = codec::Context::from_parameters(audio.parameters())
-                .unwrap()
-                .decoder()
-                .audio()
-                .unwrap();
-            assert_eq!(decoder.rate(), sample_rate);
-            let mut samples = 0;
-            for (_, packet) in output
-                .packets()
-                .filter(|(stream, _)| stream.index() == audio_index)
-            {
-                decoder.send_packet(&packet).unwrap();
-                let mut decoded = frame::Audio::empty();
-                while decoder.receive_frame(&mut decoded).is_ok() {
-                    samples += decoded.samples();
-                }
-            }
-            assert!(samples >= 1024, "{mode}");
+            assert!(decoded_aac_samples(path, sample_rate) >= 1024, "{mode}");
         }
         wait_until(Duration::from_secs(3), || camera.count("TEARDOWN") == 1);
         assert_eq!(camera.count("PLAY"), 1);
     }
     helper.success(json!({"command": "stop"}));
     helper.wait_exit();
+}
+
+fn decoded_aac_samples(path: &Path, sample_rate: u32) -> usize {
+    use ffmpeg_next::{codec, format, frame, media};
+
+    let mut output = format::input(path).unwrap();
+    let audio = output.streams().best(media::Type::Audio).unwrap();
+    assert_eq!(audio.parameters().id(), codec::Id::AAC);
+    assert!(audio.start_time() >= 0);
+    let audio_index = audio.index();
+    let mut decoder = codec::Context::from_parameters(audio.parameters())
+        .unwrap()
+        .decoder()
+        .audio()
+        .unwrap();
+    assert_eq!(decoder.rate(), sample_rate);
+    let mut samples = 0;
+    for (_, packet) in output
+        .packets()
+        .filter(|(stream, _)| stream.index() == audio_index)
+    {
+        decoder.send_packet(&packet).unwrap();
+        let mut decoded = frame::Audio::empty();
+        while decoder.receive_frame(&mut decoded).is_ok() {
+            samples += decoded.samples();
+        }
+    }
+    samples
 }
 
 #[test]
@@ -1518,6 +1661,39 @@ fn independent_recordings_finalize_after_camera_eof_or_read_timeout() {
         helper.success(json!({"command":"stop"}));
         helper.wait_exit();
     }
+}
+
+#[test]
+fn converted_audio_on_shared_stream_time_preserves_a_clip_when_the_camera_closes() {
+    // Given: A motion-owned H.264 and G.711 input with a validated stream clock.
+    let camera = RtspCamera::start("H264_PCMU_LATE_CLOSE");
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("early-end.mp4");
+    let mut helper = Helper::start(false);
+    let mut motion = Helper::start_motion_request(&camera, 5.0);
+    motion["repair_small_stream_dts"] = json!(true);
+    motion["pre_roll_s"] = json!(5.0);
+    motion["audio_mode"] = json!("aac");
+    helper.success(motion);
+    helper.success(json!({"command":"discard_frame","wait_timeout_s":5.0}));
+
+    // When: The input ends while the writer is converting audio.
+    helper.success(json!({"command":"start_recording","recording_id":"clip",
+        "rtsp_url":camera.url, "output_path":clip, "use_pre_roll":true,
+        "repair_small_stream_dts":true, "audio_mode":"aac",
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
+    wait_until(Duration::from_secs(6), || {
+        helper.request(json!({"command":"recording_status", "recording_id":"clip"}))["recording_active"]
+            == false
+    });
+
+    // Then: The same finalization policy as the separate writer preserves both tracks.
+    helper.stop_recording("clip");
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_decode(&clip, false);
+    assert!(decoded_aac_samples(&clip, 8_000) >= 1024);
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
 }
 
 #[test]

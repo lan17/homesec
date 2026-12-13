@@ -77,6 +77,8 @@ enum Operation {
     InspectCapabilities {
         #[serde(default)]
         report_capture_protocol: bool,
+        #[serde(default)]
+        report_wallclock_aac_pre_roll: bool,
         backend: Option<String>,
         device: Option<String>,
     },
@@ -125,6 +127,8 @@ struct Reply {
     inspection_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_protocol_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallclock_aac_pre_roll: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recording_completion_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,23 +350,26 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     let operation_cancel = Arc::clone(&cancel);
                     let (send, receive) = mpsc::sync_channel(1);
                     let worker = thread::spawn(move || {
-                        let version = matches!(
-                            request.operation,
-                            Operation::InspectCapabilities {
-                                report_capture_protocol: true,
-                                ..
-                            }
-                        )
-                        .then_some(protocol::CAPTURE_PROTOCOL_VERSION);
-                        let outcome =
-                            execute(request.operation, operation_cancel).map_err(normalized);
                         let mut reply = Reply {
                             request_id: request.request_id,
-                            capture_protocol_version: version,
-                            recording_completion_version: version
-                                .map(|_| crate::completion::VERSION),
                             ..Reply::default()
                         };
+                        // Older supervisors reject unknown fields in inspection replies.
+                        if let Operation::InspectCapabilities {
+                            report_capture_protocol,
+                            report_wallclock_aac_pre_roll,
+                            ..
+                        } = &request.operation
+                        {
+                            reply.capture_protocol_version = report_capture_protocol
+                                .then_some(protocol::CAPTURE_PROTOCOL_VERSION);
+                            reply.recording_completion_version =
+                                report_capture_protocol.then_some(crate::completion::VERSION);
+                            reply.wallclock_aac_pre_roll =
+                                report_wallclock_aac_pre_roll.then_some(true);
+                        }
+                        let outcome =
+                            execute(request.operation, operation_cancel).map_err(normalized);
                         match outcome {
                             Ok(evidence) => {
                                 reply.ok = true;
@@ -1052,8 +1059,7 @@ fn overlap(
             };
             let mut input = match request.open(
                 Arc::clone(&cancel),
-                matches!(role.kind, RoleKind::Recording)
-                    && role.timestamp_mode == TimestampMode::Wallclock,
+                role.timestamp_mode == TimestampMode::Wallclock,
             ) {
                 Ok(input) => input,
                 Err(error) => {
