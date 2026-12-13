@@ -586,3 +586,35 @@ async def test_retention_counts_unlink_even_when_guard_cannot_confirm(
     assert summary.skipped_missing_race == int(race == "already_removed")
     assert summary.reclaimed_bytes == size
     assert not summary.blocked_over_limit
+
+
+async def test_finished_attempt_can_confirm_receipt_while_inspector_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: The live attempt finished during an outage and its inspector is now offline.
+    monkeypatch.setattr(handoff, "_RETRY_INTERVAL", 0.02)
+    clip = publish(tmp_path, "capture")
+    repo = FaultRepository(HandoffStatus.UNAVAILABLE, HandoffStatus.UNAVAILABLE)
+    calls: list[Clip] = []
+
+    def inspect(path: Path) -> Clip:
+        if calls:
+            raise TimeoutError("inspector unavailable")
+        return clip
+
+    async def process(file: Recording, _live: bool) -> None:
+        calls.append(file.clip)
+
+    # When: Postgres returns before media inspection does.
+    worker = RecordingRecovery(
+        RecordingRoots([RecordingRoot(tmp_path, "porch", inspect)]), repo, 1, process
+    )
+    worker.publish(clip)
+    try:
+        await asyncio.wait_for(repo.settled.wait(), 2)
+    finally:
+        await worker.shutdown(1)
+
+    # Then: The timer confirms the original attempt without another provider call.
+    assert calls == [clip]
+    assert repo.receipts == [repo.claims[0][1]]

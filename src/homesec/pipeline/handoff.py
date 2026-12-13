@@ -148,6 +148,11 @@ class RecordingRecovery:
     async def _deliver(self, key: UUID, attempt: _Attempt, file: Recording | None) -> None:
         clip = attempt.clip
         try:
+            if attempt.finished:
+                # This run already validated the recording and drained its providers.
+                # A receipt retry needs only its original identity and token.
+                await self._acknowledge(key, attempt, claim_required=True)
+                return
             if file is None:
                 file = await asyncio.to_thread(self._roots.inspect, clip.local_path)
             if file is None or file.clip != clip or not file.identity.matches(clip.local_path):
@@ -181,14 +186,13 @@ class RecordingRecovery:
                 if status in (HandoffStatus.CONFLICT, HandoffStatus.UNAVAILABLE):
                     logger.warning("Recording admission %s: %s", status, clip.clip_id)
                 return
-            if self._aborting and not attempt.finished:
+            if self._aborting:
                 if status == HandoffStatus.CLAIMED:
                     await self._repository.release_handoff(key, attempt.token)
                 return
-            if not attempt.finished:
-                degraded = await self._run(key, attempt, file, degraded)
-                attempt.finished = True
-            await self._acknowledge(key, attempt, degraded)
+            degraded = await self._run(key, attempt, file, degraded)
+            attempt.finished = True
+            await self._acknowledge(key, attempt, claim_required=degraded)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -292,8 +296,8 @@ class RecordingRecovery:
             attempt.owner = None
             attempt.identity = None
 
-    async def _acknowledge(self, key: UUID, attempt: _Attempt, degraded: bool) -> None:
-        if degraded:
+    async def _acknowledge(self, key: UUID, attempt: _Attempt, *, claim_required: bool) -> None:
+        if claim_required:
             status = await self._claim(attempt)
             if status != HandoffStatus.CLAIMED:
                 if status in (
@@ -302,6 +306,8 @@ class RecordingRecovery:
                     HandoffStatus.BUSY,
                 ):
                     self._remember(key, attempt)
+                elif status == HandoffStatus.CONFLICT:
+                    logger.warning("Recording receipt conflict: %s", attempt.clip.clip_id)
                 return
         status = await self._repository.settle_handoff(key, attempt.token)
         if status in (HandoffStatus.UNAVAILABLE, HandoffStatus.UNCERTAIN):
