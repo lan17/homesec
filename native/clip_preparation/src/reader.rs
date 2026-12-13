@@ -23,11 +23,42 @@ pub(crate) struct Metadata {
     pub(crate) fps: f64,
 }
 
-pub(crate) struct Sample {
-    pub(crate) data: Vec<u8>,
+pub(crate) struct Sample<T> {
+    pub(crate) data: T,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) timestamp_ms: f64,
+}
+
+// Own the FFmpeg allocation until the Python bytes copy or JPEG encode finishes.
+// Compaction invalidates the original stride, so expose only the packed slice.
+pub(crate) struct PackedBgr {
+    frame: frame::Video,
+    length: usize,
+}
+
+impl PackedBgr {
+    fn new(mut frame: frame::Video) -> Result<Self, &'static str> {
+        let length = checked_image_size(frame.width(), frame.height())
+            .ok_or("Invalid sample buffer size")?;
+        let row_size = frame.width() as usize * 3;
+        let stride = frame.stride(0);
+        if stride != row_size {
+            let height = frame.height() as usize;
+            let rows = frame.data_mut(0);
+            for y in 1..height {
+                let start = y * stride;
+                rows.copy_within(start..start + row_size, y * row_size);
+            }
+        }
+        Ok(Self { frame, length })
+    }
+}
+
+impl AsRef<[u8]> for PackedBgr {
+    fn as_ref(&self) -> &[u8] {
+        &self.frame.data(0)[..self.length]
+    }
 }
 
 pub(crate) enum JpegError {
@@ -58,6 +89,28 @@ impl Rotation {
             Self::Clockwise | Self::Counterclockwise => (height, width),
             Self::None | Self::Half => (width, height),
         }
+    }
+
+    fn apply(self, bgr: frame::Video) -> Result<frame::Video, &'static str> {
+        if matches!(self, Self::None) {
+            return Ok(bgr);
+        }
+        let (width, height) = self.dimensions(bgr.width(), bgr.height());
+        let mut oriented = allocate_bgr(width, height)?;
+        let stride = oriented.stride(0);
+        let source = bgr.data(0);
+        let source_stride = bgr.stride(0);
+        let source_width = bgr.width() as usize;
+        let source_height = bgr.height() as usize;
+        for (y, row) in oriented.data_mut(0).chunks_exact_mut(stride).enumerate() {
+            let (pixels, _) = row[..width as usize * 3].as_chunks_mut::<3>();
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let (sx, sy) = self.source_xy(x, y, source_width, source_height);
+                let offset = sy * source_stride + sx * 3;
+                pixel.copy_from_slice(&source[offset..offset + 3]);
+            }
+        }
+        Ok(oriented)
     }
 
     fn source_xy(self, x: usize, y: usize, width: usize, height: usize) -> (usize, usize) {
@@ -155,7 +208,7 @@ impl Reader {
         self.metadata
     }
 
-    pub(crate) fn read_bgr(&mut self, index: i64) -> Result<Option<Sample>, &'static str> {
+    fn oriented_bgr(&mut self, index: i64) -> Result<Option<(frame::Video, f64)>, &'static str> {
         let Some(video) = self.read_video(index) else {
             return Ok(None);
         };
@@ -167,12 +220,20 @@ impl Reader {
             video.height(),
             software::scaling::flag::Flags::BICUBIC,
         )?;
-        let (width, height) = self.rotation.dimensions(bgr.width(), bgr.height());
-        let data = packed_bgr(&bgr, self.rotation)?;
+        Ok(Some((self.rotation.apply(bgr)?, timestamp_ms)))
+    }
+
+    pub(crate) fn read_bgr(
+        &mut self,
+        index: i64,
+    ) -> Result<Option<Sample<PackedBgr>>, &'static str> {
+        let Some((frame, timestamp_ms)) = self.oriented_bgr(index)? else {
+            return Ok(None);
+        };
         Ok(Some(Sample {
-            data,
-            width,
-            height,
+            width: frame.width(),
+            height: frame.height(),
+            data: PackedBgr::new(frame)?,
             timestamp_ms,
         }))
     }
@@ -182,39 +243,26 @@ impl Reader {
         index: i64,
         max_size: i64,
         quality: Option<i64>,
-    ) -> Result<Option<Sample>, JpegError> {
-        let Some(sample) = self.read_bgr(index)? else {
+    ) -> Result<Option<Sample<Vec<u8>>>, JpegError> {
+        let Some((mut frame, timestamp_ms)) = self.oriented_bgr(index)? else {
             return Ok(None);
         };
         if max_size < i64::from(i32::MIN) {
             return Err(JpegError::SizeOverflow);
         }
-        let (width, height) = resized_dimensions(sample.width, sample.height, max_size)
+        let (width, height) = resized_dimensions(frame.width(), frame.height(), max_size)
             .ok_or(JpegError::InvalidDimensions)?;
-        let data = if (width, height) == (sample.width, sample.height) {
-            sample.data
-        } else {
-            let mut original = allocate_bgr(sample.width, sample.height)?;
-            let row_size = sample.width as usize * 3;
-            let stride = original.stride(0);
-            for (dst, src) in original
-                .data_mut(0)
-                .chunks_exact_mut(stride)
-                .zip(sample.data.chunks_exact(row_size))
-            {
-                dst[..row_size].copy_from_slice(src);
-            }
-            // Preserve full-resolution chroma in the packed BGR resize. The
-            // JPEG encoder will handle subsampling separately.
-            let scaled = scale(
-                &original,
+        if (width, height) != (frame.width(), frame.height()) {
+            // Keep aligned BGR rows for Lanczos. The encoder handles subsampling.
+            frame = scale(
+                &frame,
                 width,
                 height,
                 software::scaling::flag::Flags::LANCZOS
                     | software::scaling::flag::Flags::FULL_CHR_H_INP,
             )?;
-            packed_bgr(&scaled, Rotation::None)?
-        };
+        }
+        let data = PackedBgr::new(frame)?;
         let width_jpeg = u16::try_from(width).map_err(|_| "JPEG width is out of range")?;
         let height_jpeg = u16::try_from(height).map_err(|_| "JPEG height is out of range")?;
         let mut output = Vec::new();
@@ -224,13 +272,13 @@ impl Reader {
         // Average the whole 2x2 chroma block as libjpeg does.
         encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
         encoder
-            .encode(&data, width_jpeg, height_jpeg, ColorType::Bgr)
+            .encode(data.as_ref(), width_jpeg, height_jpeg, ColorType::Bgr)
             .map_err(|_| "Local video frame could not be JPEG encoded")?;
         Ok(Some(Sample {
             data: output,
             width,
             height,
-            timestamp_ms: sample.timestamp_ms,
+            timestamp_ms,
         }))
     }
 
@@ -488,6 +536,14 @@ fn allocate_bgr(width: u32, height: u32) -> Result<frame::Video, &'static str> {
     if unsafe { ffi::av_frame_get_buffer(output.as_mut_ptr(), 32) } < 0 {
         return Err("Could not allocate sample buffer");
     }
+    let stride = output.stride(0);
+    if stride < width as usize * 3
+        || stride
+            .checked_mul(height as usize)
+            .is_none_or(|size| size > isize::MAX as usize)
+    {
+        return Err("Invalid sample row stride");
+    }
     Ok(output)
 }
 
@@ -528,40 +584,6 @@ fn scale(
         return Err("Local video sample could not be converted");
     }
     Ok(output)
-}
-
-fn packed_bgr(video: &frame::Video, rotation: Rotation) -> Result<Vec<u8>, &'static str> {
-    let (width, height) = rotation.dimensions(video.width(), video.height());
-    let length = checked_image_size(width, height).ok_or("Invalid sample buffer size")?;
-    let stride = video.stride(0);
-    let source_width = video.width() as usize;
-    let source_height = video.height() as usize;
-    if stride < source_width * 3
-        || stride
-            .checked_mul(source_height)
-            .is_none_or(|size| size > isize::MAX as usize)
-    {
-        return Err("Invalid sample row stride");
-    }
-    let data = video.data(0);
-    let mut packed = Vec::new();
-    packed
-        .try_reserve_exact(length)
-        .map_err(|_| "Could not allocate packed sample")?;
-    if matches!(rotation, Rotation::None) {
-        for row in data.chunks_exact(stride) {
-            packed.extend_from_slice(&row[..source_width * 3]);
-        }
-    } else {
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let (source_x, source_y) = rotation.source_xy(x, y, source_width, source_height);
-                let offset = source_y * stride + source_x * 3;
-                packed.extend_from_slice(&data[offset..offset + 3]);
-            }
-        }
-    }
-    Ok(packed)
 }
 
 fn resized_dimensions(width: u32, height: u32, max_size: i64) -> Option<(u32, u32)> {
@@ -610,5 +632,39 @@ pub(crate) fn format_names() -> Vec<String> {
             );
         }
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PackedBgr, Rotation, allocate_bgr};
+
+    #[test]
+    fn packed_samples_exclude_row_padding_before_and_after_rotation() {
+        // Given: A 3x2 frame with distinct BGR pixels and alignment padding on every row.
+        for (rotation, order) in [
+            (Rotation::None, [0, 1, 2, 3, 4, 5]),
+            (Rotation::Clockwise, [3, 0, 4, 1, 5, 2]),
+            (Rotation::Half, [5, 4, 3, 2, 1, 0]),
+            (Rotation::Counterclockwise, [2, 5, 1, 4, 0, 3]),
+        ] {
+            let mut frame = allocate_bgr(3, 2).unwrap();
+            let stride = frame.stride(0);
+            assert!(stride > 9);
+            let pixel = |i: u8| [i, i + 10, i + 20];
+            for (y, row) in frame.data_mut(0).chunks_exact_mut(stride).enumerate() {
+                row.fill(0xff);
+                let (pixels, _) = row[..9].as_chunks_mut::<3>();
+                for (x, bytes) in pixels.iter_mut().enumerate() {
+                    *bytes = pixel((y * 3 + x) as u8);
+                }
+            }
+
+            // When: Preparing the owned sample for the JPEG encoder or Python.
+            let sample = PackedBgr::new(rotation.apply(frame).unwrap()).unwrap();
+
+            // Then: Each logical pixel occupies exactly three bytes in display order.
+            assert_eq!(sample.as_ref(), order.map(pixel).as_flattened());
+        }
     }
 }
