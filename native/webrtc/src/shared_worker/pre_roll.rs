@@ -117,6 +117,14 @@ impl Replay {
         self.0.front().map(|group| group.start)
     }
 
+    fn last_packet(&self, track: Track) -> Option<&Packet> {
+        self.0
+            .iter()
+            .flat_map(|g| &g.packets)
+            .rev()
+            .find(|p| p.track == track)
+    }
+
     /// Establish both live clocks before writing history. No camera lock is
     /// held here, and the pending packets keep their original demux order.
     #[allow(clippy::too_many_arguments)]
@@ -136,12 +144,7 @@ impl Replay {
         }
         // G.711 packets can span longer than one AAC frame. Wait for one
         // source interval plus jitter, still reserving half the startup budget.
-        let last_audio = self
-            .0
-            .iter()
-            .flat_map(|g| &g.packets)
-            .rev()
-            .find(|p| p.track == Track::Audio);
+        let last_audio = self.last_packet(Track::Audio);
         let mut needs_audio = last_audio.is_some();
         let audio_wait = last_audio
             .zip(metadata.audio.as_ref())
@@ -153,7 +156,8 @@ impl Replay {
                 let interval = Duration::from_millis(ms.max(0) as u64);
                 MIN_AUDIO_WAIT.max(interval + interval / 2)
             });
-        let mut audio_deadline = None;
+        let mut needs_video = true;
+        let mut join_deadline = None;
         let mut bytes = 0;
         loop {
             if let Some(code) = failure_code(failure) {
@@ -163,7 +167,7 @@ impl Replay {
             if stop.load(Ordering::Acquire) || now >= deadline {
                 return Err("recording_keyframe_timeout");
             }
-            let packet = if let Some(until) = audio_deadline {
+            let packet = if let Some(until) = join_deadline {
                 if now >= until {
                     break;
                 }
@@ -178,18 +182,26 @@ impl Replay {
             };
             if packet.track == Track::Audio {
                 needs_audio = false;
-            } else if audio_deadline.is_none() {
+            } else if join_deadline.is_none() {
                 let arrived = Instant::now();
                 let remaining = deadline.saturating_duration_since(arrived);
-                audio_deadline = Some(arrived + audio_wait.min(remaining / 2));
+                join_deadline = Some(arrived + audio_wait.min(remaining / 2));
+                // A tie at the join needs one more video timestamp to prove
+                // the repair fits. Use the same bounded wait as audio.
+                needs_video = dts_policy == DtsPolicy::CompatibleStream
+                    && self
+                        .last_packet(Track::Video)
+                        .is_some_and(|last| last.packet.dts() == packet.packet.dts());
+            } else {
+                needs_video = false;
             }
             bytes += packet.packet.size();
             pending.push_back(packet);
-            if audio_deadline.is_some() && !needs_audio {
+            if !needs_video && !needs_audio {
                 break;
             }
             if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
-                if audio_deadline.is_none() {
+                if join_deadline.is_none() {
                     // Excess audio without video. Wait for a new live IDR.
                     self.0.clear();
                     pending.clear();
@@ -198,7 +210,10 @@ impl Replay {
                 break;
             }
         }
-        if needs_audio {
+        if needs_video {
+            // The next timestamp never confirmed the tie. Keep the live IDR.
+            self.0.clear();
+        } else if needs_audio {
             // There is no live timestamp against which to check the old audio.
             // Video remains independently usable, including its original IDR.
             for group in &mut self.0 {
@@ -454,6 +469,53 @@ mod tests {
 
             // Then: An unrepairable step discards only the older timeline.
             assert_eq!(replay.into_packets().count(), expected, "{times:?}");
+        }
+    }
+
+    #[test]
+    fn video_tie_at_the_live_join_requires_room_for_the_repair() {
+        // Given: The first live IDR repeats the final buffered timestamp.
+        let (video, metadata, mut key) = h264_keyframe();
+        key.set_dts(Some(10));
+        key.set_pts(Some(10));
+        let now = Instant::now();
+        let mut history = History::new(5.0, None).unwrap().unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        for following in [Some(10), Some(11), Some(12), None] {
+            let (tx, rx) = mpsc::sync_channel(2);
+            for tick in [Some(10), following].into_iter().flatten() {
+                key.set_dts(Some(tick));
+                key.set_pts(Some(tick));
+                tx.send(Packet {
+                    track: Track::Video,
+                    packet: Arc::new(key.clone()),
+                })
+                .unwrap();
+            }
+            drop(tx);
+
+            // When: A compatible writer joins the live input.
+            let mut replay = history.snapshot(now);
+            let live = replay
+                .join(
+                    &video,
+                    &metadata,
+                    &rx,
+                    Instant::now() + Duration::from_secs(2),
+                    &Failure::default(),
+                    &AtomicBool::new(false),
+                    DtsPolicy::CompatibleStream,
+                )
+                .unwrap();
+
+            // Then: Keep the live IDR even if the old timeline cannot be used.
+            assert_eq!(
+                replay.start().is_some(),
+                following == Some(12),
+                "{following:?}"
+            );
+            assert_eq!(live.front().unwrap().packet.dts(), Some(10));
+            assert_eq!(live.len(), 1 + usize::from(following.is_some()));
         }
     }
 

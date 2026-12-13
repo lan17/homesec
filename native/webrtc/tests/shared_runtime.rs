@@ -1719,6 +1719,65 @@ fn converted_audio_on_shared_stream_time_preserves_a_clip_when_the_camera_closes
 }
 
 #[test]
+fn finalized_disconnect_keeps_its_receipt_and_releases_the_rotation_slot() {
+    // Given: A shared recording closes on camera disconnect. The supervisor
+    // learns about the completed clip through status alone, without a stop.
+    let camera = RtspCamera::start("H264_PCMU");
+    let directory = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start(false);
+    let id = "08446150-8ed7-4509-82c8-d941741cdab2";
+    let recording = |id: &str, name: &str, buffered: bool| {
+        json!({
+            "command":"start_recording", "recording_id":id, "rtsp_url":camera.url,
+            "output_path":directory.path().join(name), "audio_mode":"aac",
+            "timestamp_mode":"wallclock", "use_pre_roll":buffered,
+            "connect_timeout_s":5.0, "io_timeout_s":5.0
+        })
+    };
+    let mut first = recording(id, "front_motion.mp4", true);
+    first["completion_camera"] = json!("front");
+    let status = json!({"command":"recording_status","recording_id":id});
+    let advance = |helper: &mut Helper| {
+        for _ in 0..5 {
+            helper.success(json!({"command":"discard_frame","wait_timeout_s":5.0}));
+        }
+    };
+    helper.start_buffered_motion(&camera, "aac", "wallclock");
+    advance(&mut helper);
+    helper.success(first);
+    advance(&mut helper);
+    camera.set_offline(true);
+    wait_until(CONTROL_WAIT, || {
+        helper.success(status.clone())["recording_active"] == false
+    });
+    let receipt = helper.success(status.clone());
+    assert_eq!(receipt["recording_finalized"], true);
+    assert!(receipt["recording_completion"].is_object());
+    helper.success(json!({"command":"stop_motion"}));
+
+    // When: Motion and recording reconnect on the same helper and rotate.
+    camera.set_offline(false);
+    helper.start_buffered_motion(&camera, "aac", "wallclock");
+    advance(&mut helper);
+    helper.success(recording("next", "next.mp4", true));
+    helper.success(recording("rotation", "rotation.mp4", false));
+
+    // Then: Both writer slots are usable and the old receipt can still be read.
+    helper.recording_active("next");
+    helper.recording_active("rotation");
+    assert_eq!(
+        helper.success(status)["recording_completion"],
+        receipt["recording_completion"]
+    );
+    assert_eq!(camera.count("PLAY"), 2);
+    advance(&mut helper);
+    helper.stop_recording("next");
+    helper.stop_recording("rotation");
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
+}
+
+#[test]
 fn shared_recording_keeps_camera_eof_as_a_failure() {
     // Given: A strict shared recorder receives decodable media from a camera that will close.
     let camera = RtspCamera::start("LATE_CLOSE");

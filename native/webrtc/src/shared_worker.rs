@@ -1098,9 +1098,11 @@ impl SharedRuntime {
                 self.replies.push(reply);
                 remove.push(id.clone());
             } else if state.finished
-                && recording.stop.load(Ordering::Acquire)
                 && recording.start_request.is_none()
+                && (state.finalized || recording.stop.load(Ordering::Acquire))
             {
+                // A disconnect can finalize a clip without a stop request.
+                // The supervisor reads its receipt via status alone.
                 remove.push(id.clone());
             }
         }
