@@ -86,6 +86,32 @@ impl Drop for Helper {
         }
     }
 }
+
+#[test]
+fn shared_recording_capability_is_opt_in_for_strict_inspection_clients() {
+    // Given: A supervisor that recognizes only the original capture fields.
+    let mut helper = Helper::start();
+    let mut request = json!({"command":"inspect_capabilities", "request_id":"legacy",
+        "report_capture_protocol":true});
+
+    // When: A newer supervisor also asks about clock and audio sharing.
+    let legacy = helper.request(request.clone());
+    request["request_id"] = json!("current");
+    request["report_wallclock_aac_pre_roll"] = json!(true);
+    let current = helper.request(request);
+    helper.finish();
+
+    // Then: The extended capability appears only in the opted-in reply.
+    assert_eq!(legacy["ok"], true);
+    assert!(legacy.get("wallclock_aac_pre_roll").is_none());
+    assert_eq!(current["ok"], true);
+    assert_eq!(current["wallclock_aac_pre_roll"], true);
+    assert_eq!(
+        current["capture_protocol_version"],
+        legacy["capture_protocol_version"]
+    );
+}
+
 fn camera_request(command: &str, camera: &RtspCamera) -> Value {
     json!({"command":command,"request_id":command,"rtsp_url":camera.url,"connect_timeout_s":4.0,"io_timeout_s":2.0,"operation_timeout_s":8.0})
 }

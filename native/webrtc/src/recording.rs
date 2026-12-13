@@ -313,6 +313,7 @@ struct Stream {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DtsPolicy {
     Strict,
     Wallclock,

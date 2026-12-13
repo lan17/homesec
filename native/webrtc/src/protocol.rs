@@ -65,6 +65,16 @@ impl From<MotionObservation> for Observation {
     }
 }
 
+/// The same negotiated timing fields travel with each shared consumer.
+/// Missing fields preserve the original camera-clock protocol.
+#[derive(Clone, Copy, Default, Deserialize)]
+pub struct CaptureTiming {
+    #[serde(default)]
+    pub timestamp_mode: RecordingTimestampMode,
+    #[serde(default)]
+    pub repair_small_stream_dts: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Operation {
@@ -73,6 +83,8 @@ pub enum Operation {
         connect_timeout_s: Option<f64>,
         io_timeout_s: Option<f64>,
         preview_settings: Option<PreviewSettings>,
+        #[serde(flatten)]
+        timing: CaptureTiming,
     },
     StartMotion {
         motion_id: Option<String>,
@@ -80,6 +92,8 @@ pub enum Operation {
         #[serde(default)]
         pre_roll_s: f64,
         audio_mode: Option<RecordingAudioMode>,
+        #[serde(flatten)]
+        timing: CaptureTiming,
         motion_config: NativeOperationSettings,
         frame_queue_size: usize,
         connect_timeout_s: f64,
@@ -105,10 +119,8 @@ pub enum Operation {
         rtsp_url: String,
         output_path: String,
         audio_mode: RecordingAudioMode,
-        #[serde(default)]
-        timestamp_mode: RecordingTimestampMode,
-        #[serde(default)]
-        repair_small_stream_dts: bool,
+        #[serde(flatten)]
+        timing: CaptureTiming,
         connect_timeout_s: f64,
         io_timeout_s: f64,
     },

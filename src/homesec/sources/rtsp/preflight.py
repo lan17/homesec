@@ -26,6 +26,7 @@ from homesec.sources.rtsp.inspection import (
 from homesec.sources.rtsp.recording_profile import (
     MotionProfile,
     RecordingProfile,
+    RecordingTimestampMode,
     build_recording_profile_candidates,
     can_share_recording,
 )
@@ -167,6 +168,7 @@ class _SessionOpenSpec:
     kind: Literal["decode", "metadata"] = "decode"
     include_audio: bool = False
     shared: bool = False
+    timestamp_mode: RecordingTimestampMode = "stream"
 
 
 def _camera_sessions(
@@ -182,11 +184,14 @@ def _camera_sessions(
                 existing.kind = "decode"
             if consumer.include_audio:
                 existing.audio_mode = "copy"
+            if consumer.role == "recording":
+                existing.timestamp_mode = consumer.timestamp_mode
             continue
         role = InspectionRole(
             role=consumer.role,
             rtsp_url=consumer.input_url,
             kind=consumer.kind,
+            timestamp_mode=consumer.timestamp_mode,
             audio_mode="copy" if consumer.include_audio else "none",
         )
         sessions.append(role)
@@ -421,8 +426,16 @@ class RTSPStartupPreflight:
         recording_input = _SessionOpenSpec(
             role="recording",
             input_url=recording_profile.input_url,
+            timestamp_mode=recording_profile.timestamp_mode,
             shared=can_share_recording(
-                recording_profile, recording_stream.video_codec, recording_stream.audio_codec
+                recording_profile,
+                recording_stream.video_codec,
+                recording_stream.audio_codec,
+                shared_pre_roll=(
+                    prefer_shared_main
+                    and self._inspection is not None
+                    and self._inspection.wallclock_aac_pre_roll
+                ),
             ),
         )
         motion_urls = [motion_stream.url]
@@ -440,7 +453,11 @@ class RTSPStartupPreflight:
                 if motion_url != recording_input.input_url:
                     # The recording trial already proved stream copy. A failed
                     # main decode must not disqualify substream motion as well.
-                    recording_input = replace(recording_input, kind="metadata")
+                    recording_input = replace(
+                        recording_input,
+                        kind="metadata",
+                        shared=not recording_profile.uses_compatible_input,
+                    )
                 diagnostics.notes.append(
                     "Retrying motion on the selected recording stream"
                     if motion_url == recording_input.input_url

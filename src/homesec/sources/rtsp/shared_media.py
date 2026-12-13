@@ -156,9 +156,15 @@ class _SharedReply(_HelperMessage):
     recording_finalized: bool = False
     recording_clock_selection: bool = False
     recording_pre_roll: bool = False
+    wallclock_aac_pre_roll: bool = False
     capture_protocol_version: int | None = None
     recording_completion_version: int | None = None
     recording_completion: RecordingCompletion | None = None
+
+    def supports_shared_recording(self, profile: RecordingProfile) -> bool:
+        return not profile.uses_compatible_input or (
+            self.recording_pre_roll and self.wallclock_aac_pre_roll
+        )
 
 
 class SharedMediaSession:
@@ -207,6 +213,25 @@ class SharedMediaSession:
         """Select the negotiated recording profile to buffer at motion startup."""
         with self._lock:
             self._pre_roll = (profile, seconds) if seconds > 0 else None
+
+    def _configure_shared_input(
+        self, fields: dict[str, object], ready: _SharedReply
+    ) -> tuple[RecordingProfile, float] | None:
+        # Preview may open the input first. Every consumer must select the
+        # same clock and DTS policy before the first RTSP open.
+        with self._lock:
+            pre_roll = self._pre_roll
+        if pre_roll is None or fields.get("rtsp_url") != pre_roll[0].input_url:
+            return None
+        profile, _ = pre_roll
+        if not ready.recording_pre_roll or not ready.supports_shared_recording(profile):
+            logger.warning("RTSP helper lacks pre-roll support. Recording will start live.")
+            return None
+        if profile.timestamp_mode == "wallclock":
+            fields["timestamp_mode"] = "wallclock"
+        elif profile.uses_compatible_input:
+            fields["repair_small_stream_dts"] = True
+        return pre_roll
 
     def _can_use_pre_roll(
         self, helper: HelperClient[_SharedRequest, _SharedReply], profile: RecordingProfile
@@ -378,24 +403,22 @@ class _SharedMotionClient:
             with self.owner._lock:
                 if self.stopped or self.owner._motion is not self:
                     raise HelperError("Motion consumer has stopped")
-                pre_roll = self.owner._pre_roll
             if command == "start_motion":
                 profile = None
-                if pre_roll is not None and fields.get("rtsp_url") == pre_roll[0].input_url:
-                    if self.ready.recording_pre_roll:
-                        profile, seconds = pre_roll
-                        fields.update(pre_roll_s=seconds, audio_mode=profile.audio_mode)
-                    else:
-                        logger.warning(
-                            "RTSP helper lacks pre-roll support. Recording will start live."
-                        )
+                pre_roll = self.owner._configure_shared_input(fields, self.ready)
+                if pre_roll is not None:
+                    profile, seconds = pre_roll
+                    fields.update(pre_roll_s=seconds, audio_mode=profile.audio_mode)
                 response = self.helper.request_cancellable(
                     command, timeout_s=timeout_s, cancel_event=cancel_event, **fields
                 )
+                reply = _MotionReply.model_validate(response.model_dump())
                 if response.ok:
                     with self.owner._lock:
                         self.pre_roll_profile = profile
-                return _MotionReply.model_validate(response.model_dump())
+                    if profile is not None and profile.uses_compatible_input:
+                        reply.recording_startup_timeout_s = _RECORDING_STARTUP_TIMEOUT_S
+                return reply
         # Consuming a frame may wait on slow detection. Keep cancellation free
         # to detach it; the native owner ID rejects a delayed old dispatch.
         response = self.helper.request_cancellable(
@@ -445,7 +468,8 @@ class _SharedPreviewClient:
         return self.helper.process
 
     def wait_ready(self, timeout_s: float) -> _HelperMessage:
-        if self.ready.media_port is None:
+        # A shared native worker can retry a busy port when preview starts.
+        if self.ready.media_port is None and not self.ready.native_preview:
             raise HelperError("Preview helper did not become ready")
         return self.ready
 
@@ -458,6 +482,9 @@ class _SharedPreviewClient:
             if command == "start" and "rtsp_url" in fields:
                 fields.setdefault("connect_timeout_s", self.owner._connect_timeout_s)
                 fields.setdefault("io_timeout_s", self.owner._io_timeout_s)
+                preview = fields.get("preview_settings")
+                if not (isinstance(preview, _PreviewSettings) and preview.isolated_input):
+                    self.owner._configure_shared_input(fields, self.ready)
             return self.helper.request(command, timeout_s=timeout_s, **fields)
 
     def stop(self) -> None:
@@ -570,13 +597,16 @@ class NativeRecorder:
         *,
         video_codec: str | None,
         audio_codec: str | None,
+        shared_pre_roll: bool = False,
     ) -> bool:
         codecs = (video_codec, audio_codec)
         if self._profile != profile or self._codecs != codecs:
             self._shared_failed = False
         self._codecs = codecs
         self._profile = profile
-        self._shareable = can_share_recording(profile, video_codec, audio_codec)
+        self._shareable = can_share_recording(
+            profile, video_codec, audio_codec, shared_pre_roll=shared_pre_roll
+        )
         return self._session is not None and self._shareable
 
     def start(
@@ -654,12 +684,17 @@ class NativeRecorder:
         except (OSError, HelperError):
             self.failure_reason = "recording_worker_unavailable"
             return None, True
+        independent = session is not self._session
+        if not independent and not ready.supports_shared_recording(profile):
+            # The executable may have changed since preflight. Preserve the
+            # negotiated clock and conversion in a separate live writer.
+            self.failure_reason = "shared_recording_unavailable"
+            return None, True
         handle = _NativeRecordingHandle(self, session, helper, str(uuid.uuid4()), output_file)
         if profile.timestamp_mode == "wallclock" and not ready.recording_clock_selection:
             self._settle(handle, False)
             self.failure_reason = "recording_clock_unavailable"
             return None, False
-        independent = session is not self._session
         if self._admission is not None and not self._admission.acquire(
             handle,
             role="recording",
@@ -670,9 +705,10 @@ class NativeRecorder:
                 self._settle(handle, False)
             self.failure_reason = "camera_session_budget_exceeded"
             return None, False
-        repair_small_stream_dts = independent and profile.timestamp_mode == "stream"
+        compatible_input = independent or profile.uses_compatible_input
+        repair_small_stream_dts = compatible_input and profile.timestamp_mode == "stream"
         startup_timeout_s = self._connect_timeout_s + self._io_timeout_s
-        if independent:
+        if compatible_input:
             startup_timeout_s = max(startup_timeout_s, _RECORDING_STARTUP_TIMEOUT_S)
         use_pre_roll = use_pre_roll and session._can_use_pre_roll(helper, profile)
         try:

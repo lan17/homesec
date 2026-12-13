@@ -15,8 +15,8 @@ use crate::preview::{
     AUDIO_CLOCK, AudioTranscoder, MAX_AUDIO_PACKET_BYTES, VIDEO_CLOCK, VideoTranscoder,
 };
 use crate::protocol::{
-    Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode, RecordingTimestampMode,
-    Reply, Request,
+    CaptureTiming, Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode,
+    RecordingTimestampMode, Reply, Request,
 };
 use crate::recording::{
     DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration,
@@ -97,8 +97,13 @@ impl Hub {
             CameraEvent::ReadEnded(end) => {
                 self.recording_input_end = Some(end);
                 self.history = None;
-                // Keep queued packets available in decode order, but signal
-                // disconnection when every accepted packet has been consumed.
+                // Only recorders drain on disconnect. Tell live consumers why the
+                // camera stopped before dropping their senders.
+                for id in ["motion", "preview"] {
+                    if let Some(consumer) = self.consumers.get(id) {
+                        fail(&consumer.failure, end.code());
+                    }
+                }
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
@@ -132,16 +137,49 @@ impl Hub {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum InputMode {
-    Shared,
-    Wallclock,
-    CompatibleRecording,
+    Capture(DtsPolicy),
     Preview,
+}
+
+// The first consumer selects the demux clock, even for preview-first startup.
+// Key by the writer policy so a later recorder joins the validated input.
+impl From<CaptureTiming> for DtsPolicy {
+    fn from(timing: CaptureTiming) -> Self {
+        match (timing.timestamp_mode, timing.repair_small_stream_dts) {
+            (RecordingTimestampMode::Wallclock, _) => Self::Wallclock,
+            (RecordingTimestampMode::Stream, true) => Self::CompatibleStream,
+            (RecordingTimestampMode::Stream, false) => Self::Strict,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct InputKey {
     url: String,
     mode: InputMode,
+}
+
+// Libavformat can assign one wall-clock tick to several packets in a burst.
+// Separate ties before preview and history see them. Preserve actual rewinds
+// so the recorder can discard history from the previous timeline.
+fn separate_wallclock_ticks(
+    packet: &mut ffmpeg::Packet,
+    previous: &mut Option<(i64, i64)>,
+) -> Result<()> {
+    let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) else {
+        return Ok(());
+    };
+    let mut adjusted = dts;
+    if let Some((raw, last)) = *previous
+        && raw <= dts
+        && dts <= last
+    {
+        adjusted = last.checked_add(1).ok_or("recording_timestamp_invalid")?;
+        packet.set_dts(Some(adjusted));
+        packet.set_pts(Some(pts.max(adjusted)));
+    }
+    *previous = Some((dts, adjusted));
+    Ok(())
 }
 
 struct Input {
@@ -312,9 +350,9 @@ impl SharedRuntime {
             if !self.retiring_inputs.is_empty() {
                 return Err("camera_session_budget_exceeded");
             }
-            // The two shared stream slots cover main/substream. Each dedicated
-            // mode gets a private session.
-            let limit = if input.mode == InputMode::Shared {
+            // Only the main recording URL uses a compatibility policy.
+            // The default policy can serve distinct main and substream URLs.
+            let limit = if input.mode == InputMode::Capture(DtsPolicy::Strict) {
                 MAX_STREAMS
             } else {
                 1
@@ -331,12 +369,17 @@ impl SharedRuntime {
             let hub = Arc::new(Mutex::new(Hub::default()));
             let sink = Arc::clone(&hub);
             let waker = Arc::clone(&self.waker);
-            let independent_recording = matches!(
+            let drain_on_end = matches!(
                 input.mode,
-                InputMode::CompatibleRecording | InputMode::Wallclock
+                InputMode::Capture(DtsPolicy::CompatibleStream | DtsPolicy::Wallclock)
             );
-            let deliver = move |event| {
-                if independent_recording || !matches!(event, CameraEvent::ReadEnded(_)) {
+            let wallclock = input.mode == InputMode::Capture(DtsPolicy::Wallclock);
+            let mut last_ticks = [None; 2];
+            let deliver = move |mut event| {
+                if wallclock && let CameraEvent::Packet { track, packet } = &mut event {
+                    separate_wallclock_ticks(packet, &mut last_ticks[*track as usize])?;
+                }
+                if drain_on_end || !matches!(event, CameraEvent::ReadEnded(_)) {
                     sink.lock()
                         .map_err(|_| "camera_input_failed")?
                         .deliver(event);
@@ -345,12 +388,12 @@ impl SharedRuntime {
                 Ok(())
             };
             let source = match input.mode {
-                InputMode::CompatibleRecording | InputMode::Wallclock => {
+                InputMode::Capture(DtsPolicy::CompatibleStream | DtsPolicy::Wallclock) => {
                     CameraInput::start_capture_with_readiness_timeout(
                         input.url.clone(),
                         connect,
                         io,
-                        input.mode == InputMode::Wallclock,
+                        wallclock,
                         recording_startup_timeout(connect, io),
                         deliver,
                     )?
@@ -358,7 +401,7 @@ impl SharedRuntime {
                 InputMode::Preview => {
                     CameraInput::start_preview(input.url.clone(), audio, connect, io, deliver)?
                 }
-                InputMode::Shared if id == "preview" => {
+                InputMode::Capture(DtsPolicy::Strict) if id == "preview" => {
                     // Capture all tracks with the original clock so later consumers can join.
                     CameraInput::start_capture_with_readiness_timeout(
                         input.url.clone(),
@@ -369,7 +412,7 @@ impl SharedRuntime {
                         deliver,
                     )?
                 }
-                InputMode::Shared => {
+                InputMode::Capture(DtsPolicy::Strict) => {
                     CameraInput::start(input.url.clone(), false, connect, io, deliver)?
                 }
             };
@@ -398,11 +441,8 @@ impl SharedRuntime {
         match subscription {
             Subscription::Motion(history) => hub.history = history,
             Subscription::Recording {
-                audio,
-                use_pre_roll: true,
-            } if audio != RecordingAudioMode::Aac
-                && let Some(history) = &mut hub.history =>
-            {
+                use_pre_roll: true, ..
+            } if let Some(history) = &mut hub.history => {
                 replay = history.snapshot(Instant::now());
             }
             _ => {}
@@ -487,6 +527,7 @@ impl SharedRuntime {
                 rtsp_url,
                 pre_roll_s,
                 audio_mode,
+                timing,
                 motion_config,
                 frame_queue_size,
                 connect_timeout_s,
@@ -504,7 +545,13 @@ impl SharedRuntime {
                 let mut detector = motion_config.into_detector()?;
                 let input = InputKey {
                     url: rtsp_url,
-                    mode: InputMode::Shared,
+                    mode: InputMode::Capture(timing.into()),
+                };
+                // A timely RTSP handshake can precede the first keyframe by a full GOP.
+                let readiness = if input.mode == InputMode::Capture(DtsPolicy::Strict) {
+                    connect
+                } else {
+                    recording_startup_timeout(connect, io)
                 };
                 let history = History::new(pre_roll_s, audio_mode)?;
                 let Feed {
@@ -526,7 +573,7 @@ impl SharedRuntime {
                     .spawn(move || {
                         let outcome = (|| {
                             let metadata =
-                                wait_metadata(&hub, &thread_stop, &thread_failure, connect)?;
+                                wait_metadata(&hub, &thread_stop, &thread_failure, readiness)?;
                             let mut decoder =
                                 GrayDecoder::from_parameters(metadata.video.parameters)?;
                             let mut wait_keyframe = true;
@@ -644,8 +691,7 @@ impl SharedRuntime {
                 rtsp_url,
                 output_path,
                 audio_mode,
-                timestamp_mode,
-                repair_small_stream_dts,
+                timing,
                 connect_timeout_s,
                 io_timeout_s,
             } => {
@@ -657,8 +703,7 @@ impl SharedRuntime {
                     rtsp_url,
                     output_path,
                     audio_mode,
-                    timestamp_mode,
-                    repair_small_stream_dts,
+                    timing,
                     connect_timeout_s,
                     io_timeout_s,
                 );
@@ -858,8 +903,7 @@ impl SharedRuntime {
         url: String,
         output: String,
         audio: RecordingAudioMode,
-        clock: RecordingTimestampMode,
-        repair_small_stream_dts: bool,
+        timing: CaptureTiming,
         connect_s: f64,
         io_s: f64,
     ) -> Result<()> {
@@ -887,14 +931,9 @@ impl SharedRuntime {
         let identity = completion_camera
             .map(|camera| Identity::new(id, &path, camera))
             .transpose()?;
-        let (mode, dts_policy) = match (clock, repair_small_stream_dts) {
-            (RecordingTimestampMode::Wallclock, _) => (InputMode::Wallclock, DtsPolicy::Wallclock),
-            (RecordingTimestampMode::Stream, true) => {
-                (InputMode::CompatibleRecording, DtsPolicy::CompatibleStream)
-            }
-            (RecordingTimestampMode::Stream, false) => (InputMode::Shared, DtsPolicy::Strict),
-        };
-        let startup_timeout = if mode == InputMode::Shared {
+        let dts_policy = DtsPolicy::from(timing);
+        let mode = InputMode::Capture(dts_policy);
+        let startup_timeout = if mode == InputMode::Capture(DtsPolicy::Strict) {
             connect + io
         } else {
             recording_startup_timeout(connect, io)
@@ -1059,9 +1098,11 @@ impl SharedRuntime {
                 self.replies.push(reply);
                 remove.push(id.clone());
             } else if state.finished
-                && recording.stop.load(Ordering::Acquire)
                 && recording.start_request.is_none()
+                && (state.finalized || recording.stop.load(Ordering::Acquire))
             {
+                // A disconnect can finalize a clip without a stop request.
+                // The supervisor reads its receipt via status alone.
                 remove.push(id.clone());
             }
         }
@@ -1102,6 +1143,7 @@ impl SharedRuntime {
         connect: Duration,
         io: Duration,
         settings: PreviewSettings,
+        timing: CaptureTiming,
     ) -> Result<()> {
         reap_worker(&mut self.retired_preview);
         if self.preview.is_some() || self.retired_preview.is_some() {
@@ -1110,7 +1152,7 @@ impl SharedRuntime {
         let mode = if settings.isolated_input {
             InputMode::Preview
         } else {
-            InputMode::Shared
+            InputMode::Capture(timing.into())
         };
         let input = InputKey { url, mode };
         let Feed {
@@ -1403,7 +1445,15 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
-    let mut pending = replay.join(&video, &metadata, &packets, startup_deadline, failure, stop)?;
+    let mut pending = replay.join(
+        &video,
+        &metadata,
+        &packets,
+        startup_deadline,
+        failure,
+        stop,
+        dts_policy,
+    )?;
     let historical_start = replay.start();
     let mut history = replay.into_packets();
     let mut converter = None;
@@ -1905,6 +1955,26 @@ fn parameter_sets<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Option<(&'a [
 mod tests {
     use super::*;
     use crate::motion::MotionConfig;
+
+    #[test]
+    fn wallclock_bursts_keep_decode_order_without_masking_a_clock_reset() {
+        // Given: Several packets in one tick, then a clock reset.
+        let mut previous = None;
+        let mut times = Vec::new();
+
+        // When: Shared input timestamps are prepared for all consumers.
+        for tick in [100, 100, 100, 101, 150, 90, 90] {
+            let mut packet = ffmpeg::Packet::empty();
+            packet.set_dts(Some(tick));
+            packet.set_pts(Some(tick));
+            separate_wallclock_ticks(&mut packet, &mut previous).unwrap();
+            assert_eq!(packet.pts(), packet.dts());
+            times.push(packet.dts().unwrap());
+        }
+
+        // Then: Only ties and their immediate overlap move forward.
+        assert_eq!(times, [100, 101, 102, 103, 150, 90, 91]);
+    }
 
     #[test]
     fn publishing_moves_the_completed_recording_to_its_final_name() {
@@ -2420,7 +2490,7 @@ mod tests {
             motion_id: motion_id.map(str::to_owned),
             input: InputKey {
                 url: "test-motion".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             frames: Arc::clone(&frames),
             detection,
@@ -2623,7 +2693,7 @@ mod tests {
                 Recording {
                     input: InputKey {
                         url: "test-recording".into(),
-                        mode: InputMode::Shared,
+                        mode: InputMode::Capture(DtsPolicy::Strict),
                     },
                     state,
                     failure: Arc::new(Mutex::new(failure_code)),
@@ -2676,6 +2746,7 @@ mod tests {
                 rtsp_url: url.into(),
                 pre_roll_s: 0.0,
                 audio_mode: None,
+                timing: CaptureTiming::default(),
                 motion_config: crate::protocol::NativeOperationSettings {
                     pixel_threshold: 20,
                     min_changed_pct: 10.0,
@@ -2757,7 +2828,7 @@ mod tests {
             Recording {
                 input: InputKey {
                     url: "test-recording".into(),
-                    mode: InputMode::Shared,
+                    mode: InputMode::Capture(DtsPolicy::Strict),
                 },
                 state: Arc::new(Mutex::new(RecordingState {
                     started: true,
@@ -3103,7 +3174,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "queued-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,
@@ -3178,7 +3249,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "early-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,
@@ -3250,7 +3321,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "early-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,

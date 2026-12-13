@@ -75,6 +75,7 @@ def emit(value):
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
       **({} if mode == 'legacy_pre_roll' else {'recording_pre_roll': True}),
+      **({} if mode == 'legacy_shared_recording' else {'wallclock_aac_pre_roll': True}),
       'recording_completion_version': None if mode == 'legacy_completion' else 1,
       'capture_protocol_version': None if mode == 'old_capture_protocol' else 1,
       'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
@@ -749,6 +750,72 @@ def test_pre_roll_follows_motion_audio_and_only_starts_a_new_event(
         assert calls[1]["use_pre_roll"] is True
         assert [call for call in calls if "use_pre_roll" in call] == [calls[1]]
     finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("clock", "codec", "audio_mode", "capable"),
+    [
+        ("wallclock", "pcm_alaw", "aac", True),
+        ("wallclock", "aac", "copy", True),
+        ("wallclock", None, "none", True),
+        ("stream", "pcm_mulaw", "aac", True),
+        ("wallclock", "pcm_alaw", "aac", False),
+        ("stream", "pcm_mulaw", "aac", False),
+    ],
+)
+def test_shared_pre_roll_preview_first_and_recording_rotation(
+    tmp_path: Path, clock: str, codec: str | None, audio_mode: str, capable: bool
+) -> None:
+    # Given: Preflight selected a compatible input, but the runtime helper
+    # could be older than the inspection binary.
+    helper = helper_script(tmp_path, "normal" if capable else "legacy_shared_recording")
+    config = WebRTCPreviewConfig(helper_path=str(helper), advertised_ip="127.0.0.1")
+    session = SharedMediaSession(helper_path=str(helper), preview_config=config)
+    publisher = preview(session, config)
+    recording = recorder(session, helper)
+    selected = profile(codec, audio_mode).model_copy(update={"timestamp_mode": clock})
+    recording.configure_profile(
+        selected, video_codec="h264", audio_codec=codec, shared_pre_roll=True
+    )
+    session.configure_pre_roll(selected, 5)
+    try:
+        # When: A viewer opens first, motion starts and the writer rotates once.
+        assert not isinstance(publisher.ensure_active(), LivePublisherStartRefusal)
+        client = session.motion_client(lambda _: None)
+        start_motion(client)
+        first = recording.start(tmp_path / "one.mp4", tmp_path / "one.log", use_pre_roll=True)
+        second = recording.start(tmp_path / "two.mp4", tmp_path / "two.log")
+        assert first is not None and second is not None
+        assert recording.stop(first, None)
+        assert recording.stop(second, None)
+
+        # Then: All shared consumers select the same clock before the first clip.
+        # Old helpers keep both writers independent and preserve the negotiated profile.
+        starts = [
+            r["request"] for r in requests(helper) if r["request"]["command"].startswith("start")
+        ]
+        viewer, motion_start, event, rotation = starts
+        assert viewer["command"] == "start" and motion_start["command"] == "start_motion"
+        for request in (viewer, motion_start):
+            assert request.get("timestamp_mode") == (
+                clock if capable and clock == "wallclock" else None
+            )
+            assert request.get("repair_small_stream_dts") is (
+                True if capable and clock == "stream" else None
+            )
+        assert motion_start.get("pre_roll_s") == (5 if capable else None)
+        assert motion_start.get("audio_mode") == (audio_mode if capable else None)
+        assert event.get("use_pre_roll") is (True if capable else None)
+        assert "use_pre_roll" not in rotation
+        for request in (event, rotation):
+            assert request["timestamp_mode"] == clock
+            assert request.get("repair_small_stream_dts") is (True if clock == "stream" else None)
+            assert request["audio_mode"] == audio_mode
+        assert (first.pid == client.process.pid) is capable
+        assert (second.pid == client.process.pid) is capable
+    finally:
+        publisher.shutdown()
         session.shutdown()
 
 
@@ -2303,25 +2370,27 @@ def test_failed_separate_writer_keeps_the_shared_input_retryable(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("mode", "readiness_poll", "frame_timeout_s"),
+    ("mode", "readiness_poll", "frame_timeout_s", "slots"),
     [
-        ("delayed_first_frame", False, 0.04),
-        ("delayed_first_frame", True, 0.04),
-        ("slow_first_observation", False, 5.0),
+        ("delayed_first_frame", False, 0.04, 1),
+        ("delayed_first_frame", True, 0.04, 1),
+        ("slow_first_observation", False, 5.0, 1),
+        ("delayed_first_frame", False, 0.04, 2),
+        ("delayed_first_frame", True, 0.04, 2),
     ],
-    ids=["late-keyframe", "reconnect", "slow-detection"],
+    ids=["late-keyframe", "reconnect", "slow-detection", "shared-pre-roll", "shared-reconnect"],
 )
-def test_late_first_frame_keeps_a_one_connection_camera_warm(
-    tmp_path: Path, mode: str, readiness_poll: bool, frame_timeout_s: float
+def test_late_first_frame_keeps_the_recording_input_warm(
+    tmp_path: Path, mode: str, readiness_poll: bool, frame_timeout_s: float, slots: int
 ) -> None:
-    # Given: One proven connection and a camera whose first keyframe or detection takes time.
+    # Given: A camera with a slow first frame and optionally a spare session for preview.
     helper = helper_script(tmp_path, mode)
     session = SharedMediaSession(helper_path=str(helper), preview_config=None)
     url = profile().input_url
     admission = CameraSessionAdmission()
     admission.configure(
         limit=None,
-        validated_sessions=1,
+        validated_sessions=slots,
         motion_shared_url=url,
         recording_shared_url=url,
         stop_preview=lambda: None,
@@ -2341,6 +2410,12 @@ def test_late_first_frame_keeps_a_one_connection_camera_warm(
         admission=admission,
     )
     recording = recorder(session, helper, admission)
+    if slots == 2:
+        selected = profile("pcm_alaw", "aac").model_copy(update={"timestamp_mode": "wallclock"})
+        recording.configure_profile(
+            selected, video_codec="h264", audio_codec="pcm_alaw", shared_pre_roll=True
+        )
+        session.configure_pre_roll(selected, 5.0)
     output = tmp_path / "motion.mp4"
     try:
         # When: The camera delivers a late first frame on the original subscription.

@@ -222,8 +222,10 @@ fn serve_rtsp_camera(
         "H264_HE_AAC" => Some("he-aac"),
         "H264_MP2" => Some("mp2"),
         "H264_MP3" => Some("mp3"),
-        "H264_PCMA" => Some("pcm_alaw"),
-        "H264_PCMU" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => Some("pcm_mulaw"),
+        "H264_PCMA" | "H264_PCMA_REWINDS" => Some("pcm_alaw"),
+        "H264_PCMU" | "H264_PCMU_TIES" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => {
+            Some("pcm_mulaw")
+        }
         "H264_OPUS" => Some("libopus"),
         _ => None,
     };
@@ -434,12 +436,19 @@ fn serve_rtsp_camera(
                     {
                         return;
                     }
+                    let rewind = codec == "H264_PCMA_REWINDS";
                     let audio_writer = Arc::clone(&writer);
                     let audio_stop = Arc::clone(&stop);
                     let frozen = Arc::clone(&frozen);
                     Some(thread::spawn(move || {
                         if let Some(codec) = copied_audio {
-                            stream_copy_audio(audio_writer, audio_stop, audio_channel, codec);
+                            stream_copy_audio(
+                                audio_writer,
+                                audio_stop,
+                                audio_channel,
+                                codec,
+                                rewind,
+                            );
                         } else {
                             stream_aac(
                                 audio_writer,
@@ -558,6 +567,9 @@ fn stream_h264(
             // After the ties, the camera rewinds by 323 ms, then advances normally.
             ("CLOCK_OVERLAP", 16..) => timestamp - 3 * 9000 - 29_071,
             ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
+            // Once per second, repeat a timestamp then rewind by 330 ms.
+            ("H264_PCMA_REWINDS" | "H264_PCMU_TIES", n) if n % 10 == 5 => timestamp - 9_000,
+            ("H264_PCMA_REWINDS", n) if n % 10 == 6 => timestamp - 2 * 9_000 - 29_700,
             _ => timestamp,
         };
         let mut payloads = Vec::new();
@@ -824,6 +836,7 @@ fn stream_copy_audio(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     codec: &str,
+    rewind: bool,
 ) {
     let clock = match codec {
         "mp2" | "mp3" => 90_000,
@@ -896,9 +909,16 @@ fn stream_copy_audio(
             "pcm_mulaw" => 0,
             _ => 102,
         };
+        // Eight 128 ms PCMA packets span about a second. Rewind by 330 ms
+        // relative to the preceding packet while leaving arrival times intact.
+        let packet_timestamp = if rewind && sequence.is_multiple_of(8) {
+            timestamp.wrapping_sub(*ticks + 2_640)
+        } else {
+            timestamp
+        };
         let mut packet = vec![0x80, 0x80 | payload];
         packet.extend_from_slice(&sequence.to_be_bytes());
-        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&packet_timestamp.to_be_bytes());
         packet.extend_from_slice(&0x87654321_u32.to_be_bytes());
         if codec == "ac3" {
             packet.extend_from_slice(&[0, 1]);

@@ -58,7 +58,11 @@ The following observations bound the baseline. They identify current defects, do
 Eligible RTSP cameras use one main stream for motion and recording and keep
 five seconds of compressed history in memory by default. The first clip can
 start earlier to include a keyframe. Rotation still counts live time. Main-stream
-motion can cost more CPU. Set `recording.pre_roll_s` to `0` to disable buffering
+motion can cost more CPU. For hardware-accelerated cameras, set
+`stream.disable_hwaccel: true` in that camera's `source.config` to allow shared
+software motion. H.264 cameras can share wall-clock timestamps and G.711 to AAC
+conversion when Python and the helper both support it.
+Set `recording.pre_roll_s` to `0` to disable buffering
 and restore substream preference. See [eligibility and limits](shared-rust-media.md#motion-pre-roll).
 
 **Recovering native RTSP recordings**

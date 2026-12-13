@@ -3,8 +3,8 @@
 //! the prefix outside the hub lock while new packets enter its normal queue.
 
 use super::{
-    Failure, MAX_PACKET_BYTES, MAX_PROBE_PACKETS, Metadata, Packet, RecordingAudioMode, Result,
-    StreamConfig, Track, failure_code, receive,
+    DtsPolicy, Failure, MAX_PACKET_BYTES, MAX_PROBE_PACKETS, Metadata, Packet, RecordingAudioMode,
+    Result, StreamConfig, Track, failure_code, receive,
 };
 use ffmpeg_next::Rescale;
 use std::collections::VecDeque;
@@ -21,7 +21,16 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
 // A single AAC-LC packet at the lowest supported rate spans 1024 / 7350 s.
 // Allow one such interval plus jitter, bounded by the startup budget below.
-const AUDIO_WAIT: Duration = Duration::from_millis(200);
+const MIN_JOIN_WAIT: Duration = Duration::from_millis(200);
+
+fn packet_wait(packet: &Packet, time_base: ffmpeg_next::Rational) -> Duration {
+    if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
+        return MIN_JOIN_WAIT;
+    }
+    let ms = packet.packet.duration().rescale(time_base, (1, 1000));
+    let interval = Duration::from_millis(ms.max(0) as u64);
+    MIN_JOIN_WAIT.max(interval + interval / 2)
+}
 
 #[derive(Clone)]
 struct Group {
@@ -45,7 +54,12 @@ impl History {
         }
         Ok((seconds > 0.0).then(|| Self {
             window: Duration::from_secs_f64(seconds),
-            audio: audio == Some(RecordingAudioMode::Copy),
+            // Buffer the source packets. One converter per clip processes
+            // the prefix and the live queue without restarting the encoder.
+            audio: matches!(
+                audio,
+                Some(RecordingAudioMode::Copy | RecordingAudioMode::Aac)
+            ),
             groups: VecDeque::new(),
             bytes: 0,
             count: 0,
@@ -112,8 +126,17 @@ impl Replay {
         self.0.front().map(|group| group.start)
     }
 
+    fn last_packet(&self, track: Track) -> Option<&Packet> {
+        self.0
+            .iter()
+            .flat_map(|g| &g.packets)
+            .rev()
+            .find(|p| p.track == track)
+    }
+
     /// Establish both live clocks before writing history. No camera lock is
     /// held here, and the pending packets keep their original demux order.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn join(
         &mut self,
         video: &StreamConfig,
@@ -122,16 +145,16 @@ impl Replay {
         deadline: Instant,
         failure: &Failure,
         stop: &AtomicBool,
+        dts_policy: DtsPolicy,
     ) -> Result<VecDeque<Packet>> {
         let mut pending = VecDeque::new();
         if self.0.is_empty() {
             return Ok(pending);
         }
-        let mut needs_audio = self
-            .0
-            .iter()
-            .any(|g| g.packets.iter().any(|p| p.track == Track::Audio));
-        let mut audio_deadline = None;
+        let last_audio = self.last_packet(Track::Audio);
+        let mut needs_audio = last_audio.is_some();
+        let mut needs_video = true;
+        let mut join_deadline = None;
         let mut bytes = 0;
         loop {
             if let Some(code) = failure_code(failure) {
@@ -141,33 +164,46 @@ impl Replay {
             if stop.load(Ordering::Acquire) || now >= deadline {
                 return Err("recording_keyframe_timeout");
             }
-            let packet = if let Some(until) = audio_deadline {
-                if now >= until {
-                    break;
-                }
-                let Ok(packet) = packets.recv_timeout(until - now) else {
-                    break;
-                };
-                packet
-            } else if let Some(packet) = receive(packets, stop)? {
-                packet
-            } else {
-                continue;
+            if join_deadline.is_some_and(|until| now >= until) {
+                break;
+            }
+            let packet = match receive(packets, stop) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                // The input ended after live video arrived. Validate what we have.
+                Err(_) if join_deadline.is_some() => break,
+                Err(code) => return Err(code),
             };
             if packet.track == Track::Audio {
                 needs_audio = false;
-            } else if audio_deadline.is_none() {
+            } else if join_deadline.is_none() {
+                // A tie at the join needs one more video timestamp to prove
+                // the repair fits. Slow pictures may take longer than audio.
+                needs_video = dts_policy == DtsPolicy::CompatibleStream
+                    && self
+                        .last_packet(Track::Video)
+                        .is_some_and(|last| last.packet.dts() == packet.packet.dts());
+                let mut wait = MIN_JOIN_WAIT;
+                if needs_video {
+                    wait = packet_wait(&packet, metadata.video.time_base);
+                }
+                if needs_audio && let Some((last, track)) = last_audio.zip(metadata.audio.as_ref())
+                {
+                    wait = wait.max(packet_wait(last, track.time_base));
+                }
                 let arrived = Instant::now();
                 let remaining = deadline.saturating_duration_since(arrived);
-                audio_deadline = Some(arrived + AUDIO_WAIT.min(remaining / 2));
+                join_deadline = Some(arrived + wait.min(remaining / 2));
+            } else {
+                needs_video = false;
             }
             bytes += packet.packet.size();
             pending.push_back(packet);
-            if audio_deadline.is_some() && !needs_audio {
+            if !needs_video && !needs_audio {
                 break;
             }
             if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
-                if audio_deadline.is_none() {
+                if join_deadline.is_none() {
                     // Excess audio without video. Wait for a new live IDR.
                     self.0.clear();
                     pending.clear();
@@ -176,20 +212,29 @@ impl Replay {
                 break;
             }
         }
-        if needs_audio {
+        if needs_video {
+            // The next timestamp never confirmed the tie. Keep the live IDR.
+            self.0.clear();
+        } else if needs_audio {
             // There is no live timestamp against which to check the old audio.
             // Video remains independently usable, including its original IDR.
             for group in &mut self.0 {
                 group.packets.retain(|item| item.track == Track::Video);
             }
         }
-        self.validate(video, metadata, &mut pending);
+        self.validate(video, metadata, &mut pending, dts_policy);
         Ok(pending)
     }
 
     // Work backwards from the first live timestamps. A camera clock reset
     // invalidates the older timeline, including a GOP straddling the reset.
-    fn validate(&mut self, video: &StreamConfig, metadata: &Metadata, live: &mut VecDeque<Packet>) {
+    fn validate(
+        &mut self,
+        video: &StreamConfig,
+        metadata: &Metadata,
+        live: &mut VecDeque<Packet>,
+        dts_policy: DtsPolicy,
+    ) {
         // A single gap longer than the entire history budget cannot belong
         // to a continuous lead-in. Compare in each track's own clock.
         let max_gap = (MAX_WINDOW + KEYFRAME_MARGIN).as_secs() as i64;
@@ -200,21 +245,29 @@ impl Replay {
             .filter(|audio| audio.time_base.numerator() > 0 && audio.time_base.denominator() > 0)
             .map_or(0, |audio| max_gap.rescale((1, 1), audio.time_base));
         let mut video_dts = None;
+        let mut following_video_dts: Option<i64> = None;
         let mut audio_dts = None;
         let mut valid = |item: &Packet, require_picture: bool| {
             let packet = &item.packet;
             let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) else {
                 return false;
             };
-            let (next, limit) = match item.track {
-                Track::Video => (&mut video_dts, video_limit),
-                Track::Audio => (&mut audio_dts, audio_limit),
+            let (next, limit, allow_tie) = match item.track {
+                Track::Video => {
+                    // The compatible writer can advance one repeated video DTS by a tick.
+                    // A third equal tick, a rewind or a collision still breaks history.
+                    let following = std::mem::replace(&mut following_video_dts, video_dts);
+                    let allow_tie = dts_policy == DtsPolicy::CompatibleStream
+                        && following.is_none_or(|after| after.saturating_sub(dts) > 1);
+                    (&mut video_dts, video_limit, allow_tie)
+                }
+                Track::Audio => (&mut audio_dts, audio_limit, false),
             };
             packet.duration() > 0
                 && pts >= dts
-                && next
-                    .replace(dts)
-                    .is_none_or(|later| (1..=limit).contains(&later.saturating_sub(dts)))
+                && next.replace(dts).is_none_or(|later| {
+                    (allow_tie && later == dts) || (1..=limit).contains(&later.saturating_sub(dts))
+                })
                 && (item.track != Track::Video
                     || video.accepts_buffered_video(packet, require_picture))
         };
@@ -351,7 +404,7 @@ mod tests {
 
             // When: The unusable video packet is first in the live queue.
             let mut replay = history.snapshot(now);
-            replay.validate(&video, &metadata, &mut live);
+            replay.validate(&video, &metadata, &mut live, DtsPolicy::Strict);
 
             // Then: Startup waits for a new live keyframe without writing a stale prefix.
             assert!(replay.start().is_none(), "{data:?}");
@@ -384,7 +437,7 @@ mod tests {
         ] {
             // When: The writer checks the join.
             let mut replay = history.snapshot(now);
-            replay.validate(&video, &metadata, &mut live);
+            replay.validate(&video, &metadata, &mut live, DtsPolicy::Strict);
 
             // Then: The invalid audio cannot poison an independent live start.
             assert!(replay.start().is_none());
@@ -394,43 +447,56 @@ mod tests {
     }
 
     #[test]
-    fn slow_aac_keeps_audio_history_while_silence_preserves_only_video() {
-        // Given: An 8 kHz AAC track carrying 1,024 samples per packet.
+    fn only_an_isolated_video_tie_can_survive_compatible_replay() {
+        // Given: Each timestamp starts a decodable keyframe group.
         let (video, metadata, mut key) = h264_keyframe();
         let now = Instant::now();
-        let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
-            .unwrap()
-            .unwrap();
-        history.push(Track::Video, &Arc::new(key.clone()), now);
-        let mut audio = Encoded::new(1);
-        audio.set_pts(Some(0));
-        audio.set_dts(Some(0));
-        audio.set_duration(1024);
-        history.push(Track::Audio, &Arc::new(audio.clone()), now);
-        audio.set_pts(Some(1024));
-        audio.set_dts(Some(1024));
-        key.set_pts(Some(1000));
-        key.set_dts(Some(1000));
-        let picture = Packet {
-            track: Track::Video,
-            packet: Arc::new(key),
-        };
+        for (policy, times, expected) in [
+            (DtsPolicy::CompatibleStream, [10, 10, 20], 3),
+            (DtsPolicy::Strict, [10, 10, 20], 2),
+            (DtsPolicy::CompatibleStream, [10, 10, 10], 2),
+            (DtsPolicy::CompatibleStream, [10, 10, 11], 2),
+            (DtsPolicy::CompatibleStream, [10, 9, 20], 2),
+        ] {
+            let mut history = History::new(5.0, None).unwrap().unwrap();
+            for tick in times {
+                key.set_dts(Some(tick));
+                key.set_pts(Some(tick));
+                history.push(Track::Video, &Arc::new(key.clone()), now);
+            }
 
-        for silent in [false, true] {
-            // When: The next packet follows video by one AAC interval or never arrives.
-            let (tx, rx) = mpsc::sync_channel(1);
-            tx.send(picture.clone()).unwrap();
-            let sender = tx.clone();
-            let next = Packet {
-                track: Track::Audio,
-                packet: Arc::new(audio.clone()),
-            };
-            let producer = std::thread::spawn(move || {
-                if !silent {
-                    std::thread::sleep(Duration::from_millis(128));
-                    sender.send(next).unwrap();
-                }
-            });
+            // When: Replay selects a continuous suffix for this writer.
+            let mut replay = history.snapshot(now);
+            replay.validate(&video, &metadata, &mut VecDeque::new(), policy);
+
+            // Then: An unrepairable step discards only the older timeline.
+            assert_eq!(replay.into_packets().count(), expected, "{times:?}");
+        }
+    }
+
+    #[test]
+    fn video_tie_at_the_live_join_requires_room_for_the_repair() {
+        // Given: The first live IDR repeats the final buffered timestamp.
+        let (video, metadata, mut key) = h264_keyframe();
+        key.set_dts(Some(10));
+        key.set_pts(Some(10));
+        let now = Instant::now();
+        let mut history = History::new(5.0, None).unwrap().unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        for following in [Some(10), Some(11), Some(12), None] {
+            let (tx, rx) = mpsc::sync_channel(2);
+            for tick in [Some(10), following].into_iter().flatten() {
+                key.set_dts(Some(tick));
+                key.set_pts(Some(tick));
+                tx.send(Packet {
+                    track: Track::Video,
+                    packet: Arc::new(key.clone()),
+                })
+                .unwrap();
+            }
+            drop(tx);
+
+            // When: A compatible writer joins the live input.
             let mut replay = history.snapshot(now);
             let live = replay
                 .join(
@@ -440,24 +506,154 @@ mod tests {
                     Instant::now() + Duration::from_secs(2),
                     &Failure::default(),
                     &AtomicBool::new(false),
+                    DtsPolicy::CompatibleStream,
                 )
                 .unwrap();
-            producer.join().unwrap();
 
-            // Then: The recorder always keeps video and drops only unverified audio.
-            let expected = if silent {
-                vec![Track::Video]
-            } else {
-                vec![Track::Video, Track::Audio]
+            // Then: Keep the live IDR even if the old timeline cannot be used.
+            assert_eq!(
+                replay.start().is_some(),
+                following == Some(12),
+                "{following:?}"
+            );
+            assert_eq!(live.front().unwrap().packet.dts(), Some(10));
+            assert_eq!(live.len(), 1 + usize::from(following.is_some()));
+        }
+    }
+
+    #[test]
+    fn a_video_tie_waits_for_the_next_slow_picture_even_when_audio_arrives_first() {
+        // Given: A 4 fps camera with 20 ms G.711 packets and a repeated video DTS.
+        let (video, mut metadata, mut key) = h264_keyframe();
+        metadata.audio.as_mut().unwrap().time_base = (1, 8000).into();
+        let frame = 1_i64.rescale((1, 4), metadata.video.time_base);
+        key.set_dts(Some(0));
+        key.set_pts(Some(0));
+        key.set_duration(frame);
+        let mut audio = Encoded::new(160);
+        audio.set_dts(Some(0));
+        audio.set_pts(Some(0));
+        audio.set_duration(160);
+        let now = Instant::now();
+        let mut history = History::new(5.0, Some(RecordingAudioMode::Aac))
+            .unwrap()
+            .unwrap();
+        history.push(Track::Video, &Arc::new(key.clone()), now);
+        history.push(Track::Audio, &Arc::new(audio.clone()), now);
+
+        // When: Live audio and the tied picture arrive before the next 250 ms frame.
+        let (tx, rx) = mpsc::sync_channel(3);
+        audio.set_dts(Some(160));
+        audio.set_pts(Some(160));
+        tx.send(Packet {
+            track: Track::Audio,
+            packet: Arc::new(audio),
+        })
+        .unwrap();
+        tx.send(Packet {
+            track: Track::Video,
+            packet: Arc::new(key.clone()),
+        })
+        .unwrap();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            key.set_dts(Some(2 * frame));
+            key.set_pts(Some(2 * frame));
+            tx.send(Packet {
+                track: Track::Video,
+                packet: Arc::new(key),
+            })
+            .unwrap();
+        });
+        let mut replay = history.snapshot(now);
+        let live = replay
+            .join(
+                &video,
+                &metadata,
+                &rx,
+                Instant::now() + Duration::from_secs(2),
+                &Failure::default(),
+                &AtomicBool::new(false),
+                DtsPolicy::CompatibleStream,
+            )
+            .unwrap();
+        producer.join().unwrap();
+
+        // Then: The isolated tie is repairable and both buffered tracks survive.
+        assert_eq!(replay.into_packets().count(), 2);
+        assert_eq!(live.len(), 3);
+    }
+
+    #[test]
+    fn slow_source_packets_keep_audio_history_while_silence_preserves_only_video() {
+        // Given: An 8 kHz source with 128 ms AAC or 256 ms G.711 packets.
+        for (mode, samples) in [
+            (RecordingAudioMode::Copy, 1024),
+            (RecordingAudioMode::Aac, 2048),
+        ] {
+            let (video, mut metadata, mut key) = h264_keyframe();
+            metadata.audio.as_mut().unwrap().time_base = (1, 8000).into();
+            let now = Instant::now();
+            let mut history = History::new(5.0, Some(mode)).unwrap().unwrap();
+            history.push(Track::Video, &Arc::new(key.clone()), now);
+            let mut audio = Encoded::new(1);
+            audio.set_pts(Some(0));
+            audio.set_dts(Some(0));
+            audio.set_duration(samples);
+            history.push(Track::Audio, &Arc::new(audio.clone()), now);
+            audio.set_pts(Some(samples));
+            audio.set_dts(Some(samples));
+            key.set_pts(Some(1000));
+            key.set_dts(Some(1000));
+            let picture = Packet {
+                track: Track::Video,
+                packet: Arc::new(key),
             };
-            assert_eq!(
-                replay.into_packets().map(|p| p.track).collect::<Vec<_>>(),
-                expected
-            );
-            assert_eq!(
-                live.into_iter().map(|p| p.track).collect::<Vec<_>>(),
-                expected
-            );
+
+            for silent in [false, true] {
+                // When: The next packet follows video by one source interval or never arrives.
+                let (tx, rx) = mpsc::sync_channel(1);
+                tx.send(picture.clone()).unwrap();
+                let sender = tx.clone();
+                let next = Packet {
+                    track: Track::Audio,
+                    packet: Arc::new(audio.clone()),
+                };
+                let producer = std::thread::spawn(move || {
+                    if !silent {
+                        std::thread::sleep(Duration::from_millis(samples as u64 / 8));
+                        sender.send(next).unwrap();
+                    }
+                });
+                let mut replay = history.snapshot(now);
+                let live = replay
+                    .join(
+                        &video,
+                        &metadata,
+                        &rx,
+                        Instant::now() + Duration::from_secs(2),
+                        &Failure::default(),
+                        &AtomicBool::new(false),
+                        DtsPolicy::Strict,
+                    )
+                    .unwrap();
+                producer.join().unwrap();
+
+                // Then: The recorder always keeps video and drops only unverified audio.
+                let expected = if silent {
+                    vec![Track::Video]
+                } else {
+                    vec![Track::Video, Track::Audio]
+                };
+                assert_eq!(
+                    replay.into_packets().map(|p| p.track).collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    live.into_iter().map(|p| p.track).collect::<Vec<_>>(),
+                    expected
+                );
+            }
         }
     }
 
@@ -489,7 +685,7 @@ mod tests {
             good.set_pts(Some(1));
             history.push(Track::Video, &Arc::new(good), next);
             let mut replay = history.snapshot(next);
-            replay.validate(&video, &metadata, &mut VecDeque::new());
+            replay.validate(&video, &metadata, &mut VecDeque::new(), DtsPolicy::Strict);
 
             // Then: Only the fresh keyframe is eligible for the writer.
             assert_eq!(replay.start().unwrap().1, next);

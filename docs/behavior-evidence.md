@@ -259,6 +259,12 @@ adds these checks on synthetic inputs.
 - [Reader limits](../tests/homesec/rtsp/test_shared_session_camera.py) checks default main-stream selection and the substream opt-out with recording and preview active.
 - [Preflight](../tests/homesec/test_rtsp_preflight.py) checks fallback after main-stream decode failure. [Motion events](../tests/homesec/rtsp/test_motion_input_runtime.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check new events, retries, older helpers and session changes.
 
+The [wall-clock pre-roll change](../openspec/changes/shared-wallclock-pre-roll/specs/capture-recording/spec.md)
+extends those checks to cameras that need clock correction or audio conversion.
+
+- [Native RTSP tests](../native/webrtc/tests/shared_runtime.rs) use backward and repeated H.264 and G.711 timestamps. They check the lead-in, decodable AAC, continuous playback into live video, rotation, preview-first startup, delayed keyframes, disconnects and RTSP teardown.
+- [Preflight](../tests/homesec/test_rtsp_preflight.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check clock selection across consumers, opt-out and older helpers. [MediaMTX](../tests/homesec/rtsp/test_shared_session_camera.py) checks one reader with G.711 conversion and concurrent preview.
+
 ### RTSP camera unavailability and reconnection
 
 Implementation leads: [src/homesec/sources/rtsp/core.py](../src/homesec/sources/rtsp/core.py).
