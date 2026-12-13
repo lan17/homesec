@@ -114,6 +114,10 @@ impl H264Assembler {
         if packet.payload_type != 96 {
             return None;
         }
+        let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
+        self.expected_sequence = Some(packet.sequence.wrapping_add(1));
+        // An empty packet consumes a sequence number, but cannot start a
+        // picture. In-band parameters may still follow on its timestamp.
         if packet.payload.is_empty() {
             self.discard_damaged_frame();
             return None;
@@ -129,8 +133,6 @@ impl H264Assembler {
             self.damaged = false;
             self.keyframe = false;
         }
-        let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
-        self.expected_sequence = Some(packet.sequence.wrapping_add(1));
         if gap || self.damaged || !self.append_payload(packet.payload) {
             self.discard_damaged_frame();
             return None;
@@ -440,6 +442,37 @@ mod tests {
         // Then: invalid media and dependent frames drop until a fresh keyframe.
         assert!(empty.is_none() && end.is_none() && dependent.is_none());
         assert!(recovered.unwrap().keyframe);
+    }
+
+    #[test]
+    fn empty_payload_does_not_hide_the_next_complete_keyframe() {
+        // Given: A camera emits an empty packet between complete pictures.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
+        let empty = assembler.push(packet(4, 18000, true, &[]));
+
+        // When: The next sequence number begins a fresh IDR.
+        let next = assembler.push(packet(5, 27000, true, &[0x65, 2]));
+
+        // Then: The empty packet is discarded without creating a second, artificial gap.
+        assert!(empty.is_none());
+        assert!(next.is_some_and(|frame| frame.keyframe));
+    }
+
+    #[test]
+    fn empty_initial_packet_does_not_hide_in_band_parameters() {
+        // Given: The stream starts with an empty packet before in-band SPS and PPS.
+        let mut assembler = H264Assembler::default();
+        let empty = assembler.push(packet(1, 0, true, &[]));
+        parameters(&mut assembler, 2);
+
+        // When: A complete IDR arrives on the next timestamp.
+        let next = assembler.push(packet(4, 9000, true, &[0x65, 2]));
+
+        // Then: The decoder can start without waiting for another parameter update.
+        assert!(empty.is_none());
+        assert!(next.is_some_and(|frame| frame.keyframe));
     }
 
     #[test]
