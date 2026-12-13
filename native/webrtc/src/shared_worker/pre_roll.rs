@@ -18,9 +18,9 @@ const MAX_SECONDS: f64 = 5.0;
 const KEYFRAME_MARGIN: Duration = Duration::from_secs(5);
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
-// Allow several AAC or AC-3 frames to arrive after video without making
-// startup depend on an audio track which may have gone silent.
-const AUDIO_WAIT: Duration = Duration::from_millis(100);
+// A single AAC-LC packet at the lowest supported rate spans 1024 / 7350 s.
+// Allow one such interval plus jitter, bounded by the startup budget below.
+const AUDIO_WAIT: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 struct Group {
@@ -370,8 +370,8 @@ mod tests {
     }
 
     #[test]
-    fn silent_live_audio_preserves_only_video_history() {
-        // Given: A recording with audio history, then a camera sending only video.
+    fn slow_aac_keeps_audio_history_while_silence_preserves_only_video() {
+        // Given: An 8 kHz AAC track carrying 1,024 samples per packet.
         let (video, mut key) = h264_keyframe();
         let now = Instant::now();
         let mut history = History::new(5.0, Some(RecordingAudioMode::Copy))
@@ -381,34 +381,59 @@ mod tests {
         let mut audio = Encoded::new(1);
         audio.set_pts(Some(0));
         audio.set_dts(Some(0));
-        audio.set_duration(1);
-        history.push(Track::Audio, &Arc::new(audio), now);
+        audio.set_duration(1024);
+        history.push(Track::Audio, &Arc::new(audio.clone()), now);
+        audio.set_pts(Some(1024));
+        audio.set_dts(Some(1024));
         key.set_pts(Some(1000));
         key.set_dts(Some(1000));
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(Packet {
+        let picture = Packet {
             track: Track::Video,
             packet: Arc::new(key),
-        })
-        .unwrap();
+        };
 
-        // When: No live audio arrives within the short audio wait.
-        let mut replay = history.snapshot(now);
-        let live = replay
-            .join(
-                &video,
-                &rx,
-                now + Duration::from_secs(2),
-                &Failure::default(),
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+        for silent in [false, true] {
+            // When: The next packet follows video by one AAC interval or never arrives.
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(picture.clone()).unwrap();
+            let sender = tx.clone();
+            let next = Packet {
+                track: Track::Audio,
+                packet: Arc::new(audio.clone()),
+            };
+            let producer = std::thread::spawn(move || {
+                if !silent {
+                    std::thread::sleep(Duration::from_millis(128));
+                    sender.send(next).unwrap();
+                }
+            });
+            let mut replay = history.snapshot(now);
+            let live = replay
+                .join(
+                    &video,
+                    &rx,
+                    Instant::now() + Duration::from_secs(2),
+                    &Failure::default(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            producer.join().unwrap();
 
-        // Then: Video can start with its lead-in and the live picture is still queued.
-        assert_eq!(live.len(), 1);
-        let mut prefix = replay.into_packets();
-        assert!(prefix.next().is_some_and(|item| item.track == Track::Video));
-        assert!(prefix.next().is_none());
+            // Then: The recorder always keeps video and drops only unverified audio.
+            let expected = if silent {
+                vec![Track::Video]
+            } else {
+                vec![Track::Video, Track::Audio]
+            };
+            assert_eq!(
+                replay.into_packets().map(|p| p.track).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                live.into_iter().map(|p| p.track).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

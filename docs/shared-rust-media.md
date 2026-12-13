@@ -107,10 +107,10 @@ The embedded capture time includes the buffered lead-in. The recorder waits for
 fresh video before writing history. It checks backwards from the first live
 picture and the first live audio timestamp, discarding older groups across a
 clock reset or damaged picture. If the buffer includes audio and video arrives
-first, the writer waits up to 100 ms for sound. If audio stays silent, the
-writer keeps the video lead-in and skips the unverified buffered audio.
-Headers alone cannot confirm live video. If the first live
-packet is unusable, the writer can still start from a fresh keyframe on the
+first, the writer waits up to 200 ms for sound to allow for low-rate AAC.
+If audio stays silent, the writer keeps the video lead-in and skips the
+unverified buffered audio. Headers alone cannot confirm live video. If the first
+live packet is unusable, the writer can still start from a fresh keyframe on the
 same connection. A stalled camera cannot publish a clip from history alone.
 The first writer attempt for each event can use history, even if an earlier
 event's retry delay postponed it. Retries and rotations skip history. The

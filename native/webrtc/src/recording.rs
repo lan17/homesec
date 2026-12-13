@@ -11,7 +11,12 @@ use crate::packet::{MAX_PACKET_BYTES, is_annex_b, take_length_prefixed, trimmed_
 use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
-use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
+use h264_reader::nal::{
+    Nal, RefNal, UnitType,
+    pps::PicParameterSet,
+    slice::{SliceHeader, SliceHeaderError},
+    sps::SeqParameterSet,
+};
 use h264_reader::rbsp::BitRead;
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
@@ -832,13 +837,19 @@ impl H264Config {
                 1 | 2 | 5 if require_picture => {
                     let unit = RefNal::new(nal, &[], true);
                     let header = unit.header().map_err(|_| "recording_packet_invalid")?;
-                    let (slice, ..) = h264_reader::nal::slice::SliceHeader::from_bits(
-                        &self.context,
-                        &mut unit.rbsp_bits(),
-                        header,
-                    )
-                    .map_err(|_| "recording_packet_invalid")?;
-                    picture |= slice.first_mb_in_slice == 0;
+                    let mut bits = unit.rbsp_bits();
+                    picture |= match SliceHeader::from_bits(&self.context, &mut bits, header) {
+                        Ok((slice, ..)) => slice.first_mb_in_slice == 0,
+                        // h264-reader 0.8 stops at list 1 of an explicit B weight
+                        // table. The preceding fields are valid. Stream copy only
+                        // needs the primary slice and remaining picture data.
+                        Err(SliceHeaderError::UnsupportedSyntax("B frame"))
+                            if matches!(bits.has_more_rbsp_data("slice_header"), Ok(true)) =>
+                        {
+                            starts_picture(&unit)?
+                        }
+                        Err(_) => return Err("recording_packet_invalid"),
+                    };
                 }
                 7 | 8 if !self.parameter_sets.iter().any(|original| original == nal) => {
                     return Err("recording_parameters_changed");
@@ -853,6 +864,13 @@ impl H264Config {
     }
 }
 
+fn starts_picture(nal: &RefNal<'_>) -> Result<bool> {
+    nal.rbsp_bits()
+        .read_ue("first_mb_in_slice")
+        .map(|first_mb| first_mb == 0)
+        .map_err(|_| "recording_packet_invalid")
+}
+
 fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
     let mut idr = false;
     let mut primary_slice = false;
@@ -863,14 +881,10 @@ fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
         idr = true;
         let nal = RefNal::new(bytes, &[], true);
         nal.header().map_err(|_| "recording_packet_invalid")?;
-        let first_mb = nal
-            .rbsp_bits()
-            .read_ue("first_mb_in_slice")
-            .map_err(|_| "recording_packet_invalid")?;
         // Search every slice: valid arbitrary slice order can place the
         // primary slice later. An RTP marker/key flag alone cannot prove it
         // arrived, even when packet sequence numbers remain contiguous.
-        primary_slice |= first_mb == 0;
+        primary_slice |= starts_picture(&nal)?;
     }
     if (keyframe || idr) && !primary_slice {
         return Err("recording_packet_invalid");
@@ -1066,6 +1080,21 @@ mod tests {
             }
             self.bytes.seek(position)
         }
+    }
+
+    #[test]
+    fn explicit_weighted_b_picture_can_continue_buffered_video() {
+        // Given: The 160x120 H.264 fixture's SPS and a PPS selecting explicit B weights.
+        let extra = [
+            0, 0, 0, 1, 0x67, 0x64, 0, 0x0a, 0xac, 0xd9, 0x42, 0x84, 0x7e, 0x5c, 0x04, 0x40, 0, 0,
+            3, 0, 0x40, 0, 0, 6, 3, 0xc4, 0x89, 0x65, 0x80, 0, 0, 0, 1, 0x68, 0xef, 0x4f, 0xcb,
+        ];
+        let config = validate_h264(&extra, 160, 120).unwrap();
+        // When: The first B slice uses default weights for both reference lists.
+        let picture = [0, 0, 1, 0x41, 0x9e, 0x41, 0x46, 0x08, 0xef, 0xfc, 0x89];
+        // Then: Explicit weighting is valid for stream copy. A cut-off header still fails.
+        assert_eq!(config.validate_packet(&picture, false, true), Ok(()));
+        assert!(config.validate_packet(&picture[..7], false, true).is_err());
     }
 
     #[test]
