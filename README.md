@@ -356,6 +356,12 @@ Found a bug or have a feature request? Please [open an issue](https://github.com
 - Steps to reproduce (for bugs)
 - Your environment (OS, Python version, HomeSec version)
 
+## A Haiku for Lev
+
+Lev makes bright sparks fly<br>
+Bold dreams blossom in his hands<br>
+Brilliance lights the way
+
 ## License
 
 Apache 2.0. See `LICENSE`.
