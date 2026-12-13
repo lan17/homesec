@@ -115,13 +115,13 @@ impl H264Assembler {
             return None;
         }
         let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
-        self.expected_sequence = Some(packet.sequence.wrapping_add(1));
-        if gap || packet.payload.is_empty() {
-            // A gap may have lost the first slice of this picture. An empty
-            // packet alone can precede in-band parameters at the same timestamp.
-            if gap {
-                self.timestamp = Some(packet.timestamp);
-            }
+        let empty = packet.payload.is_empty();
+        // Count contiguous padding, but leave a real gap pending until media
+        // arrives. Padding timestamps do not identify the damaged picture.
+        if !empty || !gap {
+            self.expected_sequence = Some(packet.sequence.wrapping_add(1));
+        }
+        if empty {
             self.discard_damaged_frame();
             return None;
         }
@@ -136,7 +136,7 @@ impl H264Assembler {
             self.damaged = false;
             self.keyframe = false;
         }
-        if self.damaged || !self.append_payload(packet.payload) {
+        if gap || self.damaged || !self.append_payload(packet.payload) {
             self.discard_damaged_frame();
             return None;
         }
@@ -465,22 +465,27 @@ mod tests {
 
     #[test]
     fn empty_payload_after_packet_loss_does_not_hide_a_missing_idr_slice() {
-        // Given: A complete picture followed by the loss of the first slice of the next IDR.
-        let mut assembler = H264Assembler::default();
-        parameters(&mut assembler, 1);
-        assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
+        // Given: The first IDR slice is lost. Padding may use either picture's timestamp.
+        for padding in [&[9000][..], &[18000], &[9000, 13500, 18000]] {
+            let mut assembler = H264Assembler::default();
+            parameters(&mut assembler, 1);
+            assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
 
-        // When: An empty packet at the new timestamp precedes the surviving slice.
-        let empty = assembler.push(packet(5, 18000, false, &[]));
-        let partial = assembler.push(packet(6, 18000, true, &[0x65, 0x4e]));
-        let dependent = assembler.push(packet(7, 27000, true, &[0x61, 1]));
-        let recovered = assembler.push(packet(8, 36000, true, &[0x65, 2]));
+            // When: One or more empty packets precede the surviving slice.
+            let mut seq = 5;
+            for &timestamp in padding {
+                assert!(assembler.push(packet(seq, timestamp, false, &[])).is_none());
+                seq += 1;
+            }
+            let partial = assembler.push(packet(seq, 18000, true, &[0x65, 0x4e]));
+            let dependent = assembler.push(packet(seq + 1, 27000, true, &[0x61, 1]));
+            let recovered = assembler.push(packet(seq + 2, 36000, true, &[0x65, 2]));
 
-        // Then: Only the complete keyframe resumes delivery.
-        assert!(empty.is_none());
-        assert!(partial.is_none());
-        assert!(dependent.is_none());
-        assert!(recovered.unwrap().keyframe);
+            // Then: Only the complete keyframe resumes delivery.
+            assert!(partial.is_none(), "padding timestamps {padding:?}");
+            assert!(dependent.is_none());
+            assert!(recovered.unwrap().keyframe);
+        }
     }
 
     #[test]
