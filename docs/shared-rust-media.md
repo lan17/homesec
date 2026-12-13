@@ -19,7 +19,9 @@ The existing RTSP source/runtime boundary remains the application-facing owner. 
 ```mermaid
 flowchart TD
     C["Camera main or substream"] --> I["Pinned FFmpeg RTSP demux in Rust"]
-    I --> R["Independent queue: H.264 with AAC-LC or AC-3 to MP4"]
+    I --> B["Bounded main stream history in RAM"]
+    B -->|New motion event| R["H.264 with AAC-LC or AC-3 to MP4"]
+    I -->|Live recording queue| R
     I --> P["Independent preview worker: H.264 copy or x264; camera audio to Opus"]
     P --> W["Bounded video/audio queues to WebRTC viewers"]
     I --> D["Independent queue: decode for motion"]
@@ -27,7 +29,7 @@ flowchart TD
     M --> O["Typed motion events to Python"]
     R --> F["Finalized clip handoff to existing pipeline"]
 ```
-- Share one ingestion session per selected camera stream. Preserve main/substream selection; a low-resolution detection stream can cost less than decoding the main stream.
+- Share one ingestion session per selected camera stream. Prefer the recording stream for motion when pre-roll is enabled and the two consumers can share it.
 - Preserve compressed-video copying for recording. Do not force recording through decoded frames or preview transcoding.
 - The Rust-owned OpenCV detector preserves current blur, threshold, percentage, reset, and recording-sensitivity semantics. Preview copies compressed video or decodes it in its own worker; motion preparation remains independent. Delivering sampled Python frames remains later work.
 - Python normally receives motion events, health, and completed clip references. Add bounded binary sampled-frame delivery only for a concrete analysis consumer; keep it separate from JSON control. Do not introduce C FFI between Python and Rust.
@@ -71,7 +73,7 @@ The motion-only stage merged in https://github.com/lan17/homesec/pull/113 used i
 
 The helper supports at most two selected stream URLs and two simultaneous recording IDs, allowing the existing policy to overlap the old and new clips during rotation. Matching URLs share one RTSP PLAY; choosing a separate detection substream preserves two inputs. Each recording, motion, and preview consumer receives an independent bounded queue. The normal shared queue holds 16 compressed packets. Recording and cold inputs allocate room for the bounded probe burst, and preview's separate video and audio queues accommodate that burst before paced delivery. Audio is queued only for consumers that request it. Queue overflow records a stable failure for that consumer, without waiting for it or stopping healthy recording consumers. An actual camera/input failure necessarily affects all consumers of that URL.
 
-Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. A newly attached recording or preview waits for a complete keyframe rather than beginning midway through a GOP. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
+Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. Preview and live-only recordings wait for a complete keyframe. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
 
 The recorder shares stream-clock H.264 copy profiles with optional AAC-LC or AC-3 audio when the camera is eligible. Separate native recorders handle the other negotiated profiles, including HEVC copy, additional audio copy formats, AAC conversion, and wall-clock timestamps. A shared writer failure selects the separate native input after ownership is resolved. The preflight-selected audio mode and clock are sent as typed settings. Wall-clock capture uses its own RTSP connection. A separate stream-clock recorder can repair an isolated backward DTS step up to 50 ms while preserving the PTS–DTS offset. Larger or consecutive clock reversals still fail the clip. When a separate camera input reaches EOF or stops sending packets after recording starts, the native writer drains and finalizes the validated media. During a motion outage, the source checks for that completion between reconnect attempts and hands off the confirmed clip. Deprecated stream flags still select separate input ownership and have no effect on media arguments.
 
@@ -81,7 +83,35 @@ The recording directory needs filesystem support for either an atomic no-replace
 rename or a hard link. macOS ExFAT supports neither operation. When the
 filesystem cannot publish safely, the helper keeps the unpublished partial.
 
-Startup succeeds only after the first validated IDR is written. Python keeps the old clip recording through the new clip's keyframe wait. Rotation begins at the configured duration; the old clip can include that bounded GOP wait. The next clip's policy clock starts when its recorder is ready.
+### Motion pre-roll
+
+`recording.pre_roll_s` defaults to 5 seconds per camera and accepts values from 0 to 5.
+On eligible cameras, preflight first tries one main stream for both motion and recording.
+This can increase CPU use and change motion sensitivity on cameras that previously
+used a smaller substream. Set the value to 0 to restore the earlier stream preference
+and disable history. Hardware motion, separate inputs and incompatible recording
+profiles keep their live-only path. A helper missing the optional pre-roll capability
+logs a warning through Python and still records live.
+
+While motion owns that shared input, Rust retains compressed video and the selected
+copy audio in RAM. Each new motion event snapshots packet references and attaches a
+live queue under the same lock. Closely spaced events can reuse the same history.
+The writer starts at the keyframe at or just before the target
+when available. Each history holds up to 16 MiB of payload and 2,048 packets,
+with at most five extra seconds to reach a keyframe. Eviction drops entire groups
+of pictures. After startup, a reconnect, or an eviction, the clip can have less
+history. With no usable history the recorder waits for a live keyframe. Detaching motion
+discards its buffer. No additional RTSP connection or continuous disk write is needed.
+
+The embedded capture time includes the buffered lead-in. The recorder waits for
+fresh video before writing history. It checks backwards from the first live picture
+and any preceding live audio, discarding older groups across a clock reset or
+damaged picture. A stalled camera cannot publish a clip from history alone.
+The first writer attempt for each event can use history, even if an earlier
+event's retry delay postponed it. Retries and rotations skip history. The
+configured rotation interval counts live time from recorder readiness, so the
+first clip may be longer by the buffered lead-in and the wait for the next
+keyframe. The old writer stays active while its successor starts.
 
 ### Native completion and recovery
 

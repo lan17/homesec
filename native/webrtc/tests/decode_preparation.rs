@@ -123,11 +123,18 @@ fn shared_demux_parameters_preserve_the_existing_prepared_pixel_contract() {
             // Use a non-native time base to exercise rescaling before epoch removal.
             packet.set_pts(Some(timestamp * 10));
             packet.set_dts(Some(timestamp * 10));
+            let retained = Arc::new(packet);
             decoder
-                .push_packet(packet, ffmpeg_next::Rational(1, 900_000), |frame| {
-                    append(frame, &mut actual)
-                })
+                .push_shared_packet(
+                    Arc::clone(&retained),
+                    ffmpeg_next::Rational(1, 900_000),
+                    |frame| append(frame, &mut actual),
+                )
                 .unwrap();
+            // Then: The pre-roll copy still has its original recording clock and data.
+            assert_eq!(retained.pts(), Some(timestamp * 10));
+            assert_eq!(retained.dts(), Some(timestamp * 10));
+            assert_eq!(retained.data(), Some(*data));
         }
         decoder
             .finish(180_000, |frame| append(frame, &mut actual))

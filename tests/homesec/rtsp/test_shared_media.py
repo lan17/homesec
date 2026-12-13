@@ -74,6 +74,7 @@ def emit(value):
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
+      **({} if mode == 'legacy_pre_roll' else {'recording_pre_roll': True}),
       'recording_completion_version': None if mode == 'legacy_completion' else 1,
       'capture_protocol_version': None if mode == 'old_capture_protocol' else 1,
       'native_preview': '--shared' in sys.argv and mode != 'legacy_preview',
@@ -714,6 +715,99 @@ def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_record
         os.kill(handle.pid, 0)
     finally:
         publisher.shutdown()
+        session.shutdown()
+
+
+@pytest.mark.parametrize("audio_mode", ["copy", "none"])
+def test_pre_roll_follows_motion_audio_and_only_starts_a_new_event(
+    tmp_path: Path, audio_mode: str
+) -> None:
+    # Given: An eligible recording profile and motion on the same input.
+    helper = helper_script(tmp_path)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    selected = profile(audio_mode=audio_mode)
+    recording.configure_profile(selected, video_codec="h264", audio_codec="aac")
+    session.configure_pre_roll(selected, 2.5)
+    try:
+        # When: An event starts and rotates while motion continues.
+        start_motion(session.motion_client(lambda _: None))
+        first = recording.start(tmp_path / "one.mp4", tmp_path / "one.log", use_pre_roll=True)
+        second = recording.start(tmp_path / "two.mp4", tmp_path / "two.log")
+        assert first is not None and second is not None
+        assert recording.stop(first, None)
+        assert recording.stop(second, None)
+
+        # Then: Motion buffers only the negotiated tracks and the successor starts live.
+        calls = [record["request"] for record in requests(helper)]
+        assert calls[0]["command"] == "start_motion"
+        assert calls[0]["pre_roll_s"] == 2.5
+        assert calls[0]["audio_mode"] == audio_mode
+        assert calls[1]["command"] == "start_recording"
+        assert calls[2]["command"] == "start_recording"
+        assert all("pre_roll_s" not in call for call in calls[1:])
+        assert calls[1]["use_pre_roll"] is True
+        assert [call for call in calls if "use_pre_roll" in call] == [calls[1]]
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("case", ["legacy_pre_roll", "disabled", "different_input"])
+def test_pre_roll_unavailable_keeps_live_recording(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    # Given: The worker, configuration or motion URL rules out pre-roll.
+    helper = helper_script(tmp_path, case)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    session.configure_pre_roll(profile(), 0 if case == "disabled" else 5)
+    url = "rtsp://camera/sub" if case == "different_input" else profile().input_url
+    try:
+        # When: Motion and an event start through the shared helper.
+        start_motion(session.motion_client(lambda _: None), url=url)
+        handle = recording.start(tmp_path / "event.mp4", tmp_path / "event.log", use_pre_roll=True)
+
+        # Then: No unsupported fields are sent and the event still publishes.
+        assert handle is not None and recording.stop(handle, None)
+        calls = [record["request"] for record in requests(helper)]
+        assert "audio_mode" not in calls[0]
+        assert all("pre_roll_s" not in call and "use_pre_roll" not in call for call in calls)
+        assert ("lacks pre-roll support" in caplog.text) == (case == "legacy_pre_roll")
+        assert "rtsp://" not in caplog.text
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.parametrize("case", ["detach", "profile_change", "reject_start"])
+def test_pre_roll_never_crosses_motion_or_recording_owners(tmp_path: Path, case: str) -> None:
+    # Given: A shared helper buffering the main stream with audio.
+    helper = helper_script(tmp_path, case)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    session.configure_pre_roll(profile(), 5)
+    try:
+        client = session.motion_client(lambda _: None)
+        start_motion(client)
+
+        # When: Motion stops, the profile changes, or the shared writer refuses startup.
+        if case == "detach":
+            client.stop()
+        elif case == "profile_change":
+            recording.configure_profile(profile(None, "none"), video_codec="h264", audio_codec=None)
+        handle = recording.start(tmp_path / "event.mp4", tmp_path / "event.log", use_pre_roll=True)
+
+        # Then: Only the original shared writer can ever request the buffered packets.
+        assert handle is not None and recording.stop(handle, None)
+        starts = [
+            record["request"]
+            for record in requests(helper)
+            if record["request"]["command"] == "start_recording"
+        ]
+        if case == "reject_start":
+            assert handle.pid != client.process.pid
+            assert len(starts) == 2 and starts[0]["use_pre_roll"] is True
+        assert "use_pre_roll" not in starts[-1]
+    finally:
         session.shutdown()
 
 

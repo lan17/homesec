@@ -9,6 +9,7 @@ use crate::rtp::EncodedFrame;
 use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Error, Rational, codec, color, ffi, filter, format::Pixel, frame::Video};
 use ffmpeg_next as ffmpeg;
+use std::sync::Arc;
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
@@ -97,6 +98,31 @@ impl GrayDecoder {
             elapsed_ticks: 0,
             packet_epoch: None,
         }
+    }
+
+    /// Retained history owns the original timestamps. Only the header needs
+    /// to be private for rescaling; Packet::clone also copies the payload.
+    pub fn push_shared_packet(
+        &mut self,
+        packet: Arc<ffmpeg::Packet>,
+        time_base: Rational,
+        emit: impl FnMut(GrayFrame),
+    ) -> Result<(), &'static str> {
+        use ffmpeg::codec::packet::{Mut, Ref};
+        let packet = match Arc::try_unwrap(packet) {
+            Ok(packet) => packet,
+            Err(shared) => {
+                let mut header = ffmpeg::Packet::empty();
+                // SAFETY: The destination is empty and uniquely owned. The source
+                // remains alive during av_packet_ref. We only mutate timestamp
+                // fields on the new header and submit the payload read-only.
+                if unsafe { ffi::av_packet_ref(header.as_mut_ptr(), shared.as_ptr()) } < 0 {
+                    return Err("motion_decode_failed");
+                }
+                header
+            }
+        };
+        self.push_packet(packet, time_base, emit)
     }
 
     pub fn push_packet(

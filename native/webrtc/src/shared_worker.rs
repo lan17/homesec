@@ -1,5 +1,8 @@
 //! Source-owned compressed packet fanout. Decode, disk I/O and WebRTC each
 //! consume independent bounded queues; none runs on the camera input thread.
+mod pre_roll;
+
+use self::pre_roll::{History, Replay};
 use crate::camera_input::{
     CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, MediaReadEnd, Metadata,
     PREVIEW_STARTUP_TIMEOUT,
@@ -47,9 +50,29 @@ struct Consumer {
     failure: Failure,
     audio: bool,
 }
+
+#[derive(Clone)]
 struct Packet {
     track: Track,
     packet: Arc<ffmpeg::Packet>,
+}
+
+enum Subscription {
+    Motion(Option<History>),
+    Recording {
+        audio: RecordingAudioMode,
+        use_pre_roll: bool,
+    },
+    Preview {
+        audio: bool,
+    },
+}
+
+struct Feed {
+    packets: mpsc::Receiver<Packet>,
+    hub: Arc<Mutex<Hub>>,
+    failure: Failure,
+    replay: Replay,
 }
 
 impl Consumer {
@@ -63,6 +86,7 @@ impl Consumer {
 #[derive(Default)]
 struct Hub {
     metadata: Option<Metadata>,
+    history: Option<History>,
     recording_input_end: Option<MediaReadEnd>,
     consumers: HashMap<String, Consumer>,
 }
@@ -72,25 +96,36 @@ impl Hub {
             CameraEvent::Ready(metadata) => self.metadata = Some(metadata),
             CameraEvent::ReadEnded(end) => {
                 self.recording_input_end = Some(end);
+                self.history = None;
                 // Keep queued packets available in decode order, but signal
                 // disconnection when every accepted packet has been consumed.
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
+                let history = self
+                    .history
+                    .as_mut()
+                    .filter(|history| history.accepts(track));
                 let mut recipients = self
                     .consumers
                     .values()
                     .filter(|consumer| track == Track::Video || consumer.audio);
-                let Some(last) = recipients.next() else {
+                let last = recipients.next();
+                if last.is_none() && history.is_none() {
                     return;
-                };
+                }
                 // ffmpeg::Packet::clone copies the bytes. Give the final
                 // recipient the original Arc so a lone decoder owns it on receipt.
                 let packet = Arc::new(packet);
+                if let Some(history) = history {
+                    history.push(track, &packet, Instant::now());
+                }
                 for consumer in recipients {
                     consumer.enqueue(track, Arc::clone(&packet));
                 }
-                last.enqueue(track, packet);
+                if let Some(last) = last {
+                    last.enqueue(track, packet);
+                }
             }
         }
     }
@@ -263,9 +298,13 @@ impl SharedRuntime {
         id: &str,
         connect: Duration,
         io: Duration,
-        audio: bool,
-        queue_depth: usize,
-    ) -> Result<(mpsc::Receiver<Packet>, Arc<Mutex<Hub>>, Failure)> {
+        subscription: Subscription,
+    ) -> Result<Feed> {
+        let audio = match subscription {
+            Subscription::Motion(_) => false,
+            Subscription::Recording { audio, .. } => audio != RecordingAudioMode::None,
+            Subscription::Preview { audio } => audio,
+        };
         if self.retiring_inputs.contains_key(id) {
             return Err("camera_session_budget_exceeded");
         }
@@ -347,11 +386,27 @@ impl SharedRuntime {
         }
         // A cold input releases libavformat's discovery packets as a burst.
         // Already-running inputs keep the normal subscriber queue limit.
-        let queue_depth = if hub.metadata.is_none() {
-            queue_depth.max(MAX_PROBE_PACKETS + PACKETS)
-        } else {
-            queue_depth
-        };
+        let queue_depth =
+            if hub.metadata.is_none() || matches!(subscription, Subscription::Recording { .. }) {
+                MAX_PROBE_PACKETS + PACKETS
+            } else {
+                PACKETS
+            };
+        // Snapshot history and attach the live queue under one lock. No packet can
+        // land between the last buffered packet and the first live one.
+        let mut replay = Replay::default();
+        match subscription {
+            Subscription::Motion(history) => hub.history = history,
+            Subscription::Recording {
+                audio,
+                use_pre_roll: true,
+            } if audio != RecordingAudioMode::Aac
+                && let Some(history) = &mut hub.history =>
+            {
+                replay = history.snapshot(Instant::now());
+            }
+            _ => {}
+        }
         let (sender, receiver) = mpsc::sync_channel(queue_depth);
         let failure = Arc::new(Mutex::new(None));
         hub.consumers.insert(
@@ -362,12 +417,20 @@ impl SharedRuntime {
                 audio,
             },
         );
-        Ok((receiver, Arc::clone(&input.hub), failure))
+        Ok(Feed {
+            packets: receiver,
+            hub: Arc::clone(&input.hub),
+            failure,
+            replay,
+        })
     }
     fn unsubscribe(&mut self, key: &InputKey, id: &str) {
         let empty = self.inputs.get(key).is_some_and(|input| {
             input.hub.lock().is_ok_and(|mut hub| {
                 hub.consumers.remove(id);
+                if id == "motion" {
+                    hub.history = None;
+                }
                 hub.consumers.is_empty()
             })
         });
@@ -422,6 +485,8 @@ impl SharedRuntime {
             Operation::StartMotion {
                 motion_id,
                 rtsp_url,
+                pre_roll_s,
+                audio_mode,
                 motion_config,
                 frame_queue_size,
                 connect_timeout_s,
@@ -441,8 +506,13 @@ impl SharedRuntime {
                     url: rtsp_url,
                     mode: InputMode::Shared,
                 };
-                let (packets, hub, failure) =
-                    self.subscribe(&input, "motion", connect, io, false, PACKETS)?;
+                let history = History::new(pre_roll_s, audio_mode)?;
+                let Feed {
+                    packets,
+                    hub,
+                    failure,
+                    ..
+                } = self.subscribe(&input, "motion", connect, io, Subscription::Motion(history))?;
                 let frames = Arc::new(Mutex::new(Frames::default()));
                 let (detection, requests) = mpsc::sync_channel(1);
                 let (results, observations) = mpsc::sync_channel(1);
@@ -488,8 +558,8 @@ impl SharedRuntime {
                                     continue;
                                 }
                                 wait_keyframe = false;
-                                decoder.push_packet(
-                                    Arc::unwrap_or_clone(packet.packet),
+                                decoder.push_shared_packet(
+                                    packet.packet,
                                     metadata.video.time_base,
                                     |frame| {
                                         if publish_prepared_frame(
@@ -570,6 +640,7 @@ impl SharedRuntime {
             Operation::StartRecording {
                 recording_id,
                 completion_camera,
+                use_pre_roll,
                 rtsp_url,
                 output_path,
                 audio_mode,
@@ -582,6 +653,7 @@ impl SharedRuntime {
                     id.clone(),
                     &recording_id,
                     completion_camera,
+                    use_pre_roll,
                     rtsp_url,
                     output_path,
                     audio_mode,
@@ -782,6 +854,7 @@ impl SharedRuntime {
         request: String,
         id: &str,
         completion_camera: Option<String>,
+        use_pre_roll: bool,
         url: String,
         output: String,
         audio: RecordingAudioMode,
@@ -830,13 +903,20 @@ impl SharedRuntime {
         let input = InputKey { url, mode };
         // Libavformat releases its buffered discovery packets as a burst.
         // A recorder preserves those packets without stalling the shared input.
-        let (packets, hub, failure) = self.subscribe(
+        let Feed {
+            packets,
+            hub,
+            failure,
+            replay,
+        } = self.subscribe(
             &input,
             id,
             connect,
             io,
-            audio != RecordingAudioMode::None,
-            MAX_PROBE_PACKETS + PACKETS,
+            Subscription::Recording {
+                audio,
+                use_pre_roll,
+            },
         )?;
         let state = Arc::new(Mutex::new(RecordingState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -849,6 +929,7 @@ impl SharedRuntime {
             .spawn(move || {
                 let outcome = record(
                     packets,
+                    replay,
                     hub,
                     &path,
                     identity,
@@ -916,8 +997,9 @@ impl SharedRuntime {
         }
         for input in self.inputs.values() {
             if let Some(code) = input.source.failure()
-                && let Ok(hub) = input.hub.lock()
+                && let Ok(mut hub) = input.hub.lock()
             {
+                hub.history = None;
                 for consumer in hub.consumers.values() {
                     fail(&consumer.failure, code);
                 }
@@ -1031,13 +1113,19 @@ impl SharedRuntime {
             InputMode::Shared
         };
         let input = InputKey { url, mode };
-        let (packets, hub, failure) = self.subscribe(
+        let Feed {
+            packets,
+            hub,
+            failure,
+            ..
+        } = self.subscribe(
             &input,
             "preview",
             connect,
             io,
-            settings.audio_enabled,
-            PACKETS,
+            Subscription::Preview {
+                audio: settings.audio_enabled,
+            },
         )?;
         // Preserve independent track queues. Transcoding can produce a
         // discovery burst before the transport paces frames for viewers.
@@ -1293,6 +1381,7 @@ fn receive(packets: &mpsc::Receiver<Packet>, stop: &AtomicBool) -> Result<Option
 #[allow(clippy::too_many_arguments)]
 fn record(
     packets: mpsc::Receiver<Packet>,
+    mut replay: Replay,
     hub: Arc<Mutex<Hub>>,
     path: &Path,
     identity: Option<Identity>,
@@ -1314,6 +1403,39 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
+    // Look through the first live picture before committing older media to
+    // disk. Keep interleaved audio in order and bound the wait like startup.
+    let mut pending = VecDeque::new();
+    if replay.start().is_some() {
+        let mut bytes = 0;
+        loop {
+            if let Some(code) = failure_code(failure) {
+                return Err(code);
+            }
+            if stop.load(Ordering::Acquire) || Instant::now() >= startup_deadline {
+                return Err("recording_keyframe_timeout");
+            }
+            let Some(packet) = receive(&packets, stop)? else {
+                continue;
+            };
+            let picture = packet.track == Track::Video;
+            bytes += packet.packet.size();
+            pending.push_back(packet);
+            if picture {
+                replay.validate(&video, &pending);
+                break;
+            }
+            if pending.len() >= MAX_PROBE_PACKETS || bytes >= MAX_PACKET_BYTES {
+                // Excess audio before any live video. Resume normal live-only
+                // startup, which skips audio until the first keyframe.
+                pending.clear();
+                replay = Replay::default();
+                break;
+            }
+        }
+    }
+    let historical_start = replay.start();
+    let mut history = replay.into_packets();
     let mut converter = None;
     let audio_config = match audio {
         RecordingAudioMode::None => None,
@@ -1350,10 +1472,16 @@ fn record(
         if let Some(code) = failure_code(failure) {
             return Err(code);
         }
-        if epoch.is_none() && Instant::now() >= startup_deadline {
+        if capture_start.is_none() && Instant::now() >= startup_deadline {
             return Err("recording_keyframe_timeout");
         }
-        let packet = if stop.load(Ordering::Acquire) {
+        let buffered = history.next();
+        let live = buffered.is_none();
+        let packet = if let Some(buffered) = buffered {
+            buffered
+        } else if let Some(packet) = pending.pop_front() {
+            packet
+        } else if stop.load(Ordering::Acquire) {
             match packets.try_recv() {
                 Ok(packet) => packet,
                 Err(_) => break,
@@ -1427,11 +1555,11 @@ fn record(
             })?;
         }
         audio_started |= packet.track == Track::Audio;
-        if count == 0 {
-            capture_start = Some((SystemTime::now(), Instant::now()));
-            // Python stops the previous clip after this acknowledgement.
-            // Header allocation is not enough: a validated IDR must already
-            // be recorded, so rotation cannot introduce a wait-for-keyframe gap.
+        if live && capture_start.is_none() && packet.track == Track::Video {
+            // History cannot prove the camera is still delivering video.
+            // A live-only rotation still waits for its first validated IDR.
+            capture_start =
+                Some(historical_start.unwrap_or_else(|| (SystemTime::now(), Instant::now())));
             state.lock().map_err(|_| "recording_worker_failed")?.started = true;
             let _ = waker.wake();
         }
@@ -1440,10 +1568,10 @@ fn record(
             return Err("recording_packet_budget_exceeded");
         }
     }
-    let completion = match (identity, capture_start) {
-        (Some(identity), Some((start, clock))) => Some(identity.finish(start, clock.elapsed())?),
-        _ => None,
-    };
+    let (start, clock) = capture_start.ok_or("recording_no_keyframe")?;
+    let completion = identity
+        .map(|id| id.finish(start, clock.elapsed()))
+        .transpose()?;
     if let Some(converter) = &mut converter {
         converter.finish(&mut |packet| write_audio(&mut writer, packet))?;
         if !converted_audio {
@@ -1972,6 +2100,67 @@ mod tests {
         (poll, runtime)
     }
 
+    #[test]
+    fn live_keyframe_after_a_clock_reset_starts_without_incompatible_history() {
+        // Given: A real H.264 keyframe retained just before a camera clock reset.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/recording/h264-aac-bframes.mp4");
+        let mut input = ffmpeg::format::input(&fixture).unwrap();
+        let (stream, mut key) = input
+            .packets()
+            .find(|(s, p)| s.parameters().id() == ffmpeg::codec::Id::H264 && p.is_key())
+            .unwrap();
+        let mut hub = Hub::default();
+        hub.deliver(CameraEvent::Ready(Metadata {
+            video: crate::camera_input::TrackInfo {
+                parameters: stream.parameters().clone(),
+                time_base: stream.time_base(),
+            },
+            audio: None,
+        }));
+        hub.history = History::new(5.0, None).unwrap();
+        key.set_dts(Some(1000));
+        key.set_pts(Some(1000));
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet: key.clone(),
+        });
+        let replay = hub.history.as_mut().unwrap().snapshot(Instant::now());
+        assert!(replay.start().is_some());
+        let (packets, failure) = attach(&mut hub, "clip", false);
+        let (_poll, runtime) = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+
+        // When: The first live keyframe has an earlier timestamp and the camera closes.
+        key.set_dts(Some(0));
+        key.set_pts(Some(0));
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet: key,
+        });
+        hub.deliver(CameraEvent::ReadEnded(MediaReadEnd::Eof));
+        let outcome = record(
+            packets,
+            replay,
+            Arc::new(Mutex::new(hub)),
+            &path,
+            None,
+            RecordingAudioMode::None,
+            DtsPolicy::Strict,
+            Instant::now() + Duration::from_secs(2),
+            &Mutex::new(RecordingState::default()),
+            &failure,
+            &AtomicBool::new(false),
+            &runtime.waker,
+        );
+
+        // Then: The existing input can still publish a clip starting at that live keyframe.
+        outcome.unwrap();
+        let mut clip = ffmpeg::format::input(&path).unwrap();
+        assert_eq!(clip.packets().count(), 1);
+    }
+
     fn hold_retiring_input(runtime: &mut SharedRuntime, id: &str) -> mpsc::Sender<()> {
         let (release, wait) = mpsc::channel();
         runtime.retiring_inputs.insert(
@@ -2467,6 +2656,8 @@ mod tests {
             operation: Operation::StartMotion {
                 motion_id: Some(motion_id.into()),
                 rtsp_url: url.into(),
+                pre_roll_s: 0.0,
+                audio_mode: None,
                 motion_config: crate::protocol::NativeOperationSettings {
                     pixel_threshold: 20,
                     min_changed_pct: 10.0,

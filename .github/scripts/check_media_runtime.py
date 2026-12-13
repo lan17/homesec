@@ -113,7 +113,9 @@ def check_capture(root: Path, main: str, detect: str, camera: IO[str]) -> None:
             "detect_rtsp_url": detect,
             "output_dir": str(recordings),
             "stream": {"disable_hwaccel": True},
-            "recording": {"max_recording_s": 3},
+            # Exercise both the default shared main path and the operator's
+            # substream opt-out, including recovery when that stream drops.
+            "recording": {"max_recording_s": 3} if shared else {"pre_roll_s": 0},
             "motion": {
                 "pixel_threshold": 8,
                 "min_changed_pct": 0.1 if shared else 100,

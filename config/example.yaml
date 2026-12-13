@@ -36,8 +36,9 @@ cameras:
           recording_sensitivity_factor: 2.0  # Recording keepalive sensitivity (>=1.0)
           blur_kernel: 5             # Blur kernel size (reduces noise)
         recording:
+          pre_roll_s: 5              # Shared main stream history, 0 restores substream preference
           stop_delay: 10             # Seconds of no motion before stopping
-          max_recording_s: 60        # Max clip length before rotation
+          max_recording_s: 60        # Live seconds before rotation, excluding pre-roll
         runtime:
           frame_timeout_s: 2.0       # Timeout waiting for frames
           frame_queue_size: 20       # Frame queue size

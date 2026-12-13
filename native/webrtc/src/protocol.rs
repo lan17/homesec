@@ -77,6 +77,9 @@ pub enum Operation {
     StartMotion {
         motion_id: Option<String>,
         rtsp_url: String,
+        #[serde(default)]
+        pre_roll_s: f64,
+        audio_mode: Option<RecordingAudioMode>,
         motion_config: NativeOperationSettings,
         frame_queue_size: usize,
         connect_timeout_s: f64,
@@ -97,6 +100,8 @@ pub enum Operation {
     StartRecording {
         recording_id: String,
         completion_camera: Option<String>,
+        #[serde(default)]
+        use_pre_roll: bool,
         rtsp_url: String,
         output_path: String,
         audio_mode: RecordingAudioMode,

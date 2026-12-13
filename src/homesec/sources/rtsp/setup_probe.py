@@ -217,6 +217,7 @@ async def test_rtsp_camera_connection(
             primary_rtsp_url=primary_url,
             detect_rtsp_url=detect_url,
             shared_media=shared_media,
+            prefer_shared_main=validated.recording.pre_roll_s > 0,
         )
 
     try:

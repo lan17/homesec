@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,6 +20,7 @@ from homesec.sources.rtsp.preflight import (
     RTSPStartupPreflight,
 )
 from homesec.sources.rtsp.recording_profile import MotionProfile, build_default_recording_profile
+from homesec.sources.rtsp.shared_media import NativeRecorder
 
 
 class ControlledClock:
@@ -92,9 +94,13 @@ class RecordingBoundary:
         self.clock = clock
         self.refuse_start = refuse_start
         self.calls: list[tuple[str, float]] = []
+        self.pre_roll_requests: list[bool] = []
 
-    def start(self, output_file: Path, stderr_log: Path) -> RecordingProcess | None:
+    def start(
+        self, output_file: Path, stderr_log: Path, *, use_pre_roll: bool = False
+    ) -> RecordingProcess | None:
         self.calls.append(("start", self.clock.now()))
+        self.pre_roll_requests.append(use_pre_roll)
         if self.refuse_start:
             return None
         output_file.write_bytes(b"synthetic completed recording")
@@ -185,6 +191,7 @@ def camera_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
         preview_audio_enabled: bool = False,
         shared_media: bool = False,
         shared_preview: bool = False,
+        prefer_shared_main: bool = False,
     ) -> CameraPreflightOutcome:
         return CameraPreflightOutcome(
             camera_key=camera_name,
@@ -208,6 +215,8 @@ async def run_source(
     sessions: list[list[FrameStep] | None],
     *,
     refuse_start: bool = False,
+    native: bool = False,
+    recording: dict[str, float] | None = None,
     min_changed_pct: float = 30.0,
     debug_motion: bool = False,
     owned_input: ScriptedObservations | None = None,
@@ -217,6 +226,12 @@ async def run_source(
         owned_input.clock = clock
     frames = ScriptedFrames(clock, sessions)
     recorder = RecordingBoundary(clock, refuse_start=refuse_start)
+    backend = recorder
+    if native:
+        # Exercise native startup policy without pretending the fake file is a complete MP4.
+        backend = Mock(spec=NativeRecorder, wraps=recorder)
+        backend.failure_reason = None
+        backend.completed_clip = Mock(return_value=None)
     config = RTSPSourceConfig.model_validate(
         {
             "rtsp_url": "rtsp://camera/main",
@@ -229,7 +244,7 @@ async def run_source(
                 "recording_sensitivity_factor": 2.0,
                 "blur_kernel": 0,
             },
-            "recording": {"stop_delay": 5.0},
+            "recording": {"stop_delay": 5.0, **(recording or {})},
             "reconnect": {"max_attempts": 1},
             "runtime": {"debug_motion": debug_motion},
         }
@@ -238,7 +253,7 @@ async def run_source(
         config,
         camera_name="cam",
         frame_pipeline=frames if owned_input is None else None,
-        recorder=recorder,
+        recorder=backend,
         clock=clock,
     )
     clips: list[Clip] = []
@@ -309,6 +324,71 @@ async def test_source_uses_recording_sensitivity_to_extend_stop_delay(
     assert [call[0] for call in recorder.calls] == ["start", "stop"]
     assert recorder.calls[1][1] == pytest.approx(10.3)
     assert len(clips) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recording", "expected"),
+    [({}, [True, False, True]), ({"pre_roll_s": 0.0}, [False, False, False])],
+)
+async def test_pre_roll_only_starts_new_motion_events(
+    tmp_path: Path, camera_preflight: None, recording: dict[str, float], expected: list[bool]
+) -> None:
+    # Given: Sustained motion spans a rotation, followed by a quiet period and a new event.
+    black, white = bytes(4), bytes([255] * 4)
+    session = [
+        FrameStep(black),
+        FrameStep(white),
+        FrameStep(black, advance_s=3.1),
+        FrameStep(black, advance_s=5.1),
+        FrameStep(white),
+    ]
+
+    # When: The source records with a three-second rotation interval and five-second stop delay.
+    _, recorder, _ = await run_source(
+        tmp_path, [session], native=True, recording={"max_recording_s": 3.0, **recording}
+    )
+
+    # Then: The rotated writer skips history and the quiet period re-arms enabled pre-roll.
+    assert recorder.pre_roll_requests == expected
+    assert [op for op, _ in recorder.calls].count("stop") == 3
+
+
+@pytest.mark.asyncio
+async def test_pre_roll_is_skipped_when_retrying_an_event(
+    tmp_path: Path, camera_preflight: None
+) -> None:
+    # Given: The recorder declines a start and motion continues past the retry backoff.
+    session = [FrameStep(bytes(4)), FrameStep(bytes([255] * 4)), FrameStep(bytes(4), advance_s=1.0)]
+
+    # When: The second detection retries the same event.
+    _, recorder, clips = await run_source(tmp_path, [session], native=True, refuse_start=True)
+
+    # Then: Only the initial attempt requests history.
+    assert recorder.pre_roll_requests == [True, False]
+    assert clips == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_backoff", [True, False])
+async def test_new_motion_after_a_failed_event_keeps_pre_roll_until_attempted(
+    tmp_path: Path, camera_preflight: None, during_backoff: bool
+) -> None:
+    # Given: A short event ends before its failed writer's half-second retry delay.
+    black, white = bytes(4), bytes([255] * 4)
+    session = [FrameStep(black), FrameStep(white)]
+    if during_backoff:
+        session.extend([FrameStep(white, 0.25), FrameStep(black, 0.1), FrameStep(black, 0.17)])
+    else:
+        session.append(FrameStep(black, 0.6))
+
+    # When: Fresh motion arrives during backoff or after a gap in observations.
+    _, recorder, _ = await run_source(
+        tmp_path, [session], native=True, refuse_start=True, recording={"stop_delay": 0.2}
+    )
+
+    # Then: Each distinct event asks for history on its first actual writer attempt.
+    assert recorder.pre_roll_requests == [True, True]
 
 
 @pytest.mark.asyncio

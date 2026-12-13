@@ -43,6 +43,14 @@ pub struct StreamConfig {
 }
 
 impl StreamConfig {
+    /// Check optional history before committing anything to the MP4. A damaged
+    /// earlier picture must not prevent a clean live start at the next IDR.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn accepts_buffered_video(&self, packet: &ffmpeg::Packet) -> bool {
+        matches!(&self.video, Some(VideoConfig::H264(config))
+            if packet.data().is_some_and(|data| config.validate_packet(data, packet.is_key()).is_ok()))
+    }
+
     pub fn copy(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
         if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
             return Err("recording_parameters_invalid");
