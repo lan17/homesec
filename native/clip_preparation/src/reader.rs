@@ -537,13 +537,14 @@ fn allocate_bgr(width: u32, height: u32) -> Result<frame::Video, &'static str> {
         return Err("Could not allocate sample buffer");
     }
     let stride = output.stride(0);
-    if stride < width as usize * 3
-        || stride
-            .checked_mul(height as usize)
-            .is_none_or(|size| size > isize::MAX as usize)
-    {
-        return Err("Invalid sample row stride");
-    }
+    let plane_len = stride
+        .checked_mul(height as usize)
+        .filter(|&size| stride >= width as usize * 3 && size <= isize::MAX as usize)
+        .ok_or("Invalid sample row stride")?;
+    // SAFETY: av_frame_get_buffer returned a uniquely owned BGR24 plane with
+    // height rows of this stride. FFmpeg leaves it uninitialized. The Rust
+    // data() and data_mut() slices cover every byte, including row padding.
+    unsafe { ptr::write_bytes((*output.as_mut_ptr()).data[0], 0, plane_len) };
     Ok(output)
 }
 
@@ -651,6 +652,7 @@ mod tests {
             let mut frame = allocate_bgr(3, 2).unwrap();
             let stride = frame.stride(0);
             assert!(stride > 9);
+            assert!(frame.data(0).iter().all(|&byte| byte == 0));
             let pixel = |i: u8| [i, i + 10, i + 20];
             for (y, row) in frame.data_mut(0).chunks_exact_mut(stride).enumerate() {
                 row.fill(0xff);

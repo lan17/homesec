@@ -1634,6 +1634,19 @@ mod tests {
     }
 
     #[test]
+    fn sei_diagnostics_require_the_last_length_to_have_a_payload() {
+        // Given: A valid length prefix around a truncated SEI type 764 payload.
+        let mut bytes = vec![0, 0, 0, 8, 6, 255, 255, 254, 30, 1, 2, 0x80];
+        let complete = truncated_sei(&bytes);
+        // When: Another length field has no corresponding NAL.
+        bytes.extend_from_slice(&[0, 0, 0, 3]);
+        let incomplete = truncated_sei(&bytes);
+        // Then: Only complete packet framing provides reliable diagnostic evidence.
+        assert_eq!(complete, 1);
+        assert_eq!(incomplete, 0);
+    }
+
+    #[test]
     fn sei_diagnostics_keep_zero_bytes_in_payload_lengths() {
         // Given: Two complete SEIs ending in zero, around one truncated SEI.
         let complete = [6, 255, 255, 254, 2, 1, 0];

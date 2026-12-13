@@ -51,6 +51,15 @@ struct Packet {
     track: Track,
     packet: Arc<ffmpeg::Packet>,
 }
+
+impl Consumer {
+    fn enqueue(&self, track: Track, packet: Arc<ffmpeg::Packet>) {
+        if self.sender.try_send(Packet { track, packet }).is_err() {
+            fail(&self.failure, "media_queue_overflow");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Hub {
     metadata: Option<Metadata>,
@@ -68,24 +77,20 @@ impl Hub {
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
-                // ffmpeg-next's Packet::clone makes the payload writable, copying
-                // it. Share until a consumer needs to change the packet clock.
+                let mut recipients = self
+                    .consumers
+                    .values()
+                    .filter(|consumer| track == Track::Video || consumer.audio);
+                let Some(last) = recipients.next() else {
+                    return;
+                };
+                // ffmpeg::Packet::clone copies the bytes. Give the final
+                // recipient the original Arc so a lone decoder owns it on receipt.
                 let packet = Arc::new(packet);
-                for consumer in self.consumers.values() {
-                    if track == Track::Audio && !consumer.audio {
-                        continue;
-                    }
-                    if consumer
-                        .sender
-                        .try_send(Packet {
-                            track,
-                            packet: Arc::clone(&packet),
-                        })
-                        .is_err()
-                    {
-                        fail(&consumer.failure, "media_queue_overflow");
-                    }
+                for consumer in recipients {
+                    consumer.enqueue(track, Arc::clone(&packet));
                 }
+                last.enqueue(track, packet);
             }
         }
     }
@@ -1934,11 +1939,15 @@ mod tests {
 
     #[test]
     fn audio_packets_only_use_the_selected_recording_budget() {
-        // Given: A video-only motion/preview consumer and a recorder needing audio.
+        // Given: Only motion is listening when the first audio packet arrives.
         let mut hub = Hub::default();
         let (video, video_failure) = attach(&mut hub, "motion", false);
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Audio,
+            packet: ffmpeg::Packet::copy(&[0]),
+        });
+        // When: A recorder joins before an audio burst and the next video packet.
         let (recording, recording_failure) = attach(&mut hub, "clip", true);
-        // When: An audio burst precedes the next video packet.
         for _ in 0..10 {
             hub.deliver(CameraEvent::Packet {
                 track: Track::Audio,

@@ -326,29 +326,7 @@ impl Preparation {
                     if *outputs >= MAX_OUTPUTS_PER_PUSH {
                         return Err("motion_prepare_overflow");
                     }
-                    if filtered.format() != Pixel::GRAY8
-                        || filtered.width() as usize != WIDTH
-                        || filtered.height() as usize != HEIGHT
-                    {
-                        return Err("motion_frame_invalid");
-                    }
-                    let stride = filtered.stride(0);
-                    if stride < WIDTH {
-                        return Err("motion_frame_invalid");
-                    }
-                    let plane = filtered.data(0);
-                    let data = if stride == WIDTH {
-                        plane.to_vec()
-                    } else {
-                        let mut data = Vec::with_capacity(WIDTH * HEIGHT);
-                        for row in plane.chunks_exact(stride).take(HEIGHT) {
-                            data.extend_from_slice(&row[..WIDTH]);
-                        }
-                        data
-                    };
-                    if data.len() != WIDTH * HEIGHT {
-                        return Err("motion_frame_invalid");
-                    }
+                    let data = gray_pixels(&filtered)?;
                     *outputs += 1;
                     emit(GrayFrame {
                         data,
@@ -361,6 +339,32 @@ impl Preparation {
             }
         }
     }
+}
+
+fn gray_pixels(filtered: &Video) -> Result<Vec<u8>, &'static str> {
+    if filtered.format() != Pixel::GRAY8
+        || filtered.width() as usize != WIDTH
+        || filtered.height() as usize != HEIGHT
+    {
+        return Err("motion_frame_invalid");
+    }
+    // SAFETY: The filter sink returned a live software frame with one gray plane.
+    let plane = unsafe { &*filtered.as_ptr() };
+    if plane.data[0].is_null() || plane.linesize[0] < WIDTH as i32 {
+        return Err("motion_frame_invalid");
+    }
+    let stride = plane.linesize[0] as usize;
+    if stride == WIDTH {
+        return Ok(filtered.data(0).to_vec());
+    }
+    let mut data = Vec::with_capacity(WIDTH * HEIGHT);
+    for y in 0..HEIGHT {
+        // SAFETY: Each validated GRAY8 row has WIDTH initialized pixels.
+        // Padding between rows may be uninitialized, so never slice over it.
+        let row = unsafe { std::slice::from_raw_parts(plane.data[0].add(y * stride), WIDTH) };
+        data.extend_from_slice(row);
+    }
+    Ok(data)
 }
 
 fn nonzero_ratio(value: Rational, fallback: Rational) -> Rational {
@@ -379,4 +383,35 @@ fn drained(error: Error) -> bool {
                 errno: ffmpeg::error::EAGAIN
             }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gray_pixels_skip_padding_and_keep_row_order() {
+        // Given: A full-sized gray image with a wider backing allocation.
+        let mut frame = Video::new(Pixel::GRAY8, WIDTH as u32 + 1, HEIGHT as u32);
+        frame.set_width(WIDTH as u32);
+        let stride = frame.stride(0);
+        assert!(stride > WIDTH);
+        for y in 0..HEIGHT {
+            // SAFETY: The owned plane has at least WIDTH writable bytes per row.
+            unsafe {
+                (*frame.as_mut_ptr()).data[0]
+                    .add(y * stride)
+                    .write_bytes(y as u8, WIDTH)
+            };
+        }
+
+        // When: Motion consumes the filter output.
+        let pixels = gray_pixels(&frame).unwrap();
+
+        // Then: There are no extra bytes between successive rows.
+        assert_eq!(pixels.len(), WIDTH * HEIGHT);
+        for (y, row) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
+            assert_eq!(row, &[y as u8; WIDTH]);
+        }
+    }
 }

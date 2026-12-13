@@ -41,14 +41,13 @@ pub(crate) fn trimmed_annex_b_nals(bytes: &[u8]) -> impl Iterator<Item = &[u8]> 
     })
 }
 
-/// Read one AVC/HEVC NAL. A complete length field is consumed even when
-/// its payload is invalid. Stop parsing at the first failure.
+/// Advance only past a complete AVC/HEVC NAL. Inspection uses the unconsumed
+/// suffix to distinguish a malformed last unit from the end of a packet.
 pub(crate) fn take_length_prefixed<'a>(data: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
     if !(1..=4).contains(&width) {
         return None;
     }
     let (header, payload) = data.split_at_checked(width)?;
-    *data = payload;
     let size = header
         .iter()
         .fold(0usize, |n, byte| (n << 8) | usize::from(*byte));
@@ -98,8 +97,10 @@ mod tests {
             assert_eq!(nal, Some(&[7, 1][..]));
             assert_eq!(data, [1, 8]);
         }
-        for mut data in [&[0u8][..], &[0, 0], &[0, 2, 7]] {
+        for bytes in [&[0u8][..], &[0, 0], &[0, 2], &[0, 2, 7]] {
+            let mut data = bytes;
             assert_eq!(take_length_prefixed(&mut data, 2), None);
+            assert_eq!(data, bytes);
         }
     }
 }

@@ -148,14 +148,20 @@ impl H264Assembler {
             self.recovering = true;
             return None;
         }
-        let parameters = self.parameter_sets().filter(|_| self.keyframe);
+        let has_idr = std::mem::take(&mut self.keyframe);
+        let parameters = self.parameter_sets().filter(|_| has_idr);
         let keyframe = parameters.is_some();
         if self.recovering && !keyframe {
             self.data.clear();
             return None;
         }
         let data = if let Some((sps, pps)) = parameters {
-            let mut output = Vec::with_capacity(self.data.len() + sps.len() + pps.len() + 8);
+            let size = self.data.len() + sps.len() + pps.len() + 8;
+            if size > MAX_PACKET_BYTES {
+                self.discard_damaged_frame();
+                return None;
+            }
+            let mut output = Vec::with_capacity(size);
             append_parameter_sets(&mut output, sps, pps);
             output.extend_from_slice(&self.data);
             self.recovering = false;
@@ -352,6 +358,42 @@ mod tests {
             assembler.parameter_sets(),
             Some((&updated_sps[..], &pps[..]))
         );
+    }
+
+    #[test]
+    fn keyframe_budget_includes_cached_parameter_sets() {
+        // Given: The complete IDR fits exactly with three start codes, SPS and PPS.
+        let mut assembler = H264Assembler::default();
+        let sps = [0x67, 0x42, 0, 31];
+        let pps = [0x68, 1];
+        assert!(assembler.seed_parameter_sets(&sps, &pps));
+        let mut idr = vec![1; MAX_PACKET_BYTES - 12 - sps.len() - pps.len()];
+        idr[0] = 0x65;
+        let exact = assembler.push(packet(1, 9000, true, &idr)).unwrap();
+
+        // When: One more byte would overflow only after adding decoder parameters.
+        idr.push(1);
+        let oversized = assembler.push(packet(2, 18000, true, &idr));
+        let dependent = assembler.push(packet(3, 27000, true, &[0x61, 1]));
+        let recovered = assembler.push(packet(4, 36000, true, &[0x65, 2]));
+
+        // Then: Drop the oversized picture and dependents until the next IDR.
+        assert_eq!(exact.data.len(), MAX_PACKET_BYTES);
+        assert!(oversized.is_none() && dependent.is_none());
+        assert!(recovered.unwrap().keyframe);
+    }
+
+    #[test]
+    fn a_new_access_unit_at_the_same_timestamp_does_not_inherit_idr_status() {
+        // Given: One complete IDR has already been emitted.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let idr = assembler.push(packet(3, 9000, true, &[0x65, 1])).unwrap();
+        // When: A camera repeats the timestamp on a separate marked non-IDR.
+        let next = assembler.push(packet(4, 9000, true, &[0x61, 2])).unwrap();
+        // Then: The second picture carries only its own slices.
+        assert!(idr.keyframe && !next.keyframe);
+        assert_eq!(next.data, [0, 0, 0, 1, 0x61, 2]);
     }
 
     #[test]
