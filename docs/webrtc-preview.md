@@ -72,7 +72,10 @@ network before enabling public access.
 The UDP range is shared by active camera helpers. Match the configured range to
 firewall rules and Docker port mappings. Shared motion and recording can run
 with preview disabled and do not require an advertised IP or an externally
-published WebRTC port.
+published WebRTC port. If every port in the configured range is busy at startup,
+the shared helper still runs motion and recording. Preview reports
+`media_port_unavailable` in the source log and retries the configured range
+on the next preview request without reopening the camera.
 
 `max_viewers` limits peers for each camera, including sessions negotiating a
 connection. Authentication leases are renewed by the UI. Expired leases and

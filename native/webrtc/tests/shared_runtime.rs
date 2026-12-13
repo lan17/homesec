@@ -436,6 +436,58 @@ fn assert_decode(path: &Path, elementary: bool) {
 }
 
 #[test]
+fn busy_preview_port_allows_capture_and_retries_on_the_configured_port() {
+    // Given: The only configured WebRTC port is busy when motion opens the camera.
+    let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    let port = address.port().to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_homesec-webrtc"));
+    command.args([
+        "--shared",
+        "--advertised-ip",
+        "127.0.0.1",
+        "--udp-port-start",
+        &port,
+        "--udp-port-end",
+        &port,
+    ]);
+    let mut helper = Helper::spawn(command);
+    assert!(helper.ready["media_port"].is_null());
+    let camera = RtspCamera::start("H264_PCMU");
+    helper.start_buffered_motion(&camera, "aac", "wallclock");
+    let frame = helper.success(json!({"command":"discard_frame","wait_timeout_s":5.0}));
+    assert_eq!(frame["frame_available"], true);
+
+    // When: Preview is refused, then retried while recording stays on the same input.
+    let directory = tempfile::tempdir().unwrap();
+    let clip = directory.path().join("busy.mp4");
+    helper.success(json!({"command":"start_recording", "recording_id":"clip",
+        "rtsp_url":camera.url, "output_path":clip, "audio_mode":"aac",
+        "timestamp_mode":"wallclock", "use_pre_roll":true,
+        "connect_timeout_s":5.0,"io_timeout_s":5.0}));
+    let start = json!({"command":"start","rtsp_url":camera.url,"timestamp_mode":"wallclock"});
+    assert_eq!(
+        helper.request(start.clone())["error_code"],
+        "media_port_unavailable"
+    );
+    helper.recording_active("clip");
+    drop(reservation);
+    helper.success(start);
+    let mut viewer = Viewer::attach(&mut helper, "retry");
+    progress_until(&mut [&mut viewer], |viewers| viewers[0].ready());
+
+    // Then: The recovered viewer and the clip decode using one camera connection.
+    assert!(UdpSocket::bind(address).is_err());
+    viewer.assert_decodes();
+    helper.stop_recording("clip");
+    assert_decode(&clip, false);
+    assert_eq!(camera.count("PLAY"), 1);
+    helper.success(json!({"command":"stop"}));
+    helper.wait_exit();
+    assert!(UdpSocket::bind(address).is_ok());
+}
+
+#[test]
 fn motion_recording_rotation_and_two_preview_viewers_share_one_camera_play() {
     // Given: One real RTSP camera feeds the shared helper's motion consumer.
     let camera = RtspCamera::start("H264");

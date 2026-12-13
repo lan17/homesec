@@ -19,7 +19,12 @@ import yaml
 
 from homesec.models.clip import Clip
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
-from homesec.sources.rtsp.live_publisher import LivePublisherState, LivePublisherStatus
+from homesec.sources.rtsp.live_publisher import (
+    LivePublisherRefusalReason,
+    LivePublisherStartRefusal,
+    LivePublisherState,
+    LivePublisherStatus,
+)
 
 
 def _wait_for(description: str, condition: Callable[[], bool], *, timeout: float = 10) -> None:
@@ -46,14 +51,21 @@ def _run_process(args: list[str]) -> Iterator[None]:
 
 @pytest.mark.subprocess
 @pytest.mark.parametrize(
-    ("with_substream", "disable_pre_roll", "audio_codec"),
+    ("with_substream", "disable_pre_roll", "audio_codec", "port_busy"),
     [
-        (False, False, "aac"),
-        (True, False, "aac"),
-        (True, False, "pcm_alaw"),
-        (True, True, "aac"),
+        (False, False, "aac", False),
+        (True, False, "aac", False),
+        (True, False, "pcm_alaw", False),
+        (True, False, "pcm_alaw", True),
+        (True, True, "aac", False),
     ],
-    ids=["one-input", "shared-main-with-substream", "shared-g711", "separate-motion"],
+    ids=[
+        "one-input",
+        "shared-main-with-substream",
+        "shared-g711",
+        "busy-preview-port",
+        "separate-motion",
+    ],
 )
 def test_shared_capture_and_preview_respect_camera_reader_limits(
     tmp_path: Path,
@@ -61,6 +73,7 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
     with_substream: bool,
     disable_pre_roll: bool,
     audio_codec: str,
+    port_busy: bool,
     unused_tcp_port_factory: Callable[[], int],
     unused_udp_port_factory: Callable[[], int],
 ) -> None:
@@ -136,6 +149,9 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
         }
 
     with ExitStack() as owned:
+        if port_busy:
+            reservation = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            reservation.bind(("127.0.0.1", media_port))
         owned.enter_context(_run_process([mediamtx, str(server_config)]))
 
         def server_ready() -> bool:
@@ -197,6 +213,13 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
             if with_substream:
                 assert len(readers["low"]) == (1 if disable_pre_roll else 0)
             log_offset = camera_log.stat().st_size
+            if port_busy:
+                # Capture continues on the same input, and preview can retry after release.
+                refused = source.ensure_preview_active()
+                assert isinstance(refused, LivePublisherStartRefusal)
+                assert refused.reason is LivePublisherRefusalReason.PREVIEW_TEMPORARILY_UNAVAILABLE
+                assert camera_paths() == readers
+                reservation.close()
             status = source.ensure_preview_active()
             assert (
                 isinstance(status, LivePublisherStatus) and status.state is LivePublisherState.READY

@@ -468,7 +468,8 @@ class _SharedPreviewClient:
         return self.helper.process
 
     def wait_ready(self, timeout_s: float) -> _HelperMessage:
-        if self.ready.media_port is None:
+        # A shared native worker can retry a busy port when preview starts.
+        if self.ready.media_port is None and not self.ready.native_preview:
             raise HelperError("Preview helper did not become ready")
         return self.ready
 

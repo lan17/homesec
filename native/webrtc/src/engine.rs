@@ -246,18 +246,31 @@ pub fn run(options: Options) -> Result<()> {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
-    // Recording/motion-only shared workers need no reserved preview port.
-    let mut media = if options.shared && !preview_address_available {
-        UdpSocket::bind("127.0.0.1:0".parse()?)?
-    } else {
-        (options.udp_port_start..=options.udp_port_end)
-            .find_map(|port| UdpSocket::bind(SocketAddr::new(bind_ip, port)).ok())
-            .ok_or("media_port_unavailable")?
-    };
-    let candidate_addr = SocketAddr::new(advertised_ip, media.local_addr()?.port());
     let mut poll = Poll::new()?;
-    poll.registry()
-        .register(&mut media, MEDIA, Interest::READABLE)?;
+    let bind_preview = |registry: &mio::Registry| {
+        (options.udp_port_start..=options.udp_port_end).find_map(|port| {
+            let mut socket = UdpSocket::bind(SocketAddr::new(bind_ip, port)).ok()?;
+            registry
+                .register(&mut socket, MEDIA, Interest::READABLE)
+                .ok()?;
+            Some((socket, SocketAddr::new(advertised_ip, port)))
+        })
+    };
+    let bound = options
+        .advertised_ip
+        .and_then(|_| bind_preview(poll.registry()));
+    let mut port_pending = preview_address_available && bound.is_none();
+    let (mut media, mut candidate_addr) = match bound {
+        Some(bound) => bound,
+        // A busy preview port must not take down shared motion and recording.
+        // The capture-only socket is never offered to viewers.
+        None if options.shared => {
+            let socket = UdpSocket::bind("127.0.0.1:0".parse()?)?;
+            let address = socket.local_addr()?;
+            (socket, address)
+        }
+        None => return Err("media_port_unavailable".into()),
+    };
     let waker = Arc::new(Waker::new(poll.registry(), CONTROL)?);
     let mut shared = SharedRuntime::new(Arc::clone(&waker));
     let controls = controls(Arc::clone(&waker), |bytes| {
@@ -265,7 +278,7 @@ pub fn run(options: Options) -> Result<()> {
         (request.request_id.len() <= 128).then_some(request)
     });
     output(
-        &serde_json::json!({"event":"ready", "media_port":candidate_addr.port(),
+        &serde_json::json!({"event":"ready", "media_port":(!port_pending).then_some(candidate_addr.port()),
         "native_preview":true, "isolated_preview":true, "recording_clock_selection":true,
         "recording_completion_version":crate::completion::VERSION, "recording_pre_roll":true,
         "wallclock_aac_pre_roll":true,
@@ -421,6 +434,17 @@ pub fn run(options: Options) -> Result<()> {
                     } else if let Some(url) =
                         rtsp_url.filter(|url| !url.is_empty() && url.len() <= 16_384)
                     {
+                        if port_pending {
+                            let Some(bound) = bind_preview(poll.registry()) else {
+                                output(&Reply::error(
+                                    request.request_id,
+                                    "media_port_unavailable",
+                                ))?;
+                                continue;
+                            };
+                            (media, candidate_addr) = bound;
+                            port_pending = false;
+                        }
                         let connect =
                             crate::shared_worker::timeout(connect_timeout_s.unwrap_or(5.0));
                         let io = crate::shared_worker::timeout(
@@ -509,7 +533,11 @@ pub fn run(options: Options) -> Result<()> {
                     lease_expires_at,
                 } => {
                     let deadline = lease(lease_seconds, lease_expires_at, now, session_limit);
-                    if !preview_address_available || input.is_none() || pending_start.is_some() {
+                    if !preview_address_available
+                        || port_pending
+                        || input.is_none()
+                        || pending_start.is_some()
+                    {
                         reply = Reply::error(request.request_id, "preview_temporarily_unavailable");
                     } else if peers.len() >= options.max_viewers {
                         reply = Reply::error(request.request_id, "session_limit");
