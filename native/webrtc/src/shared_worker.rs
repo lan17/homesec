@@ -6,8 +6,11 @@ use crate::camera_input::{
 };
 use crate::completion::{Completion, Identity};
 use crate::decode::{GrayDecoder, GrayFrame};
-use crate::motion::{MotionConfig, MotionDetector};
-use crate::preview::{AudioTranscoder, VideoTranscoder};
+use crate::motion::MotionDetector;
+use crate::packet::{MAX_PACKET_BYTES, take_length_prefixed, trimmed_annex_b_nals};
+use crate::preview::{
+    AUDIO_CLOCK, AudioTranscoder, MAX_AUDIO_PACKET_BYTES, VIDEO_CLOCK, VideoTranscoder,
+};
 use crate::protocol::{
     Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode, RecordingTimestampMode,
     Reply, Request,
@@ -46,7 +49,7 @@ struct Consumer {
 }
 struct Packet {
     track: Track,
-    packet: ffmpeg::Packet,
+    packet: Arc<ffmpeg::Packet>,
 }
 #[derive(Default)]
 struct Hub {
@@ -65,8 +68,9 @@ impl Hub {
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
-                // av_packet_ref clones share immutable compressed storage. A
-                // full consumer fails independently; camera reads never wait.
+                // ffmpeg-next's Packet::clone makes the payload writable, copying
+                // it. Share until a consumer needs to change the packet clock.
+                let packet = Arc::new(packet);
                 for consumer in self.consumers.values() {
                     if track == Track::Audio && !consumer.audio {
                         continue;
@@ -75,7 +79,7 @@ impl Hub {
                         .sender
                         .try_send(Packet {
                             track,
-                            packet: packet.clone(),
+                            packet: Arc::clone(&packet),
                         })
                         .is_err()
                     {
@@ -427,20 +431,7 @@ impl SharedRuntime {
                 }
                 let connect = timeout(connect_timeout_s)?;
                 let io = timeout(io_timeout_s)?;
-                let config = MotionConfig {
-                    pixel_threshold: motion_config.pixel_threshold,
-                    min_changed_pct: motion_config.min_changed_pct,
-                    blur_kernel: motion_config.blur_kernel,
-                    recording_sensitivity_factor: motion_config.recording_sensitivity_factor,
-                };
-                if !config.min_changed_pct.is_finite()
-                    || !config.recording_sensitivity_factor.is_finite()
-                    || !config.recording_threshold().is_finite()
-                {
-                    return Err("invalid_motion_config");
-                }
-                let mut detector =
-                    MotionDetector::new(config).map_err(|_| "invalid_motion_config")?;
+                let mut detector = motion_config.into_detector()?;
                 let input = InputKey {
                     url: rtsp_url,
                     mode: InputMode::Shared,
@@ -493,7 +484,7 @@ impl SharedRuntime {
                                 }
                                 wait_keyframe = false;
                                 decoder.push_packet(
-                                    &packet.packet,
+                                    Arc::unwrap_or_clone(packet.packet),
                                     metadata.video.time_base,
                                     |frame| {
                                         if publish_prepared_frame(
@@ -666,10 +657,7 @@ impl SharedRuntime {
         seconds: f64,
         threshold: Option<f64>,
     ) -> Option<Reply> {
-        let code = if !seconds.is_finite()
-            || !(0.0..=120.0).contains(&seconds)
-            || threshold.is_some_and(|v| !v.is_finite() || v < 0.0)
-        {
+        let code = if !crate::protocol::valid_motion_read(seconds, threshold) {
             Some("invalid_motion_request")
         } else if self.motion.is_none() {
             Some("motion_not_started")
@@ -1360,7 +1348,7 @@ fn record(
         if epoch.is_none() && Instant::now() >= startup_deadline {
             return Err("recording_keyframe_timeout");
         }
-        let mut packet = if stop.load(Ordering::Acquire) {
+        let packet = if stop.load(Ordering::Acquire) {
             match packets.try_recv() {
                 Ok(packet) => packet,
                 Err(_) => break,
@@ -1415,11 +1403,10 @@ fn record(
         if packet.track == Track::Audio
             && let Some(converter) = &mut converter
         {
-            packet.packet.set_pts(Some(pts));
-            packet.packet.set_dts(Some(dts));
-            converter.push(&packet.packet, &mut |packet| {
-                write_audio(&mut writer, packet)
-            })?;
+            let mut audio = Arc::unwrap_or_clone(packet.packet);
+            audio.set_pts(Some(pts));
+            audio.set_dts(Some(dts));
+            converter.push(&audio, &mut |packet| write_audio(&mut writer, packet))?;
         } else {
             writer.push(EncodedPacket {
                 track: packet.track,
@@ -1559,32 +1546,27 @@ fn preview(
                     if !crate::rtsp::validate_access_unit(&data)? {
                         continue;
                     }
-                    if wait_keyframe && !packet.packet.is_key() {
-                        continue;
-                    }
-                    wait_keyframe = false;
                     Some(data)
                 } else {
-                    if wait_keyframe && !packet.packet.is_key() {
-                        continue;
-                    }
-                    wait_keyframe = false;
                     None
                 };
+                if wait_keyframe && !packet.packet.is_key() {
+                    continue;
+                }
+                wait_keyframe = false;
                 let clock = clock
                     .get_or_insert_with(|| PreviewClock::new(pts, metadata.video.time_base, io));
                 let frames = if let Some(data) = copied {
                     vec![crate::preview::EncodedVideo {
-                        timestamp: pts
-                            .rescale(metadata.video.time_base, ffmpeg::Rational(1, 90_000)),
+                        timestamp: pts.rescale(metadata.video.time_base, VIDEO_CLOCK),
                         keyframe: packet.packet.is_key(),
-                        data: data.into(),
+                        data,
                     }]
                 } else {
                     encoder
                         .as_mut()
                         .ok_or("preview_encoder_unavailable")?
-                        .push(&packet.packet)?
+                        .push(Arc::unwrap_or_clone(packet.packet))?
                 };
                 // A frozen source can keep sending pictures with the same PTS
                 // without producing output. Apply the same playback deadline.
@@ -1597,14 +1579,7 @@ fn preview(
                     }
                     previous_video = Some(frame.timestamp);
                     if frame.keyframe {
-                        let nals = annex_nals(&frame.data);
-                        let sps = nals
-                            .iter()
-                            .find(|nal| nal.first().is_some_and(|b| b & 31 == 7))
-                            .ok_or("media_frame_invalid")?;
-                        let pps = nals
-                            .iter()
-                            .find(|nal| nal.first().is_some_and(|b| b & 31 == 8))
+                        let (sps, pps) = parameter_sets(trimmed_annex_b_nals(&frame.data))
                             .ok_or("media_frame_invalid")?;
                         let parameters = retina::codec::h264::parameters_from_sps_and_pps(
                             sps,
@@ -1631,7 +1606,7 @@ fn preview(
                     if profile.is_none() {
                         return Err("media_frame_invalid");
                     }
-                    let wallclock = clock.at(frame.timestamp, ffmpeg::Rational(1, 90_000))?;
+                    let wallclock = clock.at(frame.timestamp, VIDEO_CLOCK)?;
                     video
                         .try_send(PreviewEvent {
                             event: Event::Frame(EncodedFrame {
@@ -1651,20 +1626,21 @@ fn preview(
                 else {
                     continue;
                 };
-                let encoded = encoder.push(&packet.packet)?;
+                let pts = packet.packet.pts();
+                let encoded = encoder.push(Arc::unwrap_or_clone(packet.packet))?;
                 if encoded.is_empty() {
-                    let pts = packet.packet.pts().ok_or("preview_timestamp_invalid")?;
+                    let pts = pts.ok_or("preview_timestamp_invalid")?;
                     clock.at(pts, track.time_base)?;
                 }
                 for packet in encoded {
                     if packet.data.is_empty()
-                        || packet.data.len() > 4000
+                        || packet.data.len() > MAX_AUDIO_PACKET_BYTES
                         || previous_audio.is_some_and(|previous| packet.timestamp <= previous)
                     {
                         return Err("media_audio_invalid");
                     }
                     previous_audio = Some(packet.timestamp);
-                    let wallclock = clock.at(packet.timestamp, ffmpeg::Rational(1, 48_000))?;
+                    let wallclock = clock.at(packet.timestamp, AUDIO_CLOCK)?;
                     audio
                         .try_send(PreviewEvent {
                             event: Event::Audio {
@@ -1702,33 +1678,25 @@ impl VideoFraming {
         }
         let extra =
             unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
-        let (nals, length_size) = if extra.first() == Some(&1) {
+        let (sets, length_size) = if extra.first() == Some(&1) {
             if extra.len() < 7 {
                 return Err("unsupported_codec");
             }
             let length = usize::from((extra[4] & 3) + 1);
-            let mut pos = 6;
+            let mut rest = &extra[6..];
             let mut nals = Vec::new();
             for _ in 0..(extra[5] & 31) {
-                nals.push(avcc_parameter(extra, &mut pos)?);
+                nals.push(avcc_parameter(&mut rest)?);
             }
-            let pps = *extra.get(pos).ok_or("unsupported_codec")?;
-            pos += 1;
+            let (&pps, mut rest) = rest.split_first().ok_or("unsupported_codec")?;
             for _ in 0..pps {
-                nals.push(avcc_parameter(extra, &mut pos)?);
+                nals.push(avcc_parameter(&mut rest)?);
             }
-            (nals, Some(length))
+            (parameter_sets(nals), Some(length))
         } else {
-            (annex_nals(extra), None)
+            (parameter_sets(trimmed_annex_b_nals(extra)), None)
         };
-        let sps = nals
-            .iter()
-            .find(|nal| nal.first().is_some_and(|b| b & 31 == 7))
-            .ok_or("unsupported_codec")?;
-        let pps = nals
-            .iter()
-            .find(|nal| nal.first().is_some_and(|b| b & 31 == 8))
-            .ok_or("unsupported_codec")?;
+        let (sps, pps) = sets.ok_or("unsupported_codec")?;
         let parameters = retina::codec::h264::parameters_from_sps_and_pps(
             sps,
             pps,
@@ -1736,11 +1704,8 @@ impl VideoFraming {
         )
         .map_err(|_| "unsupported_codec")?;
         let profile = crate::rtsp::profile_level_id(&parameters)?;
-        let mut prefix = Vec::new();
-        for nal in [sps, pps] {
-            prefix.extend_from_slice(&[0, 0, 0, 1]);
-            prefix.extend_from_slice(nal);
-        }
+        let mut prefix = Vec::with_capacity(sps.len() + pps.len() + 8);
+        crate::rtp::append_parameter_sets(&mut prefix, sps, pps);
         Ok(Self {
             prefix,
             sps: sps.to_vec(),
@@ -1749,35 +1714,33 @@ impl VideoFraming {
             profile,
         })
     }
-    fn annex_b(&mut self, bytes: &[u8], keyframe: bool) -> Result<(Vec<u8>, bool)> {
-        let mut output = Vec::new();
-        if let Some(length) = self.length_size {
-            let mut pos = 0;
-            while pos < bytes.len() {
-                let header = bytes.get(pos..pos + length).ok_or("media_frame_invalid")?;
-                let size = header
-                    .iter()
-                    .fold(0usize, |size, byte| (size << 8) | usize::from(*byte));
-                pos += length;
-                if size == 0 || size > 2 * 1024 * 1024 {
-                    return Err("media_frame_invalid");
-                }
-                let nal = bytes.get(pos..pos + size).ok_or("media_frame_invalid")?;
-                output.extend_from_slice(&[0, 0, 0, 1]);
-                output.extend_from_slice(nal);
-                pos += size;
-            }
-        } else {
-            output.extend_from_slice(bytes);
-        }
-        if output.len() > 2 * 1024 * 1024 {
+    fn annex_b(&mut self, bytes: &[u8], keyframe: bool) -> Result<(Arc<[u8]>, bool)> {
+        if bytes.len() > MAX_PACKET_BYTES {
             return Err("media_frame_invalid");
         }
+        // Interframes from an Annex B source can go directly to the shared
+        // output buffer. AVCC needs start codes in place of its lengths.
+        let mut converted;
+        let data = if let Some(length) = self.length_size {
+            converted = Vec::with_capacity(bytes.len());
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let nal = take_length_prefixed(&mut rest, length).ok_or("media_frame_invalid")?;
+                if nal.len() > MAX_PACKET_BYTES.saturating_sub(converted.len() + 4) {
+                    return Err("media_frame_invalid");
+                }
+                converted.extend_from_slice(&[0, 0, 0, 1]);
+                converted.extend_from_slice(nal);
+            }
+            converted.as_slice()
+        } else {
+            bytes
+        };
         // Match the standalone source's eligibility checks before forwarding
         // any in-band parameters under the previously negotiated profile.
         let mut sps = self.sps.as_slice();
         let mut pps = self.pps.as_slice();
-        for nal in annex_nals(&output) {
+        for nal in trimmed_annex_b_nals(data) {
             match nal.first().map(|byte| byte & 31) {
                 Some(7) => sps = nal,
                 Some(8) => pps = nal,
@@ -1798,67 +1761,47 @@ impl VideoFraming {
             self.sps = sps.to_vec();
             self.pps = pps.to_vec();
             self.prefix.clear();
-            for nal in [&self.sps, &self.pps] {
-                self.prefix.extend_from_slice(&[0, 0, 0, 1]);
-                self.prefix.extend_from_slice(nal);
-            }
+            crate::rtp::append_parameter_sets(&mut self.prefix, &self.sps, &self.pps);
         }
-        if keyframe {
-            if output.len() + self.prefix.len() > 2 * 1024 * 1024 {
+        let output = if keyframe {
+            if data.len() + self.prefix.len() > MAX_PACKET_BYTES {
                 return Err("media_frame_invalid");
             }
-            output.splice(..0, self.prefix.iter().copied());
-        }
+            [self.prefix.as_slice(), data].concat().into()
+        } else {
+            Arc::from(data)
+        };
         Ok((output, changed))
     }
 }
-fn avcc_parameter<'a>(extra: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let bytes: [u8; 2] = extra
-        .get(*pos..*pos + 2)
-        .ok_or("unsupported_codec")?
-        .try_into()
-        .unwrap();
-    *pos += 2;
-    let length = usize::from(u16::from_be_bytes(bytes));
-    if length == 0 || length > 4096 {
-        return Err("unsupported_codec");
-    }
-    let nal = extra.get(*pos..*pos + length).ok_or("unsupported_codec")?;
-    *pos += length;
-    Ok(nal)
+fn avcc_parameter<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    take_length_prefixed(data, 2)
+        .filter(|nal| nal.len() <= crate::rtp::MAX_PARAMETER_BYTES)
+        .ok_or("unsupported_codec")
 }
-fn annex_nals(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut positions = Vec::new();
-    let mut pos = 0;
-    while pos + 3 <= bytes.len() {
-        let length = if bytes.get(pos..pos + 4) == Some(&[0, 0, 0, 1]) {
-            4
-        } else if bytes.get(pos..pos + 3) == Some(&[0, 0, 1]) {
-            3
-        } else {
-            pos += 1;
-            continue;
-        };
-        positions.push((pos, pos + length));
-        pos += length;
+
+/// Pick the first SPS and PPS for decoder initialization. During playback
+/// VideoFraming instead applies all in-band changes in packet order.
+fn parameter_sets<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Option<(&'a [u8], &'a [u8])> {
+    let mut sps = None;
+    let mut pps = None;
+    for nal in nals {
+        match nal.first().map(|byte| byte & 31) {
+            Some(7) if sps.is_none() => sps = Some(nal),
+            Some(8) if pps.is_none() => pps = Some(nal),
+            _ => continue,
+        }
+        if sps.is_some() && pps.is_some() {
+            break;
+        }
     }
-    positions
-        .iter()
-        .enumerate()
-        .map(|(i, (_, start))| {
-            let end = positions.get(i + 1).map_or(bytes.len(), |(pos, _)| *pos);
-            let mut nal = &bytes[*start..end];
-            while nal.last() == Some(&0) {
-                nal = &nal[..nal.len() - 1];
-            }
-            nal
-        })
-        .collect()
+    sps.zip(pps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::MotionConfig;
 
     #[test]
     fn publishing_moves_the_completed_recording_to_its_final_name() {
@@ -1933,6 +1876,36 @@ mod tests {
             },
         );
         (receiver, failure)
+    }
+
+    #[test]
+    fn subscribers_share_compressed_video_but_can_adjust_clocks_independently() {
+        // Given: Two consumers with different destination clocks.
+        let mut hub = Hub::default();
+        let (motion, _) = attach(&mut hub, "motion", false);
+        let (preview, _) = attach(&mut hub, "preview", false);
+        let mut packet = ffmpeg::Packet::copy(&[1, 2, 3]);
+        let payload = packet.data().unwrap().as_ptr();
+        packet.set_pts(Some(90_000));
+
+        // When: The camera delivers a packet and one subscriber retimes it.
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet,
+        });
+        let motion = motion.try_recv().unwrap().packet;
+        let preview = preview.try_recv().unwrap().packet;
+        assert_eq!(motion.data().unwrap().as_ptr(), payload);
+        assert_eq!(preview.data().unwrap().as_ptr(), payload);
+        let mut motion = Arc::unwrap_or_clone(motion);
+        motion.set_pts(Some(1_000));
+
+        // Then: The last consumer retains the original bytes and source timestamp.
+        let preview = Arc::unwrap_or_clone(preview);
+        assert_eq!(preview.data().unwrap().as_ptr(), payload);
+        assert_eq!(motion.data(), preview.data());
+        assert_eq!(motion.pts(), Some(1_000));
+        assert_eq!(preview.pts(), Some(90_000));
     }
 
     #[test]
@@ -2027,6 +2000,45 @@ mod tests {
     }
 
     #[test]
+    fn preview_initialization_uses_first_parameter_sets_without_padding() {
+        // Given: PPS before SPS, a duplicate PPS, and both kinds of start code.
+        let bytes = [
+            0, 0, 1, 0x68, 2, 0, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x67, 1, 0,
+        ];
+        // When: Preview initializes from the packet's parameter sets.
+        let (sps, pps) = parameter_sets(trimmed_annex_b_nals(&bytes)).unwrap();
+        // Then: Startup uses the first set of each type, with trailing zeroes removed.
+        assert_eq!(sps, [0x67, 1]);
+        assert_eq!(pps, [0x68, 2]);
+    }
+
+    #[test]
+    fn preview_caps_the_converted_frame_including_start_codes_and_keyframe_prefix() {
+        // Given: Each four-byte AVCC length will become a four-byte Annex B start code.
+        let mut framing = VideoFraming {
+            prefix: vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68],
+            sps: vec![0x67],
+            pps: vec![0x68],
+            length_size: Some(4),
+            profile: 0,
+        };
+        let mut bytes = vec![0x61; MAX_PACKET_BYTES];
+        let size = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&size.to_be_bytes());
+        // When: Either keyframe parameters or a wider start code would exceed the cap.
+        let (frame, _) = framing.annex_b(&bytes, false).unwrap();
+        let oversized = framing.annex_b(&bytes, true);
+        framing.length_size = Some(3);
+        bytes[..3].copy_from_slice(&(size + 1).to_be_bytes()[1..]);
+        let expanded = framing.annex_b(&bytes, false);
+        // Then: Only the budgeted frame can leave the converter.
+        assert_eq!(frame.len(), MAX_PACKET_BYTES);
+        assert_eq!(&frame[..5], &[0, 0, 0, 1, 0x61]);
+        assert_eq!(oversized, Err("media_frame_invalid"));
+        assert_eq!(expanded, Err("media_frame_invalid"));
+    }
+
+    #[test]
     fn copy_preview_retains_parameter_updates_before_startup_and_recovery_idr() {
         // Given: A real H.264 camera advertises an old PPS or updates it before a new IDR.
         ffmpeg::init().unwrap();
@@ -2039,7 +2051,7 @@ mod tests {
             .find(|(_, packet)| packet.is_key())
             .unwrap()
             .1;
-        let nals = annex_nals(keyframe.data().unwrap());
+        let nals = trimmed_annex_b_nals(keyframe.data().unwrap()).collect::<Vec<_>>();
         let pps = nals.iter().find(|nal| nal[0] & 31 == 8).unwrap();
         assert_eq!(*pps, &[0x68, 0xce, 0x0f, 0xc8]);
         let stale_pps = [0x68, 0xce, 0x0b, 0xc8];
@@ -2088,7 +2100,7 @@ mod tests {
                 sender
                     .send(Packet {
                         track: Track::Video,
-                        packet,
+                        packet: Arc::new(packet),
                     })
                     .unwrap();
             };
@@ -2140,11 +2152,12 @@ mod tests {
             // Then: Dependent pictures stay suppressed until the accepted IDR
             // initializes browsers with the most recent in-band PPS.
             let last = frames.last().unwrap();
-            let output = annex_nals(&last.data);
-            let delivered_pps = output.iter().find(|nal| nal[0] & 31 == 8).unwrap();
+            let delivered_pps = trimmed_annex_b_nals(&last.data)
+                .find(|nal| nal[0] & 31 == 8)
+                .unwrap();
             assert_eq!(last.timestamp, 99_000);
             assert!(last.keyframe);
-            assert_eq!(delivered_pps, pps);
+            assert_eq!(delivered_pps, *pps);
         }
     }
 

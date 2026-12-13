@@ -9,6 +9,7 @@ mod inspection;
 mod inspection_hardware;
 mod motion;
 mod motion_worker;
+mod packet;
 mod preview;
 mod protocol;
 mod recording;

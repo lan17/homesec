@@ -2,8 +2,10 @@
 use crate::camera_input::InspectionInput;
 use crate::decode::{GrayDecoder, GrayFrame};
 use crate::inspection_hardware;
-use crate::motion::{MotionConfig, MotionDetector};
-use crate::protocol::{Control, controls, output};
+use crate::motion::MotionDetector;
+use crate::protocol::{
+    Control, NativeOperationSettings, Observation, controls, output, valid_motion_read,
+};
 use ffmpeg_next::{Packet, Rational, Rescale};
 use mio::{Events, Poll, Token, Waker};
 use serde::{Deserialize, Serialize};
@@ -15,15 +17,6 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_UNTIMED_PREFIX: usize = 8;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    pixel_threshold: u64,
-    min_changed_pct: f64,
-    blur_kernel: usize,
-    recording_sensitivity_factor: f64,
-}
 
 #[derive(Deserialize)]
 struct Request {
@@ -71,7 +64,7 @@ enum Operation {
     Start {
         #[serde(flatten)]
         input: Input,
-        motion_config: Settings,
+        motion_config: NativeOperationSettings,
         frame_queue_size: usize,
     },
     ReadMotion {
@@ -83,13 +76,6 @@ enum Operation {
     },
     Status,
     Stop,
-}
-
-#[derive(Serialize)]
-struct Observation {
-    changed_pixels: usize,
-    changed_pct: f64,
-    motion: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -161,7 +147,7 @@ struct Worker {
 impl Worker {
     fn start(
         input: Input,
-        settings: Settings,
+        settings: NativeOperationSettings,
         capacity: usize,
         waker: Arc<Waker>,
     ) -> std::result::Result<Self, &'static str> {
@@ -172,19 +158,7 @@ impl Worker {
         {
             return Err("invalid_motion_config");
         }
-        let config = MotionConfig {
-            pixel_threshold: settings.pixel_threshold,
-            min_changed_pct: settings.min_changed_pct,
-            blur_kernel: settings.blur_kernel,
-            recording_sensitivity_factor: settings.recording_sensitivity_factor,
-        };
-        if !config.min_changed_pct.is_finite()
-            || !config.recording_sensitivity_factor.is_finite()
-            || !config.recording_threshold().is_finite()
-        {
-            return Err("invalid_motion_config");
-        }
-        let detector = MotionDetector::new(config).map_err(|_| "invalid_motion_config")?;
+        let detector = settings.into_detector()?;
         let frames = Arc::new(Mutex::new(Frames::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, finished) = mpsc::sync_channel(1);
@@ -256,11 +230,7 @@ impl Worker {
             // Readiness discards must not establish or advance a detector baseline.
             self.detector.observation()
         };
-        Ok(Some(Observation {
-            changed_pixels: observation.changed_pixels,
-            changed_pct: observation.changed_pct,
-            motion: observation.motion,
-        }))
+        Ok(Some(observation.into()))
     }
 }
 
@@ -305,7 +275,7 @@ impl MotionClock {
     fn push(
         &mut self,
         packet: Packet,
-        mut deliver: impl FnMut(&Packet) -> std::result::Result<(), &'static str>,
+        mut deliver: impl FnMut(Packet) -> std::result::Result<(), &'static str>,
     ) -> std::result::Result<(), &'static str> {
         if self.next.is_none() {
             let timestamp = packet.dts().or(packet.pts());
@@ -340,7 +310,7 @@ impl MotionClock {
                     .checked_add(packet_duration(&packet, self.fallback_duration))
                     .ok_or("motion_timestamp_invalid")?,
             );
-            deliver(&packet)?;
+            deliver(packet)?;
         }
         Ok(())
     }
@@ -543,10 +513,7 @@ fn queue_read(
     timeout: f64,
     threshold: Option<f64>,
 ) -> Result<()> {
-    if !timeout.is_finite()
-        || !(0.0..=120.0).contains(&timeout)
-        || threshold.is_some_and(|v| !v.is_finite() || v < 0.0)
-    {
+    if !valid_motion_read(timeout, threshold) {
         output(&Reply::error(request_id, "invalid_motion_request"))?;
     } else if !running {
         output(&Reply::error(request_id, "motion_not_started"))?;
@@ -570,12 +537,13 @@ mod tests {
         let (_, finished) = mpsc::sync_channel(1);
         Worker {
             frames: Arc::new(Mutex::new(Frames::default())),
-            detector: MotionDetector::new(MotionConfig {
+            detector: NativeOperationSettings {
                 pixel_threshold: 10,
                 min_changed_pct: 1.0,
                 blur_kernel: 0,
                 recording_sensitivity_factor: 2.0,
-            })
+            }
+            .into_detector()
             .unwrap(),
             stop: Arc::new(AtomicBool::new(false)),
             finished,

@@ -2,6 +2,7 @@
 //! FFmpeg additionally supplies Opus packets through its local RTP handoff.
 //! WebRTC packetization, encryption and retransmission belong to str0m.
 
+use crate::packet::{MAX_PACKET_BYTES, take_length_prefixed};
 use std::sync::Arc;
 
 pub struct EncodedFrame {
@@ -17,8 +18,14 @@ pub enum Event {
     Audio { timestamp: u32, data: Arc<[u8]> },
 }
 
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PARAMETER_BYTES: usize = 4096;
+pub(crate) const MAX_PARAMETER_BYTES: usize = 4096;
+
+pub(crate) fn append_parameter_sets(output: &mut Vec<u8>, sps: &[u8], pps: &[u8]) {
+    for parameter in [sps, pps] {
+        output.extend_from_slice(&[0, 0, 0, 1]);
+        output.extend_from_slice(parameter);
+    }
+}
 
 pub struct Packet<'a> {
     pub timestamp: u32,
@@ -141,28 +148,27 @@ impl H264Assembler {
             self.recovering = true;
             return None;
         }
-        let keyframe = self.keyframe && self.sps.is_some() && self.pps.is_some();
+        let parameters = self.parameter_sets().filter(|_| self.keyframe);
+        let keyframe = parameters.is_some();
         if self.recovering && !keyframe {
             self.data.clear();
             return None;
         }
-        if keyframe {
+        let data = if let Some((sps, pps)) = parameters {
+            let mut output = Vec::with_capacity(self.data.len() + sps.len() + pps.len() + 8);
+            append_parameter_sets(&mut output, sps, pps);
+            output.extend_from_slice(&self.data);
             self.recovering = false;
-        }
-        let data = std::mem::take(&mut self.data);
-        let mut output = Vec::with_capacity(data.len() + 2 * MAX_PARAMETER_BYTES + 8);
-        if keyframe {
-            for parameter in [&self.sps, &self.pps].into_iter().flatten() {
-                output.extend_from_slice(&[0, 0, 0, 1]);
-                output.extend_from_slice(parameter);
-            }
-        }
-        output.extend_from_slice(&data);
+            self.data.clear();
+            output
+        } else {
+            std::mem::take(&mut self.data)
+        };
         Some(Frame {
             #[cfg(test)]
             timestamp: packet.timestamp,
             keyframe,
-            data: output,
+            data,
         })
     }
 
@@ -191,17 +197,12 @@ impl H264Assembler {
                 }
                 let mut remaining = &payload[1..];
                 while !remaining.is_empty() {
-                    if remaining.len() < 2 {
+                    let Some(nal) = take_length_prefixed(&mut remaining, 2) else {
+                        return false;
+                    };
+                    if !self.append_nal(nal) {
                         return false;
                     }
-                    let len = usize::from(u16::from_be_bytes([remaining[0], remaining[1]]));
-                    if len == 0 || remaining.len() < len + 2 {
-                        return false;
-                    }
-                    if !self.append_nal(&remaining[2..len + 2]) {
-                        return false;
-                    }
-                    remaining = &remaining[len + 2..];
                 }
                 true
             }
@@ -229,7 +230,7 @@ impl H264Assembler {
                 {
                     return false;
                 }
-                if self.data.len() + payload.len() - 2 > MAX_FRAME_BYTES {
+                if self.data.len() + payload.len() - 2 > MAX_PACKET_BYTES {
                     return false;
                 }
                 self.data.extend_from_slice(&payload[2..]);
@@ -253,7 +254,7 @@ impl H264Assembler {
         let kind = nal[0] & 31;
         if nal[0] & 0x80 != 0
             || !(1..=23).contains(&kind)
-            || self.data.len() + nal.len() + 4 > MAX_FRAME_BYTES
+            || self.data.len() + nal.len() + 4 > MAX_PACKET_BYTES
         {
             return false;
         }
@@ -309,6 +310,22 @@ mod tests {
     fn parameters(assembler: &mut H264Assembler, seq: u16) {
         assembler.push(packet(seq, 0, false, &[0x67, 0x42, 0, 31]));
         assembler.push(packet(seq + 1, 0, true, &[0x68, 1]));
+    }
+
+    #[test]
+    fn interframes_only_contain_their_own_slices() {
+        // Given: A keyframe followed by a multi-slice interframe.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let idr = assembler.push(packet(3, 9000, true, &[0x65, 1])).unwrap();
+        assembler.push(packet(4, 12000, false, &[0x61, 2]));
+        // When: Two successive interframes are delivered.
+        let first = assembler.push(packet(5, 12000, true, &[0x61, 3])).unwrap();
+        let second = assembler.push(packet(6, 15000, true, &[0x61, 4])).unwrap();
+        // Then: Only the keyframe has a parameter prefix and the frames stay independent.
+        assert!(idr.keyframe && !first.keyframe && !second.keyframe);
+        assert_eq!(first.data, [0, 0, 0, 1, 0x61, 2, 0, 0, 0, 1, 0x61, 3]);
+        assert_eq!(second.data, [0, 0, 0, 1, 0x61, 4]);
     }
 
     #[test]
@@ -505,7 +522,7 @@ mod tests {
                 .push(packet(1, 0, true, &[24, 255, 255, 0]))
                 .is_none()
         );
-        let mut oversized = vec![1; MAX_FRAME_BYTES + 1];
+        let mut oversized = vec![1; MAX_PACKET_BYTES + 1];
         oversized[0] = 0x65;
         // Then: Neither payload is forwarded or accumulated unboundedly.
         assert!(assembler.push(packet(2, 9000, true, &oversized)).is_none());

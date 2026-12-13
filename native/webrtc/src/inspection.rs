@@ -945,54 +945,28 @@ fn observe_timing(
 }
 /// Count malformed SEI payload lengths without exposing media or log text.
 fn truncated_sei(bytes: &[u8]) -> usize {
-    let mut nals = Vec::new();
-    if bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]) {
-        let mut starts = Vec::new();
-        let mut index = 0;
-        while index + 3 <= bytes.len() {
-            let length = if bytes[index..].starts_with(&[0, 0, 0, 1]) {
-                4
-            } else if bytes[index..].starts_with(&[0, 0, 1]) {
-                3
-            } else {
-                index += 1;
-                continue;
-            };
-            starts.push((index, index + length));
-            index += length;
-        }
-        for (index, &(_, start)) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).map_or(bytes.len(), |&(end, _)| end);
-            nals.push(&bytes[start..end]);
-        }
-    } else {
-        // Container-demuxed AVC packets use bounded length prefixes. Discover
-        // the framing only when every declared NAL exactly covers this packet.
-        for prefix in (1..=4).rev() {
-            let mut candidate = Vec::new();
-            let mut index = 0;
-            while index + prefix <= bytes.len() {
-                let length = bytes[index..index + prefix]
-                    .iter()
-                    .fold(0_usize, |length, byte| (length << 8) | usize::from(*byte));
-                index += prefix;
-                if length == 0 || length > bytes.len() - index {
-                    break;
-                }
-                candidate.push(&bytes[index..index + length]);
-                index += length;
-            }
-            if index == bytes.len() && !candidate.is_empty() {
-                nals = candidate;
-                break;
-            }
+    if crate::packet::is_annex_b(bytes) {
+        return count_truncated_sei(crate::packet::annex_b_nals(bytes));
+    }
+    // Container-demuxed AVC packets use one to four length bytes. Prefer
+    // the widest framing with at least one NAL and no leftover bytes.
+    for prefix in (1..=4).rev() {
+        let mut rest = bytes;
+        let Some(first) = crate::packet::take_length_prefixed(&mut rest, prefix) else {
+            continue;
+        };
+        let more = std::iter::from_fn(|| crate::packet::take_length_prefixed(&mut rest, prefix));
+        let count = count_truncated_sei(std::iter::once(first).chain(more));
+        if rest.is_empty() {
+            return count;
         }
     }
+    0
+}
+
+fn count_truncated_sei<'a>(nals: impl Iterator<Item = &'a [u8]>) -> usize {
     let mut count = 0;
-    for nal in nals
-        .into_iter()
-        .filter(|nal| nal.first().is_some_and(|byte| byte & 31 == 6))
-    {
+    for nal in nals.filter(|nal| nal.first().is_some_and(|byte| byte & 31 == 6)) {
         let mut payload = Vec::with_capacity(nal.len());
         let mut zeroes = 0;
         for &byte in &nal[1..] {
@@ -1657,5 +1631,19 @@ mod tests {
         ];
         // Then: Both malformed payloads count once, and an ordinary payload does not.
         assert_eq!(signals, [1, 1, 0]);
+    }
+
+    #[test]
+    fn sei_diagnostics_keep_zero_bytes_in_payload_lengths() {
+        // Given: Two complete SEIs ending in zero, around one truncated SEI.
+        let complete = [6, 255, 255, 254, 2, 1, 0];
+        let mut bytes = vec![0, 0, 1];
+        bytes.extend_from_slice(&complete);
+        bytes.extend_from_slice(&[0, 0, 0, 1, 6, 255, 255, 254, 2, 1, 0, 0, 1]);
+        bytes.extend_from_slice(&complete);
+        // When: Inspecting the raw payloads across both Annex B prefix widths.
+        let signals = truncated_sei(&bytes);
+        // Then: Only the middle SEI is missing a byte.
+        assert_eq!(signals, 1);
     }
 }

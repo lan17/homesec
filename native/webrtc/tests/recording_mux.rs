@@ -1,5 +1,7 @@
 //! Real offline compressed media exercises the native muxer without a camera.
 
+#[path = "../src/packet.rs"]
+mod packet;
 #[path = "../src/recording.rs"]
 mod recording;
 #[path = "../src/video_decoder.rs"]

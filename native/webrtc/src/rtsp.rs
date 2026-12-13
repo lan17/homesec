@@ -10,6 +10,7 @@
 //! Retina connection also caps each RTSP control message at 256 KiB (head and
 //! body combined), including incremental header parsing and socket reads.
 
+use crate::packet::MAX_PACKET_BYTES;
 use crate::rtp::{EncodedFrame, Event, H264Assembler, Packet};
 use futures_util::StreamExt;
 use h264_reader::nal::{Nal, RefNal};
@@ -29,7 +30,6 @@ use tokio::sync::oneshot;
 use url::Url;
 
 const QUEUE_CAPACITY: usize = 8;
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 const DROP_TIMEOUT: Duration = Duration::from_millis(300);
 type Result<T> = std::result::Result<T, &'static str>;
@@ -391,7 +391,7 @@ pub(crate) fn validate_level(
 }
 
 pub(crate) fn validate_access_unit(data: &[u8]) -> Result<bool> {
-    if data.len() > MAX_FRAME_BYTES || !data.starts_with(&[0, 0, 0, 1]) {
+    if data.len() > MAX_PACKET_BYTES || !data.starts_with(&[0, 0, 0, 1]) {
         return Err("invalid_video_frame");
     }
     let mut remaining = &data[4..];
@@ -569,7 +569,7 @@ mod tests {
     fn truncated_or_oversized_access_units_are_rejected() {
         // Given: a slice with no header bits and an oversized access unit.
         let truncated = [0, 0, 0, 1, 0x41];
-        let mut oversized = vec![0; MAX_FRAME_BYTES + 1];
+        let mut oversized = vec![0; MAX_PACKET_BYTES + 1];
         oversized[..5].copy_from_slice(&[0, 0, 0, 1, 0x41]);
         // When: validating the source output.
         let results = [

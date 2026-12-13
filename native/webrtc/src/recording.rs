@@ -7,6 +7,7 @@
 //! finalizing it before opening another. Decode is used only to validate
 //! that unfamiliar video formats start with an independently playable picture.
 
+use crate::packet::{MAX_PACKET_BYTES, is_annex_b, take_length_prefixed, trimmed_annex_b_nals};
 use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
@@ -19,7 +20,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const COMPLETION_KEY: &CStr = c"org.homesec.completion";
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
 const IO_BUFFER_BYTES: usize = 32 * 1024;
@@ -149,7 +149,7 @@ pub fn initial_video_parameters(
     if parameters.id() == codec::Id::HEVC {
         // RTP supplies Annex B. An in-band complete VPS/SPS/PPS trio supersedes
         // stale SDP. Container-demuxed length-prefixed hvcC stays intact.
-        if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+        if is_annex_b(data) {
             let sets = annex_b_nals(data)?
                 .into_iter()
                 .filter(|nal| matches!(hevc_type(nal), Ok(32..=34)))
@@ -846,17 +846,10 @@ fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
 fn length_prefixed_nals(mut data: &[u8], length_bytes: usize) -> Result<Vec<&[u8]>> {
     let mut nals = Vec::new();
     while !data.is_empty() {
-        let size = data.get(..length_bytes).ok_or("recording_packet_invalid")?;
-        let length = size
-            .iter()
-            .fold(0_usize, |length, byte| (length << 8) | usize::from(*byte));
-        data = &data[length_bytes..];
-        let nal = data.get(..length).ok_or("recording_packet_invalid")?;
-        if nal.is_empty() || nals.len() >= 1024 {
+        if nals.len() >= 1024 {
             return Err("recording_packet_invalid");
         }
-        nals.push(nal);
-        data = &data[length..];
+        nals.push(take_length_prefixed(&mut data, length_bytes).ok_or("recording_packet_invalid")?);
     }
     Ok(nals)
 }
@@ -868,33 +861,23 @@ fn validate_h264(extra: &[u8], width: u32, height: u32) -> Result<H264Config> {
         h264_reader::avcc::AvcDecoderConfigurationRecord::try_from(extra)
             .map_err(|_| "recording_parameters_invalid")?;
         length_bytes = Some(usize::from(extra[4] & 3) + 1);
-        let mut offset = 6;
+        let mut rest = extra.get(6..).ok_or("recording_parameters_invalid")?;
         let mut nals = Vec::new();
         for group in 0..2 {
-            let count = if group == 1 {
-                let count = *extra.get(offset).ok_or("recording_parameters_invalid")?;
-                offset += 1;
-                count
-            } else {
+            let count = if group == 0 {
                 extra[5] & 31
+            } else {
+                let (&count, tail) = rest.split_first().ok_or("recording_parameters_invalid")?;
+                rest = tail;
+                count
             };
             if count == 0 {
                 return Err("recording_parameters_invalid");
             }
             for _ in 0..count {
-                let bytes = extra
-                    .get(offset..offset + 2)
-                    .ok_or("recording_parameters_invalid")?;
-                let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-                offset += 2;
-                let nal = extra
-                    .get(offset..offset + length)
-                    .ok_or("recording_parameters_invalid")?;
-                if nal.is_empty() {
-                    return Err("recording_parameters_invalid");
-                }
-                nals.push(nal);
-                offset += length;
+                nals.push(
+                    take_length_prefixed(&mut rest, 2).ok_or("recording_parameters_invalid")?,
+                );
             }
         }
         nals
@@ -947,30 +930,16 @@ fn validate_h264(extra: &[u8], width: u32, height: u32) -> Result<H264Config> {
     })
 }
 
-fn annex_b_nals(mut data: &[u8]) -> Result<Vec<&[u8]>> {
+fn annex_b_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if !data.is_empty() && !is_annex_b(data) {
+        return Err("recording_parameters_invalid");
+    }
     let mut nals = Vec::new();
-    while !data.is_empty() {
-        let prefix = if data.starts_with(&[0, 0, 0, 1]) {
-            4
-        } else if data.starts_with(&[0, 0, 1]) {
-            3
-        } else {
-            return Err("recording_parameters_invalid");
-        };
-        data = &data[prefix..];
-        let end = data
-            .windows(3)
-            .position(|bytes| bytes == [0, 0, 1])
-            .unwrap_or(data.len());
-        let mut nal = &data[..end];
-        while nal.last() == Some(&0) {
-            nal = &nal[..nal.len() - 1];
-        }
+    for nal in trimmed_annex_b_nals(data) {
         if nal.is_empty() || nals.len() >= 1024 {
             return Err("recording_parameters_invalid");
         }
         nals.push(nal);
-        data = &data[end..];
     }
     Ok(nals)
 }

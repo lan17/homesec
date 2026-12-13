@@ -4,6 +4,8 @@
 mod decode;
 #[path = "support/ffmpeg_reference.rs"]
 mod ffmpeg_reference;
+#[path = "../src/packet.rs"]
+mod packet;
 #[path = "../src/video_decoder.rs"]
 mod video_decoder;
 
@@ -116,10 +118,11 @@ fn shared_demux_parameters_preserve_the_existing_prepared_pixel_contract() {
         for (index, data) in access_units(&bytes).iter().enumerate() {
             let timestamp = 37_000_000 + index as i64 * 90_000 / i64::from(fps);
             let mut packet = ffmpeg_next::Packet::copy(data);
-            packet.set_pts(Some(timestamp));
-            packet.set_dts(Some(timestamp));
+            // Use a non-native time base to exercise rescaling before epoch removal.
+            packet.set_pts(Some(timestamp * 10));
+            packet.set_dts(Some(timestamp * 10));
             decoder
-                .push_packet(&packet, ffmpeg_next::Rational(1, 90_000), |frame| {
+                .push_packet(packet, ffmpeg_next::Rational(1, 900_000), |frame| {
                     append(frame, &mut actual)
                 })
                 .unwrap();

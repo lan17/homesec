@@ -3,6 +3,7 @@
 //! FFmpeg's filter graph preserves timestamp sampling, bicubic scaling, color
 //! conversion and gray8 rounding. No codec error text or media bytes are logged.
 
+use crate::packet::MAX_PACKET_BYTES;
 #[cfg(test)]
 use crate::rtp::EncodedFrame;
 use crate::video_decoder::software_video_decoder;
@@ -11,7 +12,6 @@ use ffmpeg_next as ffmpeg;
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
-const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUTS_PER_PUSH: usize = 32;
 const MAX_DECODED_FRAMES_PER_PUSH: usize = 16;
 
@@ -101,14 +101,13 @@ impl GrayDecoder {
 
     pub fn push_packet(
         &mut self,
-        input: &ffmpeg::Packet,
+        mut packet: ffmpeg::Packet,
         time_base: Rational,
         mut emit: impl FnMut(GrayFrame),
     ) -> Result<(), &'static str> {
-        if input.size() == 0 || input.size() > MAX_PACKET_BYTES {
+        if packet.size() == 0 || packet.size() > MAX_PACKET_BYTES {
             return Err("motion_frame_invalid");
         }
-        let mut packet = input.clone();
         packet.rescale_ts(time_base, Rational(1, 90_000));
         let dts = packet.dts();
         let pts = packet.pts().or(dts).ok_or("motion_timestamp_invalid")?;
@@ -337,10 +336,16 @@ impl Preparation {
                     if stride < WIDTH {
                         return Err("motion_frame_invalid");
                     }
-                    let mut data = Vec::with_capacity(WIDTH * HEIGHT);
-                    for row in filtered.data(0).chunks_exact(stride).take(HEIGHT) {
-                        data.extend_from_slice(&row[..WIDTH]);
-                    }
+                    let plane = filtered.data(0);
+                    let data = if stride == WIDTH {
+                        plane.to_vec()
+                    } else {
+                        let mut data = Vec::with_capacity(WIDTH * HEIGHT);
+                        for row in plane.chunks_exact(stride).take(HEIGHT) {
+                            data.extend_from_slice(&row[..WIDTH]);
+                        }
+                        data
+                    };
                     if data.len() != WIDTH * HEIGHT {
                         return Err("motion_frame_invalid");
                     }
