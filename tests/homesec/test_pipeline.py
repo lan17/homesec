@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from homesec.errors import NotifyError
+from homesec.interfaces import RecordingSource
 from homesec.models.clip import Clip, ClipStateData
 from homesec.models.config import (
     AlertPolicyConfig,
@@ -21,16 +24,21 @@ from homesec.models.config import (
     StateStoreConfig,
     StorageConfig,
 )
-from homesec.models.enums import RiskLevel, VLMSkipReason
+from homesec.models.enums import EventType, RiskLevel, VLMSkipReason
 from homesec.models.filter import FilterConfig, FilterOverrides, FilterResult
+from homesec.models.handoff import HandoffStatus
+from homesec.models.storage import StorageUploadResult
 from homesec.models.vlm import AnalysisResult, VLMConfig
-from homesec.pipeline import ClipPipeline
+from homesec.pipeline import ClipPipeline, handoff
 from homesec.plugins.alert_policies.default import DefaultAlertPolicy, DefaultAlertPolicySettings
 from homesec.plugins.analyzers.openai import OpenAIConfig
 from homesec.plugins.filters.yolo import YoloFilterConfig
 from homesec.plugins.storage.dropbox import DropboxStorageConfig
+from homesec.recordings import RecordingRoot, RecordingRoots
 from homesec.repository import ClipRepository
 from homesec.retention import RetentionPruneSummary
+from homesec.runtime.assembly import RuntimeAssembler
+from homesec.state.postgres import PostgresStateStore, create_event_store_for_postgres_state_store
 from tests.homesec.mocks import (
     MockEventStore,
     MockFilter,
@@ -40,6 +48,7 @@ from tests.homesec.mocks import (
     MockStorage,
     MockVLM,
 )
+from tests.homesec.postgres_test_support import reset_store_tables
 
 
 @dataclass
@@ -1356,3 +1365,242 @@ class TestClipPipelineSemaphores:
         await asyncio.wait_for(start_event.wait(), timeout=1.0)
 
         await pipeline.shutdown()
+
+
+def native_pipeline(
+    config: Config, repo: ClipRepository, mocks: PipelineMocks, clip: Clip
+) -> ClipPipeline:
+    pipeline = ClipPipeline(
+        config=config,
+        storage=mocks.storage,
+        repository=repo,
+        filter_plugin=mocks.filter,
+        vlm_plugin=mocks.vlm,
+        notifier=mocks.notifier,
+        alert_policy=make_alert_policy(config),
+        retention_pruner=MockRetentionPruner(),
+    )
+    root = RecordingRoot(clip.local_path.parent, clip.camera_name, lambda path: clip)
+    pipeline.start_recovery(RecordingRoots([root]))
+    return pipeline
+
+
+@pytest.fixture
+def native_clip(sample_clip: Clip) -> Clip:
+    return sample_clip.model_copy(
+        update={
+            "clip_id": sample_clip.local_path.stem,
+            "source_backend": "rtsp",
+            "completion_id": uuid4(),
+        }
+    )
+
+
+@pytest.mark.parametrize("failure", [None, "storage", "filter", "vlm", "notifier"])
+async def test_native_handled_outcomes_settle_once_across_restarts(
+    base_config: Config,
+    native_clip: Clip,
+    mocks: PipelineMocks,
+    postgres_dsn: str,
+    failure: str | None,
+) -> None:
+    # Given: A native recording, real handoff persistence and bounded stage attempts.
+    if failure is not None:
+        getattr(mocks, failure).simulate_failure = True
+    base_config.retry.max_attempts = 2
+    state = PostgresStateStore(postgres_dsn)
+    assert await state.initialize()
+    try:
+        await reset_store_tables(state)
+        repo = ClipRepository(state, create_event_store_for_postgres_state_store(state))
+
+        # When: The same completion reaches a fresh pipeline twice, including duplicate hints.
+        for _ in range(2):
+            pipeline = native_pipeline(base_config, repo, mocks, native_clip)
+            pipeline.on_new_clip(native_clip)
+            pipeline.on_new_clip(native_clip)
+            await pipeline.shutdown()
+
+        # Then: Even exhausted failures have a receipt without an extra run after restart.
+        assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.SETTLED
+        assert mocks.storage.put_count == (2 if failure == "storage" else 1)
+        assert mocks.filter.detect_count == (2 if failure == "filter" else 1)
+        assert mocks.vlm.analyze_count == (
+            0 if failure == "filter" else 2 if failure == "vlm" else 1
+        )
+        if not failure:
+            assert len(mocks.notifier.sent_alerts) == 1
+        snapshot = await repo.get_clip(native_clip.clip_id)
+        assert snapshot is not None and snapshot.completion_id == native_clip.completion_id
+        if failure == "storage":
+            assert snapshot.storage_uri is None
+    finally:
+        await state.shutdown()
+
+
+async def test_native_shutdown_renews_ownership_until_upload_thread_returns(
+    base_config: Config,
+    native_clip: Clip,
+    mocks: PipelineMocks,
+    postgres_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: Storage is blocked in a thread while a native attempt owns this file.
+    monkeypatch.setattr(handoff, "_LEASE_SECONDS", 0.6)
+    started = asyncio.Event()
+    unblock = threading.Event()
+    finished = asyncio.Event()
+
+    class SlowStorage(MockStorage):
+        async def put_file(self, local_path: Path, dest_path: str) -> StorageUploadResult:
+            started.set()
+            await asyncio.to_thread(unblock.wait, 10)
+            finished.set()
+            return await super().put_file(local_path, dest_path)
+
+    mocks.storage = SlowStorage()
+    state = PostgresStateStore(postgres_dsn)
+    assert await state.initialize()
+    try:
+        await reset_store_tables(state)
+        repo = ClipRepository(state, create_event_store_for_postgres_state_store(state))
+        pipeline = native_pipeline(base_config, repo, mocks, native_clip)
+        pipeline.on_new_clip(native_clip)
+        await asyncio.wait_for(started.wait(), 3)
+
+        # When: Graceful shutdown expires and another process tries after the initial lease.
+        shutdown = asyncio.create_task(pipeline.shutdown(timeout=0))
+        try:
+            await asyncio.sleep(0.85)
+            assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.BUSY
+            assert not shutdown.done()
+        finally:
+            unblock.set()
+            await asyncio.wait_for(shutdown, 3)
+
+        # Then: The operation was joined, no notification followed, and no receipt was issued.
+        assert finished.is_set()
+        assert not mocks.notifier.sent_alerts
+        assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.BUSY
+    finally:
+        unblock.set()
+        await state.shutdown()
+
+
+@pytest.mark.parametrize("change", ["delete", "replace"])
+async def test_native_upload_rechecks_ownership_and_file_after_waiting_for_capacity(
+    base_config: Config, native_clip: Clip, mocks: PipelineMocks, postgres_dsn: str, change: str
+) -> None:
+    # Given: Another source occupies the only upload worker.
+    base_config.concurrency.upload_workers = 1
+    busy, unblock = asyncio.Event(), asyncio.Event()
+    uploads: list[Path] = []
+
+    class BlockingStorage(MockStorage):
+        async def put_file(self, local_path: Path, dest_path: str) -> StorageUploadResult:
+            uploads.append(local_path)
+            busy.set()
+            await unblock.wait()
+            return await super().put_file(local_path, dest_path)
+
+    mocks.storage = BlockingStorage()
+    staged = native_clip.local_path.with_suffix(".partial")
+    native_clip.local_path.rename(staged)
+    legacy_path = native_clip.local_path.with_suffix(".avi")
+    legacy = native_clip.model_copy(
+        update={"completion_id": None, "local_path": legacy_path, "clip_id": "other"}
+    )
+    state = PostgresStateStore(postgres_dsn)
+    assert await state.initialize()
+    try:
+        await reset_store_tables(state)
+        events = create_event_store_for_postgres_state_store(state)
+        repo = ClipRepository(state, events)
+        pipeline = native_pipeline(base_config, repo, mocks, native_clip)
+        pipeline.on_new_clip(legacy)
+        try:
+            await asyncio.wait_for(busy.wait(), 3)
+            staged.rename(native_clip.local_path)
+            pipeline.on_new_clip(native_clip)
+
+            async def queued() -> None:
+                while True:
+                    history = await events.get_events(native_clip.clip_id)
+                    if any(event.event_type == EventType.UPLOAD_STARTED for event in history):
+                        return
+                    await asyncio.sleep(0.01)
+
+            # When: The waiting recording is deleted or replaced before capacity returns.
+            await asyncio.wait_for(queued(), 3)
+            if change == "delete":
+                await repo.delete_clip(native_clip.clip_id)
+            else:
+                native_clip.local_path.write_bytes(b"new content")
+        finally:
+            unblock.set()
+            await pipeline.shutdown()
+
+        # Then: Only the first clip was submitted to storage.
+        assert uploads == [legacy_path]
+        assert all(alert.clip_id != native_clip.clip_id for alert in mocks.notifier.sent_alerts)
+    finally:
+        await state.shutdown()
+
+
+async def test_runtime_recovers_an_offline_camera_without_a_new_callback(
+    base_config: Config,
+    native_clip: Clip,
+    mocks: PipelineMocks,
+    postgres_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given: The only camera never connects or emits a clip but has a finalized MP4.
+    class OfflineCamera(RecordingSource):
+        def recording_root(self) -> RecordingRoot:
+            return RecordingRoot(
+                native_clip.local_path.parent, native_clip.camera_name, lambda _: native_clip
+            )
+
+        def register_callback(self, callback: object) -> None:
+            pass
+
+        async def start(self) -> None:
+            pass
+
+        async def shutdown(self, timeout: float | None = None) -> None:
+            pass
+
+    camera = OfflineCamera()
+    state = PostgresStateStore(postgres_dsn)
+    assert await state.initialize()
+    try:
+        await reset_store_tables(state)
+        repo = ClipRepository(state, create_event_store_for_postgres_state_store(state))
+        monkeypatch.setattr("homesec.runtime.assembly.load_filter", lambda cfg: mocks.filter)
+        monkeypatch.setattr("homesec.runtime.assembly.load_analyzer", lambda cfg: mocks.vlm)
+        assembler = RuntimeAssembler(
+            repository=repo,
+            storage=mocks.storage,
+            source_factory=lambda cfg: ([camera], {native_clip.camera_name: camera}),
+            notifier_factory=lambda cfg: (mocks.notifier, []),
+            notifier_health_logger=lambda entries: asyncio.sleep(0),
+            alert_policy_factory=make_alert_policy,
+        )
+        runtime = await assembler.build_bundle(base_config, generation=1)
+
+        # When: Normal runtime startup is the only recovery trigger.
+        async def uploaded() -> None:
+            while not mocks.storage.files:
+                await asyncio.sleep(0.01)
+
+        try:
+            await assembler.start_bundle(runtime)
+            await asyncio.wait_for(uploaded(), 5)
+        finally:
+            await assembler.shutdown_bundle(runtime)
+
+        # Then: The source-independent scanner submitted the clip through the existing stages.
+        assert await repo.claim_handoff(native_clip, uuid4()) == HandoffStatus.SETTLED
+        assert mocks.storage.put_count == mocks.filter.detect_count == mocks.vlm.analyze_count == 1
+    finally:
+        await state.shutdown()

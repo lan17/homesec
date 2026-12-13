@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -27,6 +28,7 @@ class Clip(BaseModel):
     end_ts: datetime
     duration_s: float
     source_backend: str  # "rtsp", "ftp", etc.
+    completion_id: UUID | None = None
 
 
 class ClipStateData(BaseModel):
@@ -34,6 +36,7 @@ class ClipStateData(BaseModel):
 
     schema_version: int = 1
     clip_id: str | None = None
+    completion_id: UUID | None = None
     camera_name: str
 
     # High-level status for queries

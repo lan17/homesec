@@ -467,13 +467,15 @@ async def _process_candidate(
             if dry_run:
                 return _Counts(reanalyzed=1, false_negatives=1)
             try:
-                await repo.record_clip_rechecked(
+                updated = await repo.record_clip_rechecked(
                     clip_id,
                     result=recheck_result,
                     prior_filter=prior_filter,
                     reason="cleanup_cli",
                     run_id=run_id,
                 )
+                if updated is None and state.completion_id is not None:
+                    raise RuntimeError("Native clip recheck could not be confirmed")
             except Exception as exc:
                 payload = _base_payload(
                     run_id=run_id,
@@ -601,13 +603,15 @@ async def _process_candidate(
             return _Counts(reanalyzed=1, delete_errors=1)
 
         try:
-            await repo.record_clip_deleted(
+            updated = await repo.record_clip_deleted(
                 clip_id,
                 reason="cleanup_cli",
                 run_id=run_id,
                 deleted_local=deleted_local,
                 deleted_storage=deleted_storage,
             )
+            if updated is None and state.completion_id is not None:
+                raise RuntimeError("Native clip deletion could not be confirmed")
         except Exception as exc:
             payload = _base_payload(
                 run_id=run_id,

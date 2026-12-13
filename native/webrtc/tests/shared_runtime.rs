@@ -57,6 +57,16 @@ impl Helper {
                 "2",
             ]);
         }
+        Self::spawn(command)
+    }
+
+    fn inspector() -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_homesec-webrtc"));
+        command.arg("--inspect").env("PATH", "");
+        Self::spawn(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -617,6 +627,79 @@ fn independent_recording_allows_a_keyframe_after_the_connection_deadline() {
     assert_eq!(camera.count("PLAY"), 1);
     helper.success(json!({"command": "stop"}));
     helper.wait_exit();
+}
+
+#[test]
+fn native_completion_survives_lost_stop_reply_and_uses_the_original_capture_clock() {
+    // Given: Two native writers sharing a synthetic camera, with distinct stable identities.
+    let camera = RtspCamera::start("H264");
+    let directory = tempfile::tempdir().unwrap();
+    let names = [
+        "front_motion_20261201_124617_513583.mp4",
+        "front_motion_20261201_124618_513583.mp4",
+    ];
+    let ids = [
+        "08446150-8ed7-4509-82c8-d941741cdab2",
+        "5712c1c3-7d16-4b0c-b8a6-2497206d92e6",
+    ];
+    let mut helper = Helper::start(false);
+    assert_eq!(helper.ready["recording_completion_version"], 1);
+    for (id, filename) in ids.iter().zip(names) {
+        helper.success(json!({
+            "command": "start_recording", "recording_id": id, "completion_camera":"front",
+            "rtsp_url": camera.url, "output_path": directory.path().join(filename), "audio_mode": "none",
+            "connect_timeout_s": 5.0, "io_timeout_s": 5.0
+        }));
+    }
+    thread::sleep(Duration::from_millis(300));
+
+    // When: The first receipt arrives but we lose the second after publication.
+    let receipt = helper.success(
+        json!({"command":"stop_recording", "recording_id":ids[0], "report_finalized":true}),
+    );
+    let status = helper.success(json!({"command":"recording_status", "recording_id":ids[0]}));
+    assert_eq!(
+        receipt["recording_completion"],
+        status["recording_completion"]
+    );
+    helper
+        .send(json!({"command":"stop_recording", "recording_id":ids[1], "report_finalized":true}));
+    wait_until(CONTROL_WAIT, || directory.path().join(names[1]).exists());
+    helper.child.kill().unwrap();
+    helper.child.wait().unwrap();
+
+    // Then: A new camera-free native inspector recovers both typed documents from playable MP4s.
+    let mut inspector = Helper::inspector();
+    let inspect = |filename: &str| {
+        json!({
+            "command":"inspect_completion", "root":directory.path(), "filename":filename, "operation_timeout_s":2.0
+        })
+    };
+    for (index, name) in names.into_iter().enumerate() {
+        assert_decode(&directory.path().join(name), false);
+        let reply = inspector.success(inspect(name));
+        let completion = &reply["inspection"]["completion"];
+        assert_eq!(completion["version"], 1, "{reply}");
+        assert_eq!(completion["source_backend"], "rtsp");
+        assert_eq!(
+            completion["identity"],
+            json!({
+                "completion_id": ids[index], "camera_name":"front", "clip_id": name.trim_end_matches(".mp4"),
+            })
+        );
+        let duration = completion["duration_us"].as_u64().unwrap();
+        assert!(duration >= 250_000);
+        assert_eq!(
+            completion["end_us"],
+            completion["start_us"].as_u64().unwrap() + duration
+        );
+        if index == 0 {
+            assert_eq!(completion, &receipt["recording_completion"]);
+        }
+    }
+    assert_eq!(camera.count("PLAY"), 1);
+    inspector.success(json!({"command":"stop"}));
+    inspector.wait_exit();
 }
 
 #[test]

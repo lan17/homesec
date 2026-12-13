@@ -22,6 +22,7 @@ from homesec.pipeline import ClipPipeline
 if TYPE_CHECKING:
     from homesec.interfaces import AlertPolicy, ClipSource, Notifier, ObjectFilter, VLMAnalyzer
     from homesec.models.config import Config
+    from homesec.recordings import RecordingRoots
 
 
 class ManagedRuntime(Protocol):
@@ -74,6 +75,7 @@ class RuntimeBundle:
     pipeline: ClipPipeline
     sources: list[ClipSource]
     sources_by_camera: dict[str, ClipSource]
+    recordings: RecordingRoots | None = None
 
 
 @dataclass(slots=True)

@@ -8,7 +8,12 @@ from pathlib import Path
 
 
 def inspection_helper(
-    tmp_path: Path, *, behavior: str = "", ready_version: int = 1, capture_version: int | None = 1
+    tmp_path: Path,
+    *,
+    behavior: str = "",
+    ready_version: int = 1,
+    capture_version: int | None = 1,
+    completion_version: int | None = 1,
 ) -> Path:
     helper = tmp_path / "inspection-helper"
     helper.write_text(
@@ -22,7 +27,7 @@ def inspection_helper(
         "    command = request['command']\n"
         "    if command == 'stop': break\n"
         "    if request.get('report_capture_protocol'):\n"
-        f"        print(json.dumps(dict(request_id=request['request_id'],ok=True,capture_protocol_version={capture_version!r})),flush=True)\n"
+        f"        print(json.dumps(dict(request_id=request['request_id'],ok=True,capture_protocol_version={capture_version!r},recording_completion_version={completion_version!r})),flush=True)\n"
         "        continue\n"
         "    error = None\n"
         "    inspection = None\n"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import rmtree
 from subprocess import TimeoutExpired
@@ -10,8 +12,9 @@ from tempfile import mkdtemp
 from threading import Event, Lock
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import UUID4, BaseModel, Field, model_validator
 
+from homesec.models.clip import Clip
 from homesec.models.config import PreviewConfig, WebRTCPreviewConfig
 from homesec.sources.rtsp.helper_client import (
     CaptureProtocolMismatch,
@@ -55,8 +58,11 @@ class InspectionRequest(InspectionModel):
         "inspect_metadata",
         "inspect_decode",
         "inspect_recording",
+        "inspect_completion",
         "inspect_overlap",
     ]
+    root: str | None = Field(default=None, max_length=4096)
+    filename: str | None = Field(default=None, max_length=255)
     report_capture_protocol: bool | None = None
     rtsp_url: str | None = Field(default=None, max_length=8192)
     operation_timeout_s: float | None = Field(default=None, gt=0, le=3600)
@@ -105,6 +111,62 @@ class RecordingEvidence(InspectionModel):
     audio_packets: int = Field(ge=0)
     output_bytes: int = Field(ge=0)
     signals: StabilitySignals = Field(default_factory=StabilitySignals)
+
+
+class RecordingIdentity(InspectionModel):
+    completion_id: UUID4
+    clip_id: str = Field(min_length=1, max_length=255)
+    camera_name: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\p{Cc}]+$")
+
+    @model_validator(mode="after")
+    def validate_names(self) -> RecordingIdentity:
+        name = self.camera_name
+        if len(name.encode()) > 255 or len(self.clip_id.encode()) > 255:
+            raise ValueError("Recording identity exceeds component length")
+        if re.fullmatch(r"[\w-]+", name) and re.fullmatch(r"[\w-]+", self.clip_id):
+            return self
+        # RTSPSource preserves a symbol-only name when sanitization would leave it empty.
+        if (
+            not name.strip()
+            or name in {".", ".."}
+            or any(c.isalnum() or c == "-" for c in name)
+            or not re.fullmatch(re.escape(name) + r"_[\w-]+", self.clip_id)
+        ):
+            raise ValueError("Invalid recording identity")
+        return self
+
+
+class RecordingCompletion(InspectionModel):
+    version: Literal[1]
+    source_backend: Literal["rtsp"]
+    identity: RecordingIdentity
+    start_us: int = Field(strict=True, ge=0)
+    end_us: int = Field(strict=True, ge=0, le=253_402_300_799_999_999)
+    duration_us: int = Field(strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def validate_clock(self) -> RecordingCompletion:
+        if self.start_us + self.duration_us != self.end_us:
+            raise ValueError("Inconsistent recording duration")
+        return self
+
+    def clip(self, path: Path) -> Clip:
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return Clip(
+            completion_id=self.identity.completion_id,
+            clip_id=self.identity.clip_id,
+            camera_name=self.identity.camera_name,
+            source_backend=self.source_backend,
+            start_ts=epoch + timedelta(microseconds=self.start_us),
+            end_ts=epoch + timedelta(microseconds=self.end_us),
+            duration_s=self.duration_us / 1_000_000,
+            local_path=path,
+        )
+
+
+class CompletionEvidence(InspectionModel):
+    kind: Literal["completion"]
+    completion: RecordingCompletion | None
 
 
 class RoleEvidence(InspectionModel):
@@ -165,7 +227,12 @@ class CapabilityEvidence(InspectionModel):
 
 
 InspectionEvidence = Annotated[
-    MetadataEvidence | DecodeEvidence | RecordingEvidence | OverlapEvidence | CapabilityEvidence,
+    MetadataEvidence
+    | DecodeEvidence
+    | RecordingEvidence
+    | OverlapEvidence
+    | CapabilityEvidence
+    | CompletionEvidence,
     Field(discriminator="kind"),
 ]
 
@@ -174,6 +241,7 @@ class InspectionReply(HelperMessage):
     model_config = {"extra": "forbid"}
     inspection_version: int | None = None
     capture_protocol_version: int | None = None
+    recording_completion_version: int | None = None
     inspection: InspectionEvidence | None = None
 
 
@@ -192,6 +260,8 @@ class InspectionFailure(HelperError):
             "no_video",
             "invalid_video",
             "profile_validation_failed",
+            "recording_completion_invalid",
+            "recording_file_invalid",
             "session_limit",
             "cancelled",
             "helper_failure",
@@ -205,6 +275,22 @@ class InspectionFailure(HelperError):
             else f"Native inspection: {self.code}"
         )
         super().__init__(message)
+
+
+def inspect_completed_clip(
+    path: Path, *, root: Path, helper_path: str = "homesec-webrtc"
+) -> Clip | None:
+    """Read a local final MP4. Unmarked files are outside native recovery."""
+    root = root.absolute()
+    if path.absolute().parent != root or path.suffix != ".mp4":
+        raise InspectionFailure("recording_file_invalid")
+    with InspectionGroup(helper_path=helper_path, total_timeout_s=3.0) as group:
+        evidence = group.request(
+            "inspect_completion", timeout_s=3.0, root=str(root), filename=path.name
+        )
+    if not isinstance(evidence, CompletionEvidence):
+        raise InspectionFailure("helper_failure")
+    return evidence.completion.clip(path) if evidence.completion else None
 
 
 class InspectionGroup:
@@ -329,7 +415,9 @@ class InspectionGroup:
         if not proof.ok:
             raise InspectionFailure(proof.error_code or "helper_failure", terminal=True)
         try:
-            require_capture_protocol(proof.capture_protocol_version)
+            require_capture_protocol(
+                proof.capture_protocol_version, proof.recording_completion_version
+            )
         except CaptureProtocolMismatch as exc:
             raise InspectionFailure(exc.code, terminal=True) from exc
 
@@ -373,6 +461,7 @@ class InspectionGroup:
                 "inspect_metadata": MetadataEvidence,
                 "inspect_decode": DecodeEvidence,
                 "inspect_recording": RecordingEvidence,
+                "inspect_completion": CompletionEvidence,
                 "inspect_overlap": OverlapEvidence,
             }.get(command)
             if (

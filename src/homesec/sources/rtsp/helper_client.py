@@ -16,6 +16,7 @@ from typing import Generic, TypeVar
 from pydantic import BaseModel
 
 _MAX_MESSAGE_BYTES = 128_000
+RECORDING_COMPLETION_VERSION = 1
 
 
 class HelperMessage(BaseModel):
@@ -40,8 +41,8 @@ class CaptureProtocolMismatch(HelperError):
         super().__init__(self.message)
 
 
-def require_capture_protocol(version: int | None) -> None:
-    if version != 1:
+def require_capture_protocol(version: int | None, completion_version: int | None) -> None:
+    if version != 1 or completion_version != RECORDING_COMPLETION_VERSION:
         raise CaptureProtocolMismatch()
 
 

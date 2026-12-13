@@ -75,7 +75,7 @@ Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use th
 
 The recorder shares stream-clock H.264 copy profiles with optional AAC-LC or AC-3 audio when the camera is eligible. Separate native recorders handle the other negotiated profiles, including HEVC copy, additional audio copy formats, AAC conversion, and wall-clock timestamps. A shared writer failure selects the separate native input after ownership is resolved. The preflight-selected audio mode and clock are sent as typed settings. Wall-clock capture uses its own RTSP connection. A separate stream-clock recorder can repair an isolated backward DTS step up to 50 ms while preserving the PTS–DTS offset. Larger or consecutive clock reversals still fail the clip. When a separate camera input reaches EOF or stops sending packets after recording starts, the native writer drains and finalizes the validated media. During a motion outage, the source checks for that completion between reconnect attempts and hands off the confirmed clip. Deprecated stream flags still select separate input ownership and have no effect on media arguments.
 
-The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packet queue, writes the MP4 trailer, flushes, and syncs the file. Only then does the worker atomically publish the final name without overwriting it and report successful finalization. Python requires that confirmation before clip callbacks on normal stop, health failure, or rotation. Lost startup/stop replies retain ownership of the uncertain recording ID; compatibility recording cannot start until the writer is confirmed closed or the owned helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
+The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packets, embeds the completion document, writes the MP4 trailer, flushes, and syncs the file. The helper then publishes the final name without overwriting it and syncs the containing directory. Normal stop, health checks and rotation require a matching completion reply before Python emits the live callback. A lost startup or stop reply keeps the uncertain writer under supervision until its closure or the helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
 
 The recording directory needs filesystem support for either an atomic no-replace
 rename or a hard link. macOS ExFAT supports neither operation. When the
@@ -83,7 +83,36 @@ filesystem cannot publish safely, the helper keeps the unpublished partial.
 
 Startup succeeds only after the first validated IDR is written. Python keeps the old clip recording through the new clip's keyframe wait. Rotation begins at the configured duration; the old clip can include that bounded GOP wait. The next clip's policy clock starts when its recorder is ready.
 
-These are conventional MP4 files, not a crash-recoverable fragmented format. A forced kill or failed mux leaves a `.partial` file that is excluded from clip handoff and replay. It is retained for operator inspection or cleanup, without a promise that it is playable. An orderly helper shutdown can finalize accepted packets, but an absent finalization reply does not produce an immediate callback. Finalized files retain the existing local replay path.
+### Native completion and recovery
+
+For each new native RTSP writer, Python allocates one UUIDv4 before requesting
+capture. The pinned muxer stores up to 4 KiB of JSON under the MP4 metadata key
+`org.homesec.completion`. Version 1 carries `source_backend=rtsp`, an `identity`
+object containing `completion_id`, the original filename stem (`clip_id`) and
+sanitized `camera_name`, plus three integer microsecond fields. `start_us` is UTC
+Unix time at the first accepted video keyframe. `duration_us` measures monotonic elapsed
+time until finalization begins. `end_us` is their sum. Changes to the system
+clock during capture cannot alter this interval. The live reply and inspection
+both return this document, independent of media timestamps or discovery time.
+
+If the helper or Python dies after publication, a surviving final MP4 can still
+be identified even if the reply was lost. If directory sync fails, the helper
+reports `recording_publish_uncertain` and leaves the visible file for recovery.
+After a power loss, durability depends on successful file and directory sync
+and on filesystem and hardware guarantees. Interrupted or failed writes can
+leave `.partial` files. Preserve these for manual inspection if needed. They may
+be unplayable and never enter automatic recovery.
+
+Recovery considers top-level regular MP4s in configured recording directories.
+Local inspection uses a directory-relative, no-follow open and forces the MOV
+demuxer to read only that descriptor. Nested file and network opens are denied.
+Reads are capped at 64 MiB in aggregate and the supervisor allows three seconds
+per inspection including cleanup. These checks validate the container and
+completion document without decoding every frame. Recovery ignores unmarked
+legacy and foreign MP4s. A `recording_file_invalid` or
+`recording_completion_invalid` result warrants checking the file and the
+installed helper version. FTP and local-folder ingestion retain their own
+delivery behavior.
 
 ## Native preview conversion
 
@@ -114,10 +143,11 @@ no clip callback or repository connection.
 | `inspect_metadata` | URL and connect/I/O/operation limits; first video/audio codecs, dimensions, optional numeric and rational FPS |
 | `inspect_decode` | Selected backend/device and bounded sample; actual frame count and requested backend, with no hidden software success |
 | `inspect_recording` | MP4 video copy, copy/AAC/no audio, stream/wallclock timing, private target and duration; finalized media packet/byte counts and timing signals |
+| `inspect_completion` | Local root, MP4 basename and deadline. Returns the frozen native completion or an unmarked result without opening a camera |
 | `inspect_overlap` | At most three independent roles, including equal URLs; per-role media/completion evidence and supported/session-limit/failed classification |
 | `stop` | Cooperative cancellation followed by parent process-group termination/kill and reap when required |
 
-Startup and Test Connection check capture protocol version 1 before opening a camera, including hardware decode probes. A `capture_protocol_mismatch` means the selected `homesec-webrtc` helper needs updating. Run `make dev-setup` in the current checkout or replace the executable at the configured helper path. The camera-free check uses an opt-in `inspect_capabilities` request and preserves the inspection version 1 greeting for older supervisors.
+Startup and Test Connection check capture protocol version 1 and recording completion version 1 before opening a camera, including hardware decode probes. A `capture_protocol_mismatch` means the selected `homesec-webrtc` helper needs updating. Run `make dev-setup` in the current checkout or replace the executable at the configured helper path. Update Python and the helper together. The camera-free check uses an opt-in `inspect_capabilities` request and preserves the inspection version 1 greeting.
 
 Python validates replies
 with private Pydantic models and a 128,000-byte control limit. A missing or
@@ -174,8 +204,9 @@ event without consuming or reordering the bounded frame queue. HLS retains its n
 
 Evidence for this branch is deliberately separated by boundary. Protocol peers
 exercise Python policy/ownership, library fixtures exercise linked codecs, fake
-RTSP cameras exercise protocol/helper behavior, and IPyCam exercises the local
-webcam. Device and production evidence must be recorded separately.
+RTSP cameras exercise protocol/helper behavior, and IPyCam supplies synthetic
+video or webcam input as specified below. Device and production evidence must
+be recorded separately.
 
 | Combination | Required evidence / current qualification |
 | --- | --- |
@@ -191,6 +222,21 @@ webcam. Device and production evidence must be recorded separately.
 | Linux VAAPI, CUDA/NVENC, QSV | ARM64 and emulated x86-64 builds report three compiled adapters and their H.264 encoders. Without GPU devices they return a stable unavailable result. Physical GPU frame validation remains open |
 | Live IPyCam | Earlier checkpoint: startup, single-candidate setup, motion, rotation, preview publisher coexistence, recovery/HLS and shutdown passed. Final source-freeze runs retained native recording/preview but used compatible motion after the existing three-second native first-observation deadline; seven children reaped per run and inspection launched no CLI. Eight final MP4s independently decoded and four stored copies matched. The final single-candidate setup attempt timed out in 9.283 s with cleanup, under its unchanged ten-second budget. No browser-viewer/audio/Linux-GPU parity claim |
 | Other camera codecs/custom execution flags | No universal codec claim; unsupported combinations remain explicit acceptance gaps |
+
+The ticket 191 macOS smoke test used a loopback IPyCam server with synthetic
+320×240 H.264 at 15 fps and a known video-only recording profile. A closed
+local Postgres port simulated an outage. Two rotations and a stop produced
+three clips with no partials. The recovery worker uploaded two byte-identical
+copies to temporary local storage while the third callback was withheld.
+After a Python restart with the camera off and an isolated Postgres schema,
+inspection recovered all three original identities and capture intervals
+(1.978779, 2.013395 and 0.821025 seconds). Independent decoding produced
+31, 31 and 13 frames. All three uploaded, repeating the two effects which
+had no durable acknowledgement. After one repository deletion, a third
+process observed two settled receipts and one deleted receipt and issued
+zero uploads despite all three MP4s remaining present. The run exercised
+capture, local inspection, repository claims and a local storage callback.
+Analysis, notifications and production cameras were outside this smoke test.
 
 Ticket 195 exercised a full application run on macOS with only the native
 helper on the application PATH. A synthetic H.264/G.711 camera triggered motion,

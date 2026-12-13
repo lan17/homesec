@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Final
+from uuid import UUID
 
+from homesec.models.clip import ClipStateData
 from homesec.models.enums import ClipStatus
+from homesec.recordings import RecordingRoots
 from homesec.repository import ClipRepository
+from homesec.storage_paths import local_storage_path
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,7 @@ class RetentionPruneSummary:
 @dataclass(frozen=True)
 class _Candidate:
     clip_id: str
+    completion_id: UUID | None
     local_path: Path
     created_at: datetime
     size_bytes: int
@@ -124,6 +130,7 @@ class LocalRetentionPruner:
         local_clip_dirs: list[Path],
         max_local_size_bytes: int,
         clip_suffixes: tuple[str, ...] = _DEFAULT_SUFFIXES,
+        recordings: RecordingRoots | None = None,
     ) -> None:
         if max_local_size_bytes < 0:
             raise ValueError("max_local_size_bytes must be >= 0")
@@ -133,6 +140,7 @@ class LocalRetentionPruner:
             raise ValueError("clip_suffixes must not be empty")
 
         self._repository = repository
+        self._recordings = recordings
         self._max_local_size_bytes = max_local_size_bytes
         self._local_clip_dirs = {_normalize_path(path) for path in local_clip_dirs}
         self._clip_suffixes = normalized_suffixes
@@ -183,8 +191,7 @@ class LocalRetentionPruner:
             logger.info("Retention prune summary: %s", summary)
             return summary
 
-        delete_result = await asyncio.to_thread(
-            self._delete_candidates_until_cap,
+        delete_result = await self._delete_candidates_until_cap(
             sorted(candidates, key=lambda item: (item.created_at, item.clip_id)),
             eligible_before,
         )
@@ -248,6 +255,7 @@ class LocalRetentionPruner:
             candidates.append(
                 _Candidate(
                     clip_id=clip_id,
+                    completion_id=state.completion_id,
                     local_path=local_path,
                     created_at=created_at,
                     size_bytes=size_bytes,
@@ -277,7 +285,58 @@ class LocalRetentionPruner:
             skipped_stat_error=skipped_stat_error,
         )
 
-    def _delete_candidates_until_cap(
+    async def _unlink(self, candidate: _Candidate) -> bool:
+        """Inspect outside the transaction. Recheck ownership and identity at unlink."""
+        path = candidate.local_path
+        if self._recordings is not None and path in self._recordings:
+            try:
+                recording = await asyncio.to_thread(self._recordings.inspect, path)
+            except Exception as exc:
+                logger.warning(
+                    "Retention cannot verify %s (%s)", candidate.clip_id, type(exc).__name__
+                )
+                return False
+            if recording is not None:
+                if (
+                    recording.clip.completion_id != candidate.completion_id
+                    or recording.identity.size != candidate.size_bytes
+                ):
+                    return False
+
+                delete_error: OSError | None = None
+
+                def unlink_current(state: ClipStateData) -> bool:
+                    nonlocal delete_error
+                    if not state.storage_uri:
+                        return False
+                    stored = local_storage_path(state.storage_uri)
+                    if stored is not None:
+                        info = stored.stat()
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or info.st_size != recording.identity.size
+                            or stored.samefile(path)
+                        ):
+                            return False
+                    if not recording.identity.matches(path):
+                        return False
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        delete_error = exc
+                        return False
+                    return True
+
+                deleted = await self._repository.prune_if_settled(recording.clip, unlink_current)
+                if delete_error is not None:
+                    raise delete_error
+                return deleted
+        if candidate.completion_id is not None:
+            return False
+        await asyncio.to_thread(path.unlink)
+        return True
+
+    async def _delete_candidates_until_cap(
         self,
         candidates: list[_Candidate],
         eligible_before: int,
@@ -291,7 +350,9 @@ class LocalRetentionPruner:
             if remaining_bytes <= self._max_local_size_bytes:
                 break
             try:
-                candidate.local_path.unlink()
+                if not await self._unlink(candidate):
+                    logger.info("Retention preserved unverified recording: %s", candidate.clip_id)
+                    continue
                 deleted_files += 1
                 remaining_bytes = max(0, remaining_bytes - candidate.size_bytes)
             except FileNotFoundError:
@@ -390,7 +451,7 @@ class LocalRetentionPruner:
             for pattern in patterns:
                 for candidate in root.rglob(pattern):
                     try:
-                        is_file = candidate.is_file()
+                        is_file = not candidate.is_symlink() and candidate.is_file()
                     except OSError:
                         # Be conservative on path-type probe errors: keep candidate in scan flow
                         # so downstream stat() can record skipped_stat_error and mark the summary

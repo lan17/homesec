@@ -17,6 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from homesec.models.clip import Clip
 from homesec.models.config import WebRTCPreviewConfig
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.helper_client import (
@@ -27,6 +28,7 @@ from homesec.sources.rtsp.helper_client import (
     HelperTimeoutError,
     require_capture_protocol,
 )
+from homesec.sources.rtsp.inspection import RecordingCompletion
 from homesec.sources.rtsp.motion_input import MotionObservation
 from homesec.sources.rtsp.recorder import RecordingHandle
 from homesec.sources.rtsp.recording_profile import (
@@ -86,6 +88,7 @@ class _SharedRequest(BaseModel):
     wait_timeout_s: float | None = Field(default=None, ge=0, le=120)
     threshold: float | None = Field(default=None, ge=0)
     recording_id: str | None = Field(default=None, min_length=1, max_length=128)
+    completion_camera: str | None = Field(default=None, min_length=1, max_length=255)
     output_path: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
     audio_mode: Literal["copy", "aac", "none"] | None = None
     timestamp_mode: RecordingTimestampMode | None = None
@@ -121,6 +124,7 @@ class _SharedRequest(BaseModel):
             value is None
             for value in (
                 self.output_path,
+                self.completion_camera,
                 self.audio_mode,
                 self.connect_timeout_s,
                 self.io_timeout_s,
@@ -145,6 +149,8 @@ class _SharedReply(_HelperMessage):
     recording_finalized: bool = False
     recording_clock_selection: bool = False
     capture_protocol_version: int | None = None
+    recording_completion_version: int | None = None
+    recording_completion: RecordingCompletion | None = None
 
 
 class SharedMediaSession:
@@ -230,7 +236,9 @@ class SharedMediaSession:
                 )
                 try:
                     ready = helper.wait_ready(timeout_s=5.0)
-                    require_capture_protocol(ready.capture_protocol_version)
+                    require_capture_protocol(
+                        ready.capture_protocol_version, ready.recording_completion_version
+                    )
                 except HelperError:
                     helper.stop()
                     raise
@@ -438,13 +446,30 @@ class _NativeRecordingHandle:
         session: SharedMediaSession,
         helper: HelperClient[_SharedRequest, _SharedReply],
         recording_id: str,
+        output_file: Path,
     ) -> None:
         self.owner = owner
         self.session = session
         self.helper = helper
         self.recording_id = recording_id
+        self.output_file = output_file
+        self.clip: Clip | None = None
         self.exit_code: int | None = None
         self.finalized: bool | None = None
+
+    def accept_completion(self, reply: _SharedReply) -> bool:
+        completion = reply.recording_completion
+        if not reply.ok or not reply.recording_finalized or completion is None:
+            return False
+        identity = completion.identity
+        if (
+            str(identity.completion_id) != self.recording_id
+            or identity.clip_id != self.output_file.stem
+            or identity.camera_name != self.owner.camera_name
+        ):
+            return False
+        self.clip = completion.clip(self.output_file)
+        return True
 
     def status(self, *, timeout_s: float = 2.0) -> _SharedReply:
         reply = self.helper.request(
@@ -478,6 +503,7 @@ class NativeRecorder:
         self,
         *,
         session: SharedMediaSession | None,
+        camera_name: str,
         helper_path: str,
         connect_timeout_s: float,
         io_timeout_s: float,
@@ -485,6 +511,7 @@ class NativeRecorder:
         admission: CameraSessionAdmission | None = None,
     ) -> None:
         self._session = session
+        self.camera_name = camera_name
         self._admission = admission
         self._helper_path = helper_path
         self._stop_event = stop_event if stop_event is not None else Event()
@@ -582,7 +609,7 @@ class NativeRecorder:
         except (OSError, HelperError):
             self.failure_reason = "recording_worker_unavailable"
             return None, True
-        handle = _NativeRecordingHandle(self, session, helper, str(uuid.uuid4()))
+        handle = _NativeRecordingHandle(self, session, helper, str(uuid.uuid4()), output_file)
         if profile.timestamp_mode == "wallclock" and not ready.recording_clock_selection:
             self._settle(handle, False)
             self.failure_reason = "recording_clock_unavailable"
@@ -608,6 +635,7 @@ class NativeRecorder:
                 timeout_s=startup_timeout_s + 1.0,
                 cancel_event=self._stop_event,
                 recording_id=handle.recording_id,
+                completion_camera=self.camera_name,
                 rtsp_url=profile.input_url,
                 output_path=str(output_file.absolute()),
                 audio_mode=profile.audio_mode,
@@ -664,7 +692,7 @@ class NativeRecorder:
         if response is not None:
             if response.recording_id != handle.recording_id:
                 return None, False, "recording_owner_unconfirmed"
-            finalized = response.ok and response.recording_finalized
+            finalized = handle.accept_completion(response)
             if response.recording_active is False or (
                 response.recording_active is True and (response.recording_finished or finalized)
             ):
@@ -726,6 +754,9 @@ class NativeRecorder:
             self._shared_failed = handle.session is self._session
         return finalized
 
+    def completed_clip(self, proc: RecordingHandle) -> Clip | None:
+        return self._check_handle(proc).clip
+
     def is_alive(self, proc: RecordingHandle) -> bool:
         handle = self._check_handle(proc)
         self.failure_reason = None
@@ -736,12 +767,11 @@ class NativeRecorder:
         else:
             try:
                 response = handle.status()
-                if (
-                    response.ok
-                    and response.recording_finalized
-                    and response.recording_active is not None
-                ):
-                    self._settle(handle, True, input_closed=response.recording_active is False)
+                if response.recording_finalized and response.recording_active is not None:
+                    finalized = handle.accept_completion(response)
+                    if not finalized:
+                        self.failure_reason = "recording_completion_invalid"
+                    self._settle(handle, finalized, input_closed=response.recording_active is False)
                     return False
                 if response.ok and response.recording_active is True:
                     return True

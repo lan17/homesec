@@ -7,12 +7,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
-from homesec.interfaces import WorkerCapacityConfigurable
+from homesec.interfaces import RecordingSource, WorkerCapacityConfigurable
 from homesec.models.enums import VLMRunMode
 from homesec.notifiers.multiplex import NotifierEntry
 from homesec.pipeline import ClipPipeline
 from homesec.plugins.analyzers import load_analyzer
 from homesec.plugins.filters import load_filter
+from homesec.recordings import RecordingRoots
 from homesec.repository import ClipRepository
 from homesec.retention import build_local_retention_pruner
 from homesec.runtime.disabled_vlm import DisabledVLMAnalyzer
@@ -89,9 +90,14 @@ class RuntimeAssembler:
             alert_policy = self._alert_policy_factory(config)
 
             sources, sources_by_camera = self._source_factory(config)
+            roots = [
+                source.recording_root() for source in sources if isinstance(source, RecordingSource)
+            ]
+            recordings = RecordingRoots(roots) if roots else None
             retention_pruner = build_local_retention_pruner(
                 repository=self._repository,
                 retention=config.retention,
+                recordings=recordings,
             )
 
             pipeline = ClipPipeline(
@@ -122,6 +128,7 @@ class RuntimeAssembler:
                 pipeline=pipeline,
                 sources=sources,
                 sources_by_camera=sources_by_camera,
+                recordings=recordings,
             )
         except Exception:
             await self._cleanup_partial_build(
@@ -137,6 +144,9 @@ class RuntimeAssembler:
         """Start runtime sources and fail fast on startup preflight errors."""
         started_sources: list[ClipSource] = []
         startup_errors: list[tuple[str, Exception]] = []
+
+        if runtime.recordings is not None:
+            runtime.pipeline.start_recovery(runtime.recordings)
 
         for source in runtime.sources:
             camera_name = getattr(source, "camera_name", source.__class__.__name__)

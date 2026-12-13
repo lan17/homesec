@@ -127,12 +127,16 @@ async def test_connection_checks_inputs_selected_by_runtime(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("capture_version", [None, 2])
+@pytest.mark.parametrize(
+    ("capture_version", "completion_version"), [(None, None), (2, 1), (1, None), (1, 2)]
+)
 async def test_connection_reports_capture_version_mismatch_before_probing_camera(
-    tmp_path: Path, capture_version: int | None
+    tmp_path: Path, capture_version: int | None, completion_version: int | None
 ) -> None:
     # Given: The chosen executable starts normally but lacks the required capture contract.
-    helper = inspection_helper(tmp_path, capture_version=capture_version)
+    helper = inspection_helper(
+        tmp_path, capture_version=capture_version, completion_version=completion_version
+    )
     app = _app(PreviewConfig(config={"helper_path": str(helper)}))
     request = ConnectionRequest(
         type="camera", backend="rtsp", config={"rtsp_url": "rtsp://camera/live"}

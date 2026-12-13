@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, TypeVar
+from uuid import UUID
 
+from homesec.interfaces import HandoffStore
 from homesec.models.clip import Clip, ClipListCursor, ClipListPage, ClipStateData
 from homesec.models.config import RetryConfig
 from homesec.models.enums import ClipStatus, RiskLevelField, VLMSkipReason
@@ -31,6 +35,7 @@ from homesec.models.events import (
     VLMSkippedEvent,
     VLMStartedEvent,
 )
+from homesec.models.handoff import HandoffAction, HandoffAttempt, HandoffStatus
 from homesec.state.postgres import is_retryable_pg_error
 
 if TYPE_CHECKING:
@@ -40,6 +45,7 @@ if TYPE_CHECKING:
     from homesec.models.vlm import AnalysisResult
 
 logger = logging.getLogger(__name__)
+_HANDOFF_TIMEOUT_S = 3.0
 
 TResult = TypeVar("TResult")
 TransitionName = Literal[
@@ -107,14 +113,84 @@ class ClipRepository:
     ) -> None:
         self._state = state_store
         self._events = event_store
+        self._handoffs = state_store if isinstance(state_store, HandoffStore) else None
+        self._attempt: ContextVar[HandoffAttempt | None] = ContextVar(
+            "handoff_attempt", default=None
+        )
         self._retry = retry or RetryConfig()
         self._should_retry = should_retry or is_retryable_pg_error
         self._max_attempts = max(1, int(self._retry.max_attempts))
         self._backoff_s = max(0.0, float(self._retry.backoff_s))
 
+    @contextmanager
+    def handoff_attempt(
+        self, clip: Clip, token: UUID, *, degraded: bool = False
+    ) -> Iterator[HandoffAttempt]:
+        """Propagate the same fence to every child stage of this attempt.
+
+        A live run during an outage uses a fresh token. Its writes cannot land
+        until that same token acquires the durable claim.
+        """
+        if clip.completion_id is None:
+            raise ValueError("Native handoff requires a completion identity")
+        attempt = HandoffAttempt(clip.clip_id, clip.completion_id, token, degraded)
+        previous = self._attempt.set(attempt)
+        try:
+            yield attempt
+        finally:
+            self._attempt.reset(previous)
+
+    async def claim_handoff(self, clip: Clip, token: UUID, *, lease_s: float = 60) -> HandoffStatus:
+        if self._handoffs is None:
+            return HandoffStatus.UNAVAILABLE
+        return await self._handoffs.claim_handoff(clip, token, lease_s)
+
+    async def renew_handoff(
+        self, completion_id: UUID, token: UUID, *, lease_s: float = 60
+    ) -> HandoffStatus:
+        return await self._change_handoff(completion_id, token, "renew", lease_s)
+
+    async def settle_handoff(self, completion_id: UUID, token: UUID) -> HandoffStatus:
+        return await self._change_handoff(completion_id, token, "settle", 0)
+
+    async def release_handoff(
+        self, completion_id: UUID, token: UUID, *, retry_s: float = 10
+    ) -> HandoffStatus:
+        return await self._change_handoff(completion_id, token, "release", retry_s)
+
+    async def _change_handoff(
+        self, completion_id: UUID, token: UUID, action: HandoffAction, delay_s: float
+    ) -> HandoffStatus:
+        if self._handoffs is None:
+            return HandoffStatus.UNAVAILABLE
+        try:
+            return await asyncio.wait_for(
+                self._handoffs.change_handoff(completion_id, token, action, delay_s),
+                timeout=_HANDOFF_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.warning("Native handoff %s failed (%s)", action, type(exc).__name__)
+            return HandoffStatus.UNCERTAIN
+
+    async def prune_if_settled(self, clip: Clip, unlink: Callable[[ClipStateData], bool]) -> bool:
+        """Run a short local unlink under a current receipt and product-state guard."""
+        if self._handoffs is None:
+            return False
+        try:
+            return await asyncio.wait_for(
+                self._handoffs.prune_if_settled(clip, unlink),
+                timeout=_HANDOFF_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Native retention guard failed for %s (%s)", clip.clip_id, type(exc).__name__
+            )
+            return False
+
     async def initialize_clip(self, clip: Clip) -> ClipStateData:
         """Create initial state + record clip received event."""
         state = ClipStateData(
+            completion_id=clip.completion_id,
             camera_name=clip.camera_name,
             status=ClipStatus.QUEUED_LOCAL,
             local_path=str(clip.local_path),
@@ -128,7 +204,14 @@ class ClipRepository:
             source_backend=clip.source_backend,
         )
 
-        await self._safe_upsert(clip.clip_id, state)
+        if clip.completion_id is None:
+            await self._safe_upsert(clip.clip_id, state)
+        elif self._attempt.get() is None:
+            raise ValueError("Native clip initialization requires a handoff attempt")
+        else:
+            # Admission already initialized the snapshot. Replaying must not
+            # erase a prior upload or analysis, even when this read fails.
+            state = await self._safe_get(clip.clip_id) or state
         await self._safe_append(event)
         return state
 
@@ -429,7 +512,11 @@ class ClipRepository:
         if state is None:
             return None
 
-        self._apply_status_transition(state, "clip_deleted")
+        if state.completion_id is not None:
+            state = await self.delete_clip(clip_id)
+        else:
+            self._apply_status_transition(state, "clip_deleted")
+            await self._safe_upsert(clip_id, state)
 
         event = ClipDeletedEvent(
             clip_id=clip_id,
@@ -443,7 +530,6 @@ class ClipRepository:
             deleted_storage=deleted_storage,
         )
 
-        await self._safe_upsert(clip_id, state)
         await self._safe_append(event)
         return state
 
@@ -477,7 +563,13 @@ class ClipRepository:
             recheck_filter=result,
         )
 
-        await self._safe_upsert(clip_id, state)
+        if state.completion_id is not None:
+            if self._handoffs is None or not await self._handoffs.recheck_handoff(
+                clip_id, state.completion_id, result
+            ):
+                return None
+        else:
+            await self._safe_upsert(clip_id, state)
         await self._safe_append(event)
         return state
 
@@ -623,17 +715,24 @@ class ClipRepository:
 
     async def _load_state(self, clip_id: str, *, action: str) -> ClipStateData | None:
         state = await self._safe_get(clip_id)
-        if state is None:
+        attempt = self._attempt.get()
+        if state is None and (attempt is None or not attempt.degraded):
             logger.error("Cannot update %s: clip %s not found", action, clip_id)
         return state
 
     async def _safe_get(self, clip_id: str) -> ClipStateData | None:
+        attempt = self._attempt.get()
+        if attempt is not None and attempt.degraded:
+            return None
         try:
-            state = await self._run_with_retries(
-                label="State store get",
-                clip_id=clip_id,
-                op=lambda: self._state.get(clip_id),
-            )
+            if attempt is not None:
+                state = await asyncio.wait_for(self._state.get(clip_id), timeout=_HANDOFF_TIMEOUT_S)
+            else:
+                state = await self._run_with_retries(
+                    label="State store get",
+                    clip_id=clip_id,
+                    op=lambda: self._state.get(clip_id),
+                )
             if state is not None and state.clip_id is None:
                 state.clip_id = clip_id
             return state
@@ -648,6 +747,10 @@ class ClipRepository:
 
     async def _safe_upsert(self, clip_id: str, state: ClipStateData) -> None:
         state.clip_id = clip_id
+        attempt = self._attempt.get()
+        if attempt is not None:
+            await self._write_for_attempt(attempt, state)
+            return
         try:
             await self._run_with_retries(
                 label="State store upsert",
@@ -664,6 +767,10 @@ class ClipRepository:
 
     async def _safe_append(self, event: ClipLifecycleEvent) -> None:
         clip_id = event.clip_id
+        attempt = self._attempt.get()
+        if attempt is not None:
+            await self._write_for_attempt(attempt, event)
+            return
         try:
             await self._run_with_retries(
                 label="Event store append",
@@ -677,6 +784,25 @@ class ClipRepository:
                 exc,
                 exc_info=exc,
             )
+
+    async def _write_for_attempt(
+        self, attempt: HandoffAttempt, payload: ClipStateData | ClipLifecycleEvent
+    ) -> None:
+        if attempt.degraded or self._handoffs is None:
+            return
+        try:
+            owned = await asyncio.wait_for(
+                self._handoffs.write_for_attempt(attempt, payload), timeout=_HANDOFF_TIMEOUT_S
+            )
+        except Exception as exc:
+            logger.warning(
+                "Native workflow write failed for %s (%s)", attempt.clip_id, type(exc).__name__
+            )
+            return
+        if not owned:
+            # The store positively confirmed loss. Do not start another provider
+            # before the runner's next heartbeat notices deletion/reassignment.
+            raise asyncio.CancelledError("Lost native clip ownership")
 
     async def _run_with_retries(
         self,

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from homesec.interfaces import StorageBackend
 from homesec.models.storage import StorageUploadResult
 from homesec.plugins.registry import PluginType, plugin
+from homesec.storage_paths import local_storage_path
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,10 @@ class LocalStorage(StorageBackend):
             raise RuntimeError("Storage has been shut down")
 
     def _parse_storage_uri(self, storage_uri: str) -> Path:
-        if not storage_uri.startswith("local:"):
+        path = local_storage_path(storage_uri)
+        if path is None:
             raise ValueError(f"Invalid storage_uri: {storage_uri}")
-        return Path(storage_uri[6:])
+        return path
 
     def _full_dest_path(self, dest_path: str) -> Path:
         cleaned = str(dest_path).lstrip("/")

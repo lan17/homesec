@@ -84,6 +84,11 @@ enum Operation {
         #[serde(flatten)]
         input: InputRequest,
     },
+    InspectCompletion {
+        root: String,
+        filename: String,
+        operation_timeout_s: f64,
+    },
     InspectDecode {
         #[serde(flatten)]
         input: InputRequest,
@@ -121,6 +126,8 @@ struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_protocol_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    recording_completion_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     inspection: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<&'static str>,
@@ -133,6 +140,9 @@ pub(crate) enum Evidence {
         capabilities: inspection_hardware::Capabilities,
     },
     Metadata(Metadata),
+    Completion {
+        completion: Option<crate::completion::Completion>,
+    },
     Decode {
         frames_decoded: usize,
         backend: String,
@@ -349,6 +359,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         let mut reply = Reply {
                             request_id: request.request_id,
                             capture_protocol_version: version,
+                            recording_completion_version: version
+                                .map(|_| crate::completion::VERSION),
                             ..Reply::default()
                         };
                         match outcome {
@@ -420,6 +432,16 @@ fn execute(operation: Operation, cancel: Arc<AtomicBool>) -> Result<Evidence> {
         }
         Operation::InspectMetadata { input } => {
             metadata(&input.open(cancel, false)?).map(Evidence::Metadata)
+        }
+        Operation::InspectCompletion {
+            root,
+            filename,
+            operation_timeout_s,
+        } => {
+            let deadline = Instant::now() + seconds(operation_timeout_s)?;
+            let completion =
+                crate::completion::inspect(Path::new(&root), &filename, deadline, cancel)?;
+            Ok(Evidence::Completion { completion })
         }
         Operation::InspectDecode {
             input,
