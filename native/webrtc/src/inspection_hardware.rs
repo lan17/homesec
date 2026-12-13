@@ -28,6 +28,7 @@ pub struct Capabilities {
     pub decoders: Vec<String>,
     pub encoders: Vec<String>,
     pub parsers: Vec<String>,
+    pub demuxers: Vec<String>,
     pub muxers: Vec<String>,
     pub filters: Vec<String>,
     pub hwaccels: Vec<String>,
@@ -39,6 +40,7 @@ pub fn capabilities(backend: Option<&str>, device: Option<&str>) -> Capabilities
     let mut decoders = Vec::new();
     let mut encoders = Vec::new();
     let mut parsers = Vec::new();
+    let mut demuxers = Vec::new();
     let mut muxers = Vec::new();
     let mut filters = Vec::new();
     let mut hwaccels = Vec::new();
@@ -65,6 +67,18 @@ pub fn capabilities(backend: Option<&str>, device: Option<&str>) -> Capabilities
                 ffi::av_parser_close(parser);
             }
             descriptor = ffi::avcodec_descriptor_next(descriptor);
+        }
+        opaque = ptr::null_mut();
+        loop {
+            let demuxer = ffi::av_demuxer_iterate(&mut opaque);
+            if demuxer.is_null() {
+                break;
+            }
+            demuxers.extend(
+                component_name((*demuxer).name)
+                    .split(',')
+                    .map(str::to_owned),
+            );
         }
         opaque = ptr::null_mut();
         loop {
@@ -109,6 +123,7 @@ pub fn capabilities(backend: Option<&str>, device: Option<&str>) -> Capabilities
         &mut decoders,
         &mut encoders,
         &mut parsers,
+        &mut demuxers,
         &mut muxers,
         &mut filters,
         &mut hwaccels,
@@ -122,6 +137,7 @@ pub fn capabilities(backend: Option<&str>, device: Option<&str>) -> Capabilities
         decoders,
         encoders,
         parsers,
+        demuxers,
         muxers,
         filters,
         hwaccels,
@@ -334,6 +350,10 @@ mod tests {
         assert!(result.encoders.iter().any(|encoder| encoder == "aac"));
         assert!(result.parsers.iter().any(|parser| parser == "hevc"));
         assert!(result.filters.iter().any(|filter| filter == "aresample"));
+        assert!(result.filters.iter().any(|filter| filter == "anull"));
+        for required in ["mov", "rtsp"] {
+            assert!(result.demuxers.iter().any(|format| format == required));
+        }
         assert!(result.muxers.iter().any(|muxer| muxer == "mp4"));
         assert!(result.device.is_none());
     }

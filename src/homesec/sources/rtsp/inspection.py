@@ -27,6 +27,9 @@ from homesec.sources.rtsp.helper_client import (
 from homesec.sources.rtsp.recording_profile import RecordingTimestampMode
 from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 
+# Both native media profiles are built from the same pinned source archive.
+_FFMPEG_VERSION = "8.1.3"
+
 
 def select_helper_path(preview: PreviewConfig | None) -> str:
     """Use the source's existing override, including when preview is disabled."""
@@ -198,6 +201,7 @@ class CapabilityEvidence(InspectionModel):
     decoders: list[str]
     encoders: list[str]
     parsers: list[str]
+    demuxers: list[str] = Field(default_factory=list)
     muxers: list[str]
     filters: list[str]
     hwaccels: list[str]
@@ -205,9 +209,13 @@ class CapabilityEvidence(InspectionModel):
 
     def baseline_ready(self) -> bool:
         return (
-            {
+            self.library_version == _FFMPEG_VERSION
+            and re.fullmatch(rf"ffmpeg-{re.escape(_FFMPEG_VERSION)}-[0-9a-f]{{20}}", self.build_id)
+            is not None
+            and {
                 "h264",
                 "hevc",
+                "libdav1d",
                 "aac",
                 "aac_latm",
                 "pcm_alaw",
@@ -220,9 +228,21 @@ class CapabilityEvidence(InspectionModel):
                 "mp3",
             }.issubset(self.decoders)
             and {"aac", "libx264", "libopus"}.issubset(self.encoders)
-            and {"h264", "hevc", "aac"}.issubset(self.parsers)
-            and "mp4" in self.muxers
-            and "aresample" in self.filters
+            and {"h264", "hevc", "aac", "av1"}.issubset(self.parsers)
+            and {"rtsp", "mov"}.issubset(self.demuxers)
+            and {"mp4", "hls", "mpegts"}.issubset(self.muxers)
+            and {
+                "buffer",
+                "buffersink",
+                "fps",
+                "scale",
+                "format",
+                "abuffer",
+                "abuffersink",
+                "aresample",
+                "anull",
+                "aformat",
+            }.issubset(self.filters)
         )
 
 
@@ -420,6 +440,11 @@ class InspectionGroup:
             )
         except CaptureProtocolMismatch as exc:
             raise InspectionFailure(exc.code, terminal=True) from exc
+        if (
+            not isinstance(proof.inspection, CapabilityEvidence)
+            or not proof.inspection.baseline_ready()
+        ):
+            raise InspectionFailure("local_capability_unavailable", terminal=True)
 
     def request(self, command: str, *, timeout_s: float, **fields: object) -> InspectionEvidence:
         try:

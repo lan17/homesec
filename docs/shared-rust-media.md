@@ -190,15 +190,17 @@ the existing WebRTC helper override is honored even when preview is disabled;
 HLS and defaults use `homesec-webrtc`. Setup passes existing `PreviewConfig`
 through its existing probe registry, using active configuration first, then saved
 configuration, then defaults. An invalid override fails rather than using another
-helper. The public `ffmpeg` check key is retained and describes **inspection**
-readiness, not end-to-end execution readiness.
+helper. The public `ffmpeg` check key is retained. Setup and RTSP startup verify
+capture and completion protocols, the linked FFmpeg version, build ID and
+baseline codecs, parsers, muxers and filters before camera access. Camera and
+hardware validation still require media trials.
 
 Hardware reporting separates compiled features, usable device creation, actual
 decode through the requested backend, and requested encoder availability. A hardware trial describes the tested operation. If native motion hardware fails before a usable frame, HomeSec stops that worker before one software retry and remembers the failure on that source. Failed software returns to the
 existing source retry policy, without cycling back to hardware. A process that
 cannot be reaped remains owned and blocks another input; cleanup failure is
 reported and a later stop can retry. Hardware readiness observes a complete-frame
-event without consuming or reordering the bounded frame queue. HLS retains its native software fallback. Ticket 196 owns final executable and package retirement.
+event without consuming or reordering the bounded frame queue. HLS retains its native software fallback. The [deployment check](webrtc-preview.md#docker) exercises the installed media stack without system media executables.
 
 ### Inspection compatibility evidence
 

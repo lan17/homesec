@@ -75,6 +75,13 @@ jobs:
             type=raw,value=${{ env.RELEASE_VERSION }},enable=${{ github.event_name == 'release' }}
             type=raw,value=${{ env.BRANCH_TAG }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
+      - name: Verify deployed media workflows without FFmpeg executables
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: test-media
+          cache-from: type=gha
+
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
