@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 from tests.homesec.inspection_helpers import inspection_helper, inspection_requests
 
 from homesec.models.clip import Clip
@@ -233,6 +234,17 @@ def _make_config(tmp_path: Path, **overrides: object) -> RTSPSourceConfig:
             data[key].update(overrides.pop(key))
     data.update(overrides)
     return RTSPSourceConfig.model_validate(data)
+
+
+@pytest.mark.parametrize("pre_roll_s", [-0.1, 5.1])
+def test_recording_rejects_out_of_range_pre_roll(tmp_path: Path, pre_roll_s: float) -> None:
+    # Given: A history duration outside the supported zero-to-five second range.
+    recording = {"pre_roll_s": pre_roll_s}
+
+    # When: Validating the camera configuration.
+    # Then: The error identifies the invalid recording setting.
+    with pytest.raises(ValidationError, match=r"recording\.pre_roll_s"):
+        _make_config(tmp_path, recording=recording)
 
 
 def test_rtsp_url_env_overrides_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -467,6 +479,7 @@ async def test_rtsp_start_degrades_when_startup_preflight_fails(
             preview_audio_enabled: bool = False,
             shared_media: bool = False,
             shared_preview: bool = False,
+            prefer_shared_main: bool = False,
         ) -> PreflightError:
             _ = camera_name, primary_rtsp_url, detect_rtsp_url
             _ = preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
@@ -551,6 +564,7 @@ def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
             preview_audio_enabled: bool = False,
             shared_media: bool = False,
             shared_preview: bool = False,
+            prefer_shared_main: bool = False,
         ) -> CameraPreflightOutcome | PreflightError:
             _ = camera_name, preview_rtsp_url, preview_probe_rtsp_url, preview_audio_enabled
             self.calls += 1
@@ -589,8 +603,9 @@ def test_startup_preflight_retries_until_ready(tmp_path: Path) -> None:
     assert source._preflight_outcome is not None  # noqa: SLF001
 
 
+@pytest.mark.parametrize(("recording", "history_s"), [({}, 5.0), ({"pre_roll_s": 0.0}, 0.0)])
 def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requested(
-    tmp_path: Path,
+    tmp_path: Path, recording: dict[str, float], history_s: float
 ) -> None:
     """RTSPSource should validate the preview input URL used by the HLS publisher."""
 
@@ -602,6 +617,7 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
             self.preview_rtsp_url: str | None = None
             self.preview_probe_rtsp_url: str | None = None
             self.preview_audio_enabled: bool | None = None
+            self.prefer_shared_main: bool | None = None
 
         def run(
             self,
@@ -614,12 +630,14 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
             preview_audio_enabled: bool = False,
             shared_media: bool = False,
             shared_preview: bool = False,
+            prefer_shared_main: bool = False,
         ) -> CameraPreflightOutcome:
             # Given: source startup asks preflight to validate current runtime topology
             _ = camera_name
             self.preview_rtsp_url = preview_rtsp_url
             self.preview_probe_rtsp_url = preview_probe_rtsp_url
             self.preview_audio_enabled = preview_audio_enabled
+            self.prefer_shared_main = prefer_shared_main
             recording_profile = build_default_recording_profile(primary_rtsp_url)
             return CameraPreflightOutcome(
                 camera_key="cam-key",
@@ -645,6 +663,7 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
         tmp_path,
         rtsp_url="rtsp://host/main",
         detect_rtsp_url="rtsp://host/detect",
+        recording=recording,
         __runtime_preview__={
             "enabled": True,
             "backend": "hls",
@@ -658,7 +677,9 @@ def test_startup_preflight_passes_actual_preview_input_url_when_concurrency_requ
     # When: startup preflight runs
     source._run_startup_preflight()  # noqa: SLF001
 
-    # Then: the preview check receives the main RTSP URL used by HLSLivePublisher today
+    # Then: pre-roll controls the motion preference while HLS keeps the same main URL.
+    assert config.recording.pre_roll_s == history_s
+    assert fake_preflight.prefer_shared_main is (history_s > 0)
     assert fake_preflight.preview_rtsp_url == "rtsp://host/main"
     assert fake_preflight.preview_probe_rtsp_url == "rtsp://host/main"
     assert fake_preflight.preview_audio_enabled is True

@@ -79,6 +79,7 @@ from homesec.sources.rtsp.preflight import (
     RTSPStartupPreflight,
 )
 from homesec.sources.rtsp.recorder import Recorder, RecordingHandle
+from homesec.sources.rtsp.recording_profile import MAX_PRE_ROLL_S
 from homesec.sources.rtsp.rust_motion import build_motion_input
 from homesec.sources.rtsp.shared_media import NativeRecorder, SharedMediaSession
 from homesec.sources.rtsp.talk.backend import validate_rtsp_talk_backend_config
@@ -141,6 +142,15 @@ class RTSPRecordingConfig(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    pre_roll_s: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=MAX_PRE_ROLL_S,
+        description=(
+            "Seconds of compressed history for new motion events on a shared main stream. "
+            "Zero disables buffering and restores automatic motion substream selection."
+        ),
+    )
     stop_delay: float = Field(
         default=10.0,
         ge=0.0,
@@ -149,7 +159,7 @@ class RTSPRecordingConfig(BaseModel):
     max_recording_s: float = Field(
         default=60.0,
         gt=0.0,
-        description="Maximum seconds per recording before rotating.",
+        description="Live seconds before rotating, excluding any pre-roll.",
     )
 
 
@@ -478,6 +488,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
         self.min_changed_pct = float(config.motion.min_changed_pct)
         self.recording_sensitivity_factor = float(config.motion.recording_sensitivity_factor)
         self.blur_kernel = self._normalize_blur_kernel(config.motion.blur_kernel)
+        self.pre_roll_s = config.recording.pre_roll_s
         self.motion_stop_delay = float(config.recording.stop_delay)
         self.max_recording_s = float(config.recording.max_recording_s)
         self.max_reconnect_attempts = int(config.reconnect.max_attempts)
@@ -537,6 +548,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
         self._publishing: set[str] = set()
         self._publishing_lock = Lock()
         self.last_motion_time: float | None = None
+        self._pre_roll_pending = False
         self.recording_start_time: float | None = None
         self.recording_start_wall: datetime | None = None
         self.output_file: Path | None = None
@@ -966,6 +978,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             primary_rtsp_url=self.rtsp_url,
             detect_rtsp_url=self.detect_rtsp_url,
             shared_media=self._shared_media is not None,
+            prefer_shared_main=self.pre_roll_s > 0,
             shared_preview=isinstance(self._live_publisher, RustWebRTCLivePublisher),
             preview_rtsp_url=self.rtsp_url if self._preview_concurrency_requested else None,
             preview_probe_rtsp_url=(
@@ -1024,6 +1037,14 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
                 video_codec=recording_probe.video_codec if recording_probe is not None else None,
                 audio_codec=recording_probe.audio_codec if recording_probe is not None else None,
             )
+
+        if (
+            self.pre_roll_s > 0
+            and self._shared_media is not None
+            and shared_recording
+            and self._motion_rtsp_url == outcome.recording_profile.input_url
+        ):
+            self._shared_media.configure_pre_roll(outcome.recording_profile, self.pre_roll_s)
 
         self._session_admission.configure(
             limit=outcome.diagnostics.session_limit,
@@ -1600,7 +1621,14 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             self._publishing.add(output_file.name)
         proc = None
         try:
-            proc = self._recorder.start(output_file, stderr_log)
+            # A previous event's backoff can delay the first attempt. Consume
+            # the request here so retries and rotation always start live.
+            use_pre_roll = self._pre_roll_pending
+            self._pre_roll_pending = False
+            if use_pre_roll and isinstance(self._recorder, NativeRecorder):
+                proc = self._recorder.start(output_file, stderr_log, use_pre_roll=True)
+            else:
+                proc = self._recorder.start(output_file, stderr_log)
             return proc
         finally:
             if proc is None:
@@ -2123,6 +2151,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             and (now - self.last_motion_time) > self.motion_stop_delay
         ):
             self.last_motion_time = None
+            self._pre_roll_pending = False
 
     def cleanup(self) -> None:
         """Clean up resources."""
@@ -2384,6 +2413,10 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             frame_count,
             self._last_motion_observation.changed_pct,
         )
+        if not self.recording_process and (
+            self.last_motion_time is None or now - self.last_motion_time > self.motion_stop_delay
+        ):
+            self._pre_roll_pending = self.pre_roll_s > 0
         self.last_motion_time = now
         if not self.recording_process:
             logger.debug("-> Starting new recording...")

@@ -53,6 +53,14 @@ The following observations bound the baseline. They identify current defects, do
 
 ### Capture recording
 
+**Motion pre-roll**
+
+Eligible RTSP cameras use one main stream for motion and recording and keep
+five seconds of compressed history in memory by default. The first clip can
+start earlier to include a keyframe. Rotation still counts live time. Main-stream
+motion can cost more CPU. Set `recording.pre_roll_s` to `0` to disable buffering
+and restore substream preference. See [eligibility and limits](shared-rust-media.md#motion-pre-roll).
+
 **Recovering native RTSP recordings**
 
 Upgrade Python and the helper together and apply the Alembic migration for

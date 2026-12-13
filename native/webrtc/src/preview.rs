@@ -4,6 +4,7 @@
 //! Encoder choices are private adapters below. Changing an encoder does not
 //! change the source, control protocol, or recording/motion consumers.
 
+use crate::packet::MAX_PACKET_BYTES;
 use crate::video_decoder::software_video_decoder;
 use ffmpeg::{
     ChannelLayout, Error, Rational, Rescale, codec, color, filter, format, frame, picture,
@@ -14,9 +15,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const VIDEO_CLOCK: Rational = Rational(1, 90_000);
-const AUDIO_CLOCK: Rational = Rational(1, 48_000);
-const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
-const MAX_AUDIO_PACKET_BYTES: usize = 4000;
+pub(crate) const AUDIO_CLOCK: Rational = Rational(1, 48_000);
+pub(crate) const MAX_AUDIO_PACKET_BYTES: usize = 4000;
 const MAX_DECODED_FRAMES: usize = 16;
 const MAX_OUTPUT_PACKETS: usize = 64;
 const MAX_PIXELS: i64 = 8192 * 8192;
@@ -162,7 +162,7 @@ impl VideoTranscoder {
             .map(|encoding| codec::Parameters::from(&encoding.encoder.encoder))
     }
 
-    pub fn push(&mut self, input: &ffmpeg::Packet) -> Result<Vec<EncodedVideo>> {
+    pub fn push(&mut self, input: ffmpeg::Packet) -> Result<Vec<EncodedVideo>> {
         let packet = packet_on_clock(input, self.source_clock, VIDEO_CLOCK)?;
         let dts = packet.dts().ok_or("preview_timestamp_invalid")?;
         if self.hls.is_some() && self.previous_dts.is_some_and(|previous| dts < previous) {
@@ -290,9 +290,7 @@ impl VideoTranscoder {
 
 impl VideoEncoding {
     fn new(shape: VideoShape, rate: Rational, hls: Option<&HlsVideoOptions>) -> Result<Self> {
-        let mut graph = filter::Graph::new();
-        // SAFETY: This private graph is not configured or shared yet.
-        unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
+        let mut graph = crate::filter_graph::single_threaded();
         let mut arguments = format!(
             "video_size={}x{}:pix_fmt={}:time_base=1/90000:pixel_aspect={}",
             shape.width,
@@ -566,7 +564,7 @@ impl AudioTranscoder {
         })
     }
 
-    pub fn push(&mut self, input: &ffmpeg::Packet) -> Result<Vec<EncodedAudio>> {
+    pub fn push(&mut self, input: ffmpeg::Packet) -> Result<Vec<EncodedAudio>> {
         let packet = packet_on_clock(input, self.source_clock, AUDIO_CLOCK)?;
         self.decoder
             .send_packet(&packet)
@@ -668,9 +666,7 @@ impl AudioTranscoder {
 
 impl AudioPreparation {
     fn new(shape: AudioShape) -> Result<Self> {
-        let mut graph = filter::Graph::new();
-        // SAFETY: This private graph is not configured or shared yet.
-        unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
+        let mut graph = crate::filter_graph::single_threaded();
         let arguments = format!(
             "time_base=1/48000:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
             shape.rate,
@@ -787,17 +783,16 @@ fn valid_clock(clock: Rational) -> Result<()> {
 }
 
 fn packet_on_clock(
-    input: &ffmpeg::Packet,
+    mut packet: ffmpeg::Packet,
     source: Rational,
     destination: Rational,
 ) -> Result<ffmpeg::Packet> {
-    if input.size() == 0 || input.size() > MAX_PACKET_BYTES {
+    if packet.size() == 0 || packet.size() > MAX_PACKET_BYTES {
         return Err("preview_packet_invalid");
     }
-    if input.pts().is_none() || input.dts().is_none() {
+    if packet.pts().is_none() || packet.dts().is_none() {
         return Err("preview_timestamp_invalid");
     }
-    let mut packet = input.clone();
     packet.rescale_ts(source, destination);
     Ok(packet)
 }
@@ -839,6 +834,7 @@ fn drained(error: Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::packet::annex_b_nals;
     use std::path::PathBuf;
 
     fn fixture() -> PathBuf {
@@ -972,7 +968,7 @@ mod tests {
 
             // Then: The SDP profile check accepts the real SPS, and decoded
             // pixels preserve the display aspect and original camera timestamps.
-            let nals = annex_nals(&encoded[0].data);
+            let nals: Vec<_> = annex_b_nals(&encoded[0].data).collect();
             let sps = nals.iter().find(|nal| nal[0] & 31 == 7).unwrap();
             let pps = nals.iter().find(|nal| nal[0] & 31 == 8).unwrap();
             let parameters = retina::codec::h264::parameters_from_sps_and_pps(
@@ -1008,13 +1004,13 @@ mod tests {
     #[test]
     fn reordered_h264_becomes_decodable_baseline_with_source_pts_and_periodic_idr() {
         // Given: A real two-second B-frame stream starts five seconds into the camera clock.
-        let (parameters, clock, mut input) = packets(ffmpeg::media::Type::Video);
+        let (parameters, clock, input) = packets(ffmpeg::media::Type::Video);
         let mut transcoder = VideoTranscoder::new(parameters, clock).unwrap();
         let mut output = Vec::new();
 
         // When: Native preview decodes and re-encodes every source packet.
-        for packet in &mut input {
-            offset(packet, clock, 5);
+        for mut packet in input {
+            offset(&mut packet, clock, 5);
             output.extend(transcoder.push(packet).unwrap());
         }
         output.extend(transcoder.finish().unwrap());
@@ -1034,7 +1030,7 @@ mod tests {
             [450_000, 540_000]
         );
         for key in keys {
-            let nals = annex_nals(&key.data);
+            let nals: Vec<_> = annex_b_nals(&key.data).collect();
             let sps = nals
                 .iter()
                 .find(|nal| nal.first().is_some_and(|byte| byte & 31 == 7))
@@ -1058,7 +1054,7 @@ mod tests {
     #[test]
     fn aac_becomes_stereo_opus_without_resetting_offset_or_encoder_lookahead() {
         // Given: AAC packets and video share a camera clock five seconds from zero.
-        let (parameters, clock, mut input) = packets(ffmpeg::media::Type::Audio);
+        let (parameters, clock, input) = packets(ffmpeg::media::Type::Audio);
         let mut transcoder = AudioTranscoder::new(parameters, clock).unwrap();
         let mut output = Vec::new();
         let parameters = codec::Parameters::from(&transcoder.encoder.encoder);
@@ -1066,8 +1062,8 @@ mod tests {
         let padding = unsafe { (*transcoder.encoder.encoder.as_ptr()).initial_padding };
 
         // When: Native preview uses decoded sample clocks and actual Opus packet PTS.
-        for packet in &mut input {
-            offset(packet, clock, 5);
+        for mut packet in input {
+            offset(&mut packet, clock, 5);
             output.extend(transcoder.push(packet).unwrap());
         }
 
@@ -1095,7 +1091,7 @@ mod tests {
 
             // When: One second of twenty-millisecond camera packets is transcoded.
             for index in 0..50 {
-                output.extend(transcoder.push(&g711_packet(40_000 + index * 160)).unwrap());
+                output.extend(transcoder.push(g711_packet(40_000 + index * 160)).unwrap());
             }
 
             // Then: Rate/channel conversion stays bounded and retains the source clock.
@@ -1127,7 +1123,7 @@ mod tests {
             packet.set_duration(320);
 
             // When: Successive RTP timestamps advance by only 12ms once, despite 40ms of PCM.
-            output.extend(preview.push(&packet).unwrap());
+            output.extend(preview.push(packet).unwrap());
             timestamp += if index == 20 { 96 } else { 320 };
         }
 
@@ -1165,7 +1161,7 @@ mod tests {
                 packet.set_pts(Some(timestamp));
                 packet.set_dts(Some(timestamp));
                 packet.set_duration(512);
-                output.extend(preview.push(&packet).unwrap());
+                output.extend(preview.push(packet).unwrap());
             }
 
             // Then: After each recovery the newest Opus packet falls within
@@ -1188,13 +1184,13 @@ mod tests {
             AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
         let mut before = Vec::new();
         for index in 0..10 {
-            before.extend(preview.push(&g711_packet(40_000 + index * 160)).unwrap());
+            before.extend(preview.push(g711_packet(40_000 + index * 160)).unwrap());
         }
 
         // When: The audio resumes five seconds later on the original camera clock.
         let mut after = Vec::new();
         for index in 0..10 {
-            after.extend(preview.push(&g711_packet(80_000 + index * 160)).unwrap());
+            after.extend(preview.push(g711_packet(80_000 + index * 160)).unwrap());
         }
 
         // Then: Opus drains one packet of encoder delay from the old interval.
@@ -1215,7 +1211,7 @@ mod tests {
         let parameters = codec::Parameters::from(&source.encoder.encoder);
         let mut source_packets = Vec::new();
         for index in 0..50 {
-            source_packets.extend(source.push(&g711_packet(40_000 + index * 160)).unwrap());
+            source_packets.extend(source.push(g711_packet(40_000 + index * 160)).unwrap());
         }
         let mut preview = AudioTranscoder::new(parameters, AUDIO_CLOCK).unwrap();
         let parameters = codec::Parameters::from(&preview.encoder.encoder);
@@ -1226,7 +1222,7 @@ mod tests {
             let mut packet = ffmpeg::Packet::copy(&source.data);
             packet.set_pts(Some(source.timestamp));
             packet.set_dts(Some(source.timestamp));
-            output.extend(preview.push(&packet).unwrap());
+            output.extend(preview.push(packet).unwrap());
         }
 
         // Then: The source offset remains and its output is actual decodable Opus.
@@ -1240,18 +1236,17 @@ mod tests {
         // Given: A valid mono camera has started a native preview audio decoder.
         let mut preview =
             AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
-        let first = g711_packet(40_000);
-        preview.push(&first).unwrap();
+        preview.push(g711_packet(40_000)).unwrap();
 
         // When: A camera repeats the last packet, omits PTS, or exceeds the packet bound.
-        let repeated = preview.push(&first).unwrap();
+        let repeated = preview.push(g711_packet(40_000)).unwrap();
         let mut missing = g711_packet(40_160);
         missing.set_pts(None);
-        let missing = preview.push(&missing).err();
+        let missing = preview.push(missing).err();
         let mut oversized = ffmpeg::Packet::copy(&vec![0; MAX_PACKET_BYTES + 1]);
         oversized.set_pts(Some(40_160));
         oversized.set_dts(Some(40_160));
-        let oversized = preview.push(&oversized).err();
+        let oversized = preview.push(oversized).err();
 
         // Then: A repeated timestamp emits no audio and malformed inputs retain their errors.
         assert!(repeated.is_empty());
@@ -1264,7 +1259,7 @@ mod tests {
         // Given: A preview has a configured eight-kilohertz mono PCM source.
         let mut preview =
             AudioTranscoder::new(g711_parameters(codec::Id::PCM_MULAW), Rational(1, 8000)).unwrap();
-        preview.push(&g711_packet(40_000)).unwrap();
+        preview.push(g711_packet(40_000)).unwrap();
         let mut changed = frame::Audio::new(
             format::Sample::I16(format::sample::Type::Packed),
             160,
@@ -1280,33 +1275,9 @@ mod tests {
         assert_eq!(result, Err("preview_parameters_changed"));
     }
 
-    fn annex_nals(bytes: &[u8]) -> Vec<&[u8]> {
-        let mut starts = Vec::new();
-        let mut index = 0;
-        while index + 3 <= bytes.len() {
-            let prefix = if bytes[index..].starts_with(&[0, 0, 0, 1]) {
-                4
-            } else if bytes[index..].starts_with(&[0, 0, 1]) {
-                3
-            } else {
-                index += 1;
-                continue;
-            };
-            starts.push((index, index + prefix));
-            index += prefix;
-        }
-        starts
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, start))| {
-                &bytes[start..starts.get(i + 1).map_or(bytes.len(), |next| next.0)]
-            })
-            .collect()
-    }
-
     fn normalize_annex_b(bytes: &[u8]) -> Vec<u8> {
         let mut output = Vec::new();
-        for nal in annex_nals(bytes) {
+        for nal in annex_b_nals(bytes) {
             output.extend_from_slice(&[0, 0, 0, 1]);
             output.extend_from_slice(nal);
         }

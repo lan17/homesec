@@ -3,12 +3,14 @@ mod camera_input;
 mod completion;
 mod decode;
 mod engine;
+mod filter_graph;
 mod hls_hardware;
 mod hls_worker;
 mod inspection;
 mod inspection_hardware;
 mod motion;
 mod motion_worker;
+mod packet;
 mod preview;
 mod protocol;
 mod recording;
@@ -52,6 +54,12 @@ fn main() {
     // Do not install tracing: SDP, candidates and camera command lines are private.
     str0m::crypto::from_feature_flags().install_process_default();
     let options = Options::parse();
+    if options.motion || options.shared {
+        // OpenCV's thread setting is process-wide. Configure it before starting
+        // workers so a 320x240 blur cannot fan out across every CPU per camera.
+        // A tuning failure must not prevent capture.
+        let _ = opencv::core::set_num_threads(1);
+    }
     let result = if options.inspect {
         inspection::run()
     } else if options.motion {

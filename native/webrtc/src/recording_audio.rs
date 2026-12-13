@@ -62,7 +62,7 @@ impl AudioConverter {
         let encoder = encoder
             .open_as(codec)
             .map_err(|_| "local_capability_unavailable")?;
-        let mut graph = filter::Graph::new();
+        let mut graph = crate::filter_graph::single_threaded();
         let arguments = format!(
             "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
             time_base.numerator(),

@@ -356,23 +356,25 @@ async def test_test_connection_camera_registered_probe_failure_returns_failed_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("recording", "prefer_main"), [({}, True), ({"pre_roll_s": 0.0}, False)])
 async def test_test_connection_camera_rtsp_success(
     monkeypatch: pytest.MonkeyPatch,
+    recording: dict[str, float],
+    prefer_main: bool,
 ) -> None:
     """Camera rtsp test should return probe diagnostics on successful preflight."""
 
     # Given: An RTSP backend with a successful startup-preflight result
+    preferences: list[bool] = []
+
     def _fake_validate_plugin(
         plugin_type: object,
         backend: str,
         config: object,
         **runtime_context: object,
-    ) -> object:
-        _ = (plugin_type, config, runtime_context)
+    ) -> RTSPSourceConfig:
         assert backend == "rtsp"
-        return RTSPSourceConfig(
-            rtsp_url="rtsp://example.local/stream", stream={"disable_hwaccel": True}
-        )
+        return RTSPSourceConfig.model_validate(config)
 
     class _FakeStartupPreflight:
         def __init__(
@@ -392,8 +394,10 @@ async def test_test_connection_camera_rtsp_success(
             primary_rtsp_url: str,
             detect_rtsp_url: str,
             shared_media: bool,
+            prefer_shared_main: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
+            preferences.append(prefer_shared_main)
             return SimpleNamespace(
                 diagnostics=SimpleNamespace(
                     session_mode="single_stream",
@@ -409,13 +413,22 @@ async def test_test_connection_camera_rtsp_success(
         "get_plugin_names",
         lambda plugin_type: ["rtsp"] if plugin_type == setup_service.PluginType.SOURCE else [],
     )
-    request = SetupTestConnectionRequest(type="camera", backend="rtsp", config={})
+    request = SetupTestConnectionRequest(
+        type="camera",
+        backend="rtsp",
+        config={
+            "rtsp_url": "rtsp://example.local/stream",
+            "stream": {"disable_hwaccel": True},
+            "recording": recording,
+        },
+    )
 
     # When: Running the setup test-connection service
     response = await setup_service.test_connection(request, _StubApp())
 
     # Then: The service reports RTSP probe success with diagnostic details
     assert response.success is True
+    assert preferences == [prefer_main]
     assert response.details is not None
     assert response.details["session_mode"] == "single_stream"
     assert response.details["selected_recording_profile"] == "copy_audio"
@@ -523,6 +536,7 @@ async def test_test_connection_camera_rtsp_timeout_returns_failure(
             primary_rtsp_url: str,
             detect_rtsp_url: str,
             shared_media: bool,
+            prefer_shared_main: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
             time.sleep(0.05)
@@ -588,6 +602,7 @@ async def test_test_connection_camera_rtsp_preflight_error_details(
             primary_rtsp_url: str,
             detect_rtsp_url: str,
             shared_media: bool,
+            prefer_shared_main: bool,
         ) -> object:
             _ = (camera_name, primary_rtsp_url, detect_rtsp_url)
             return PreflightError(

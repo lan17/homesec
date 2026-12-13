@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+MAX_PRE_ROLL_S = 5.0
+
 MP4_COPY_AUDIO_CODECS: frozenset[str] = frozenset(
     {
         "aac",

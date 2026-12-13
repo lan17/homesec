@@ -252,6 +252,13 @@ Implementation leads: [src/homesec/sources/rtsp/core.py](../src/homesec/sources/
 | Recording uses its configured keepalive sensitivity | S | — |
 | Ongoing motion rotates the clip | S | — |
 
+The [shared-main pre-roll change](../openspec/changes/shared-main-pre-roll/specs/capture-recording/spec.md)
+adds these checks on synthetic inputs.
+
+- [Native RTSP recording](../native/webrtc/tests/shared_runtime.rs) checks the first keyframe, embedded capture interval, continuous H.264 and AAC or AC-3 timestamps, live rotation, one camera connection and stalled startup.
+- [Reader limits](../tests/homesec/rtsp/test_shared_session_camera.py) checks default main-stream selection and the substream opt-out with recording and preview active.
+- [Preflight](../tests/homesec/test_rtsp_preflight.py) checks fallback after main-stream decode failure. [Motion events](../tests/homesec/rtsp/test_motion_input_runtime.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check new events, retries, older helpers and session changes.
+
 ### RTSP camera unavailability and reconnection
 
 Implementation leads: [src/homesec/sources/rtsp/core.py](../src/homesec/sources/rtsp/core.py).

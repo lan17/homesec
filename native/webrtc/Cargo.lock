@@ -1039,6 +1039,7 @@ dependencies = [
  "ffmpeg-next",
  "futures-util",
  "h264-reader",
+ "memchr",
  "mio",
  "opencv",
  "percent-encoding",

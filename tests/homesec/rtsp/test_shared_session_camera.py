@@ -45,11 +45,16 @@ def _run_process(args: list[str]) -> Iterator[None]:
 
 
 @pytest.mark.subprocess
-@pytest.mark.parametrize("separate_motion", [False, True], ids=["one-input", "main-and-substream"])
+@pytest.mark.parametrize(
+    ("with_substream", "disable_pre_roll"),
+    [(False, False), (True, False), (True, True)],
+    ids=["one-input", "shared-main-with-substream", "separate-motion"],
+)
 def test_shared_capture_and_preview_respect_camera_reader_limits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    separate_motion: bool,
+    with_substream: bool,
+    disable_pre_roll: bool,
     unused_tcp_port_factory: Callable[[], int],
     unused_udp_port_factory: Callable[[], int],
 ) -> None:
@@ -67,7 +72,7 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
     rtsp_port = unused_tcp_port_factory()
     api_port = unused_tcp_port_factory()
     media_port = unused_udp_port_factory()
-    names = ["main", "low"] if separate_motion else ["main"]
+    names = ["main", "low"] if with_substream else ["main"]
     camera_log = tmp_path / "mediamtx.log"
     server_config = tmp_path / "mediamtx.yml"
     server_config.write_text(
@@ -97,7 +102,7 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
             "detect_rtsp_url": f"{url}/{names[-1]}",
             "output_dir": str(recordings),
             "stream": {"disable_hwaccel": True},
-            "recording": {"max_recording_s": 3},
+            "recording": {"max_recording_s": 3, **({"pre_roll_s": 0} if disable_pre_roll else {})},
             "motion": {"pixel_threshold": 8, "min_changed_pct": 0.15, "blur_kernel": 0},
             "__runtime_preview__": {
                 "enabled": True,
@@ -181,7 +186,9 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
             _wait_for("recording on motion", lambda: any(recordings.glob("*.partial")), timeout=45)
             readers = camera_paths()
             assert set(readers) == set(names)
-            assert all(len(ids) == 1 for ids in readers.values())
+            assert len(readers["main"]) == 1
+            if with_substream:
+                assert len(readers["low"]) == (1 if disable_pre_roll else 0)
             log_offset = camera_log.stat().st_size
             status = source.ensure_preview_active()
             assert (
