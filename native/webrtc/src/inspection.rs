@@ -560,11 +560,18 @@ fn decode_media(
     let mut frames = 0;
     let mut audio_frames = 0;
     let mut audio_packets = 0;
+    // A live PLAY can begin between keyframes. Hardware decoders can reject
+    // dependent pictures before the first IDR, even for a compatible stream.
+    let mut wait_keyframe = backend != "software";
     for _ in 0..MAX_PACKETS {
         let Some(packet) = input.read()? else {
             break;
         };
         if packet.stream() == index {
+            if wait_keyframe && !packet.is_key() {
+                continue;
+            }
+            wait_keyframe = false;
             decoder
                 .send_packet(&packet)
                 .map_err(|_| "profile_validation_failed")?;

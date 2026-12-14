@@ -265,6 +265,13 @@ extends those checks to cameras that need clock correction or audio conversion.
 - [Native RTSP tests](../native/webrtc/tests/shared_runtime.rs) use backward and repeated H.264 and G.711 timestamps. They check the lead-in, decodable AAC, continuous playback into live video, rotation, preview-first startup, delayed keyframes, disconnects and RTSP teardown.
 - [Preflight](../tests/homesec/test_rtsp_preflight.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check clock selection across consumers, opt-out and older helpers. [MediaMTX](../tests/homesec/rtsp/test_shared_session_camera.py) checks one reader with G.711 conversion and concurrent preview.
 
+The [shared hardware motion change](../openspec/changes/shared-hardware-motion/specs/capture-recording/spec.md)
+adds checks for decoder selection and failure.
+
+- [Native shared recording](../native/webrtc/tests/shared_runtime.rs) checks five-second history, one RTSP PLAY, G.711 conversion and rotation. `missing_motion_device_preserves_pre_roll` forces software fallback. The opt-in `shared_hardware_motion_preserves_pre_roll` checks hardware selection after joining between keyframes and verifies the decoder producing frames. It uses synthetic video on macOS VideoToolbox and Linux VAAPI.
+- [Shared worker tests](../native/webrtc/src/shared_worker.rs) cover failed frame download, a silent decoder and recovery at the next keyframe. [MediaMTX](../tests/homesec/rtsp/test_shared_session_camera.py) checks one reader through a device failure, preview and recording.
+- [Source startup](../tests/homesec/rtsp/test_runtime.py) checks the selected motion URL and hardware opt-out. [Helper controls](../tests/homesec/rtsp/test_shared_media.py) check older helpers, fallback during a recording, reconnect and stale frame events.
+
 ### RTSP camera unavailability and reconnection
 
 Implementation leads: [src/homesec/sources/rtsp/core.py](../src/homesec/sources/rtsp/core.py).

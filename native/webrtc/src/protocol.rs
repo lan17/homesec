@@ -65,6 +65,29 @@ impl From<MotionObservation> for Observation {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionBackend {
+    #[default]
+    Software,
+    Vaapi,
+    Cuda,
+    Qsv,
+    Videotoolbox,
+}
+
+impl MotionBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Vaapi => "vaapi",
+            Self::Cuda => "cuda",
+            Self::Qsv => "qsv",
+            Self::Videotoolbox => "videotoolbox",
+        }
+    }
+}
+
 /// The same negotiated timing fields travel with each shared consumer.
 /// Missing fields preserve the original camera-clock protocol.
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -89,6 +112,9 @@ pub enum Operation {
     StartMotion {
         motion_id: Option<String>,
         rtsp_url: String,
+        #[serde(default)]
+        backend: MotionBackend,
+        device: Option<String>,
         #[serde(default)]
         pre_roll_s: f64,
         audio_mode: Option<RecordingAudioMode>,
@@ -200,6 +226,10 @@ pub struct Reply {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation: Option<Observation>,
     #[serde(skip_serializing_if = "Option::is_none")]

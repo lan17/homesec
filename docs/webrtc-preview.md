@@ -2,11 +2,11 @@
 
 WebRTC is the default backend for live camera viewing. Preview remains disabled
 until enabled in config. HomeSec supervises a `homesec-webrtc` Rust helper for
-each eligible RTSP source. On compatible CPU H.264 sources, native motion,
+each eligible RTSP source. On compatible H.264 sources, native motion,
 copied MP4 recording with optional AAC-LC or AC-3 audio, and preview share one pinned
 FFmpeg library RTSP input per selected URL. All preview viewers share that input.
 Rust copies compatible H.264 or transcodes it through pinned x264, and converts
-supported camera audio through pinned libopus. Hardware motion, unsupported or
+supported camera audio through pinned libopus. Unsupported or
 custom recording profiles, and push-to-talk retain their established paths.
 Python continues to own recording policy, supervision, and finalized clip delivery.
 The maintained [preview and talk contract](../openspec/specs/preview-talk/spec.md)
@@ -86,7 +86,7 @@ while motion or recording still needs it; RTSP source cleanup owns helper shutdo
 
 The default `stop_on_recording` policy yields preview to recording.
 With `allow_during_recording`, startup checks how many camera connections the
-selected streams and codecs need. For example, eligible software motion,
+selected streams and codecs need. For example, eligible motion decoding,
 copied H.264/AAC recording and WebRTC preview can all use one camera connection.
 With motion on a separate substream, preview can still reuse the main recording
 stream on a two-connection camera. HLS uses its own connection. A preview
@@ -207,7 +207,9 @@ observations rather than raw pixels in JSON and retains recording, reconnect,
 stall, and upload policy. Rust writes eligible compressed video/audio recordings
 through the linked MP4 muxer, without routing them through prepared motion pixels.
 
-Standalone motion uses the same native grayscale pipeline. When hardware fails
+Shared motion can decode on hardware or in software. A decoder failure
+preserves the shared input and writer while software waits for a keyframe.
+Standalone motion uses the same native grayscale pipeline. When its hardware fails
 before a usable frame, HomeSec first detaches that worker and retries once in
 software. Nonempty deprecated stream flags retain separate inputs.
 

@@ -37,7 +37,12 @@ from homesec.sources.rtsp.recording_profile import (
     RecordingTimestampMode,
     can_share_recording,
 )
-from homesec.sources.rtsp.rust_motion import _MotionReply, _MotionSettings
+from homesec.sources.rtsp.rust_motion import (
+    _HardwareBackend,
+    _MotionBackend,
+    _MotionReply,
+    _MotionSettings,
+)
 from homesec.sources.rtsp.utils import bounded_rtsp_timeout
 from homesec.sources.rtsp.webrtc_publisher import (
     _HelperClient,
@@ -83,6 +88,8 @@ class _SharedRequest(BaseModel):
     lease_expires_at: float | None = Field(default=None, gt=0)
     motion_config: _MotionSettings | None = None
     motion_id: str | None = Field(default=None, min_length=1, max_length=128)
+    backend: _HardwareBackend | None = None
+    device: str | None = Field(default=None, min_length=1, max_length=4096)
     pre_roll_s: float | None = Field(default=None, ge=0, le=MAX_PRE_ROLL_S)
     frame_queue_size: int | None = Field(default=None, ge=1)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
@@ -106,6 +113,10 @@ class _SharedRequest(BaseModel):
             raise ValueError("Native preview settings require an RTSP input")
         if self.command in ("start_motion", "start_recording") and not self.rtsp_url:
             raise ValueError("Media startup requires an input")
+        if self.backend is not None and self.command != "start_motion":
+            raise ValueError("Only motion startup can select a decoder")
+        if self.device is not None and self.backend is None:
+            raise ValueError("A motion device requires a hardware decoder")
         if self.pre_roll_s is not None and self.command != "start_motion":
             raise ValueError("Only motion startup can configure a pre-roll buffer")
         if self.use_pre_roll is not None and self.command != "start_recording":
@@ -149,6 +160,9 @@ class _SharedRequest(BaseModel):
 
 class _SharedReply(_HelperMessage):
     recording_id: str | None = None
+    motion_id: str | None = None
+    motion_hardware_decode: bool = False
+    motion_backend: _MotionBackend | None = None
     observation: MotionObservation | None = None
     frame_available: bool = False
     recording_active: bool | None = None
@@ -252,7 +266,11 @@ class SharedMediaSession:
             if self._closed or self._retiring:
                 return
             motion = self._motion
-        if motion is not None and not motion.stopped:
+        if (
+            motion is not None
+            and not motion.stopped
+            and message.motion_id in (None, motion.motion_id)
+        ):
             motion.callback(_MotionReply.model_validate(message.model_dump()))
 
     def _client(self) -> tuple[HelperClient[_SharedRequest, _SharedReply], _SharedReply]:

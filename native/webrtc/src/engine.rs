@@ -281,7 +281,7 @@ pub fn run(options: Options) -> Result<()> {
         &serde_json::json!({"event":"ready", "media_port":(!port_pending).then_some(candidate_addr.port()),
         "native_preview":true, "isolated_preview":true, "recording_clock_selection":true,
         "recording_completion_version":crate::completion::VERSION, "recording_pre_roll":true,
-        "wallclock_aac_pre_roll":true,
+        "wallclock_aac_pre_roll":true, "motion_hardware_decode":true,
         "capture_protocol_version":crate::protocol::CAPTURE_PROTOCOL_VERSION}),
     )?;
     let mut peers: HashMap<String, Peer> = HashMap::new();

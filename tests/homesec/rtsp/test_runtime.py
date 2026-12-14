@@ -30,7 +30,6 @@ from homesec.models.talk import (
 )
 from homesec.sources.rtsp.core import RTSPRunState, RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
-from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
@@ -336,42 +335,46 @@ def test_detect_stream_explicit_overrides_derived(tmp_path: Path) -> None:
     assert source._detect_stream_available
 
 
-def test_disable_hwaccel_skips_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Disabling hwaccel should skip detection and force software decode."""
-
-    # Given: hardware accel disabled
-    def _boom(_: str) -> HardwareAccelConfig:
-        raise AssertionError("HardwareAccelDetector.detect should not run")
-
-    monkeypatch.setattr("homesec.sources.rtsp.core.HardwareAccelDetector.detect", _boom)
-    config = _make_config(tmp_path, stream={"disable_hwaccel": True})
-
-    # When: initializing the source
-    source = RTSPSource(config, camera_name="cam")
-
-    # Then: software decode is forced
-    assert source.hwaccel_config.hwaccel is None
-    assert not source.hwaccel_config.is_available
-
-
-def test_hwaccel_detection_used_when_enabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("main_codec", "pre_roll_s", "disable_hwaccel", "expected"),
+    [
+        ("h264", 5, False, "main"),
+        ("hevc", 5, False, "low"),
+        ("h264", 0, False, "low"),
+        ("h264", 5, True, None),
+    ],
+)
+def test_hardware_detection_checks_only_selected_motion_input(
+    tmp_path: Path, main_codec: str, pre_roll_s: int, disable_hwaccel: bool, expected: str | None
 ) -> None:
-    """Hardware accel detection should run when not disabled."""
-
-    # Given: a detector that returns a CUDA config
-    def _detect(_: str, *, helper_path: str = "homesec-webrtc") -> HardwareAccelConfig:
-        return HardwareAccelConfig(hwaccel="cuda")
-
-    monkeypatch.setattr("homesec.sources.rtsp.core.HardwareAccelDetector.detect", _detect)
-    config = _make_config(tmp_path, stream={"disable_hwaccel": False})
-
-    # When: initializing the source
+    # Given: Main and motion inputs with different resolutions and potentially different codecs.
+    helper = inspection_helper(
+        tmp_path,
+        behavior=(
+            "if command == 'inspect_metadata':\n"
+            "    main = request['rtsp_url'].endswith('/main')\n"
+            f"    inspection = dict(kind='metadata',video_codec={main_codec!r} if main else 'h264',"
+            "audio_codec='aac',width=1920 if main else 320,height=1080 if main else 180,"
+            "fps=15.0,fps_raw='15/1')"
+        ),
+    )
+    config = _make_config(
+        tmp_path,
+        rtsp_url="rtsp://camera/main",
+        detect_rtsp_url="rtsp://camera/low",
+        stream={"disable_hwaccel": disable_hwaccel},
+        recording={"pre_roll_s": pre_roll_s},
+        __runtime_preview__={"enabled": False, "config": {"helper_path": str(helper)}},
+    )
     source = RTSPSource(config, camera_name="cam")
 
-    # Then: hwaccel config is applied
-    assert source.hwaccel_config.hwaccel == "cuda"
-    assert source.hwaccel_config.is_available
+    # When: The source selects the motion profile and checks hardware support.
+    source._run_startup_preflight()
+
+    # Then: Only the negotiated input is probed and opt-out avoids all hardware probes.
+    probes = [req for req in inspection_requests(tmp_path) if req["command"] == "inspect_decode"]
+    assert [r["rtsp_url"] for r in probes] == ([f"rtsp://camera/{expected}"] if expected else [])
+    assert source.hwaccel_config.hwaccel == (probes[0]["backend"] if probes else None)
 
 
 def test_runtime_preview_publisher_receives_hwaccel_config(
@@ -379,7 +382,7 @@ def test_runtime_preview_publisher_receives_hwaccel_config(
 ) -> None:
     """Preview runtime wiring should pass detected hwaccel config into the publisher."""
 
-    # Given: a detected CUDA backend and a runtime preview-enabled source config
+    # Given: A hardware-capable inspection helper and an HLS preview configuration.
     captured_kwargs: dict[str, object] = {}
 
     class CapturingLivePublisher(FakeLivePublisher):
@@ -387,10 +390,9 @@ def test_runtime_preview_publisher_receives_hwaccel_config(
             super().__init__()
             captured_kwargs.update(kwargs)
 
-    def _detect(_: str, *, helper_path: str = "homesec-webrtc") -> HardwareAccelConfig:
-        return HardwareAccelConfig(hwaccel="cuda")
-
-    monkeypatch.setattr("homesec.sources.rtsp.core.HardwareAccelDetector.detect", _detect)
+    helper = inspection_helper(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    (tmp_path / "homesec-webrtc").symlink_to(helper)
     monkeypatch.setattr("homesec.sources.rtsp.core.HLSLivePublisher", CapturingLivePublisher)
     config = _make_config(
         tmp_path,
@@ -402,12 +404,14 @@ def test_runtime_preview_publisher_receives_hwaccel_config(
         },
     )
 
-    # When: initializing the source
+    # When: initializing the source and selecting the motion decoder
     source = RTSPSource(config, camera_name="cam")
+    source._run_startup_preflight()
 
     # Then: the live publisher receives the detected hwaccel config
     assert isinstance(source._live_publisher, CapturingLivePublisher)
-    assert captured_kwargs["hwaccel_config"] == HardwareAccelConfig(hwaccel="cuda")
+    assert source.hwaccel_config.is_available
+    assert captured_kwargs["hwaccel_config"] == source.hwaccel_config
     assert captured_kwargs["recording_policy"] == "allow_during_recording"
 
 
@@ -534,7 +538,7 @@ def test_source_requires_capture_protocol_before_camera_or_hardware_probes(
         with pytest.raises(RuntimeError, match="capture_protocol_mismatch.*make dev-setup"):
             source._run_startup_preflight()
 
-        # Then: Neither eager hardware detection nor startup sent an RTSP address to the helper.
+        # Then: Neither hardware detection nor startup sent an RTSP address to the helper.
         calls = inspection_requests(tmp_path, include_handshake=True)
         assert any(call.get("report_capture_protocol") for call in calls)
         assert all(call["command"] in {"inspect_capabilities", "stop"} for call in calls)

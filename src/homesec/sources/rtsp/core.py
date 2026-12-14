@@ -53,7 +53,7 @@ from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.clock import Clock, SystemClock
 from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscovery, ProbeStreamInfo
 from homesec.sources.rtsp.frame_pipeline import FramePipeline
-from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
+from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.helper_client import HelperError
 from homesec.sources.rtsp.inspection import (
     InspectionFailure,
@@ -507,6 +507,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             rtsp_io_timeout_s=self.rtsp_io_timeout_s,
             helper_path=self._inspection_helper_path,
             stop_event=self._stop_event,
+            probe_hardware=not config.stream.disable_hwaccel,
         )
         self._recovery_inspection_lock = Lock()
         self._recovery_inspection: InspectionGroup | None = None
@@ -529,16 +530,10 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
                     audio_codec=preview_hls_config.audio_codec,
                 )
 
-        if config.stream.disable_hwaccel:
-            logger.info("Hardware acceleration manually disabled")
-            self.hwaccel_config = HardwareAccelConfig(hwaccel=None)
-            self._hwaccel_failed = True
-        else:
-            logger.info("Testing hardware acceleration with camera stream...")
-            self.hwaccel_config = HardwareAccelDetector.detect(
-                self.detect_rtsp_url, helper_path=self._inspection_helper_path
-            )
-            self._hwaccel_failed = not self.hwaccel_config.is_available
+        # Motion and HLS share this selection. Populate it once during startup,
+        # after discovery chooses the actual motion input and before either starts.
+        self.hwaccel_config = HardwareAccelConfig(hwaccel=None)
+        self._hwaccel_failed = False
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -578,12 +573,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             if config.runtime_preview.enabled:
                 native_preview_config = config.runtime_preview.config
         self._shared_media: SharedMediaSession | None = None
-        if (
-            self._owns_frame_pipeline
-            and recorder is None
-            and config.stream.allows_shared_input
-            and not (self.hwaccel_config.is_available and not self._hwaccel_failed)
-        ):
+        if self._owns_frame_pipeline and recorder is None and config.stream.allows_shared_input:
             resolved_helper = shutil.which(helper_path)
             if resolved_helper is not None:
                 self._shared_media = SharedMediaSession(
@@ -621,7 +611,7 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
                 frame_queue_size=self.frame_queue_size,
                 rtsp_connect_timeout_s=bounded_rtsp_timeout(self.rtsp_connect_timeout_s),
                 rtsp_io_timeout_s=bounded_rtsp_timeout(self.rtsp_io_timeout_s),
-                hwaccel_active=self.hwaccel_config.is_available and not self._hwaccel_failed,
+                hwaccel_active=not config.stream.disable_hwaccel,
                 hwaccel_config=self.hwaccel_config,
                 on_hwaccel_failure=self._note_hwaccel_failure,
                 helper_path=helper_path,
@@ -1011,6 +1001,9 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
 
     def _apply_preflight_outcome(self, outcome: CameraPreflightOutcome) -> None:
         self._motion_rtsp_url = outcome.motion_profile.input_url
+        if outcome.motion_hardware is not None:
+            self.hwaccel_config.hwaccel_device = outcome.motion_hardware.hwaccel_device
+            self.hwaccel_config.hwaccel = outcome.motion_hardware.hwaccel
 
         if isinstance(self._live_publisher, RustWebRTCLivePublisher):
             self._live_publisher.set_audio_available(
@@ -1396,8 +1389,8 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
             "stop_delay": self.motion_stop_delay,
             "max_recording_s": self.max_recording_s,
             "detect_fallback_attempts": self.detect_fallback_attempts,
-            "hwaccel": self.hwaccel_config.hwaccel,
-            "hwaccel_device": self.hwaccel_config.hwaccel_device,
+            "hwaccel": None if self._hwaccel_failed else self.hwaccel_config.hwaccel,
+            "hwaccel_device": None if self._hwaccel_failed else self.hwaccel_config.hwaccel_device,
         }
 
     def _event_extra(self, event_type: str, **fields: object) -> dict[str, object]:
@@ -1582,6 +1575,11 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
         logger.info("Started recording: %s (PID: %s)", output_file, proc.pid)
         if log_fields:
             logger.debug("Recording logs: %s", stderr_log)
+        recording_url = (
+            self._preflight_outcome.recording_profile.input_url
+            if self._preflight_outcome is not None
+            else self.rtsp_url
+        )
         logger.info(
             "Recording started",
             extra=self._event_extra(
@@ -1589,8 +1587,12 @@ class RTSPSource(ThreadedClipSource, RecordingSource):
                 recording_id=output_file.name,
                 recording_path=str(output_file),
                 pid=proc.pid,
-                detect_stream_source=getattr(self, "_detect_rtsp_url_source", None),
-                detect_stream_is_same=(self.detect_rtsp_url == self.rtsp_url),
+                detect_stream_source=(
+                    self._detect_rtsp_url_source
+                    if self._motion_rtsp_url == self.detect_rtsp_url
+                    else "recording_stream"
+                ),
+                detect_stream_is_same=self._motion_rtsp_url == recording_url,
                 **log_fields,
             ),
         )

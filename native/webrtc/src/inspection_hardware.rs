@@ -3,6 +3,8 @@
 //! No installed executable contributes evidence. Device creation is camera-free;
 //! only decoded hardware frames establish that a camera worked on that backend.
 
+use crate::decode::GrayDecoder;
+use crate::protocol::MotionBackend;
 use crate::video_decoder::software_video_decoder;
 use std::{
     ffi::{CStr, CString},
@@ -300,6 +302,18 @@ pub fn open_video_decoder(
         .open_as(decoder)
         .and_then(|decoder| decoder.video())
         .map_err(|_| "inspection_decode_failed")
+}
+
+pub fn open_motion_decoder(
+    parameters: &codec::Parameters,
+    backend: MotionBackend,
+    device: Option<&str>,
+) -> Result<GrayDecoder, &'static str> {
+    let decoder = open_video_decoder(parameters, backend.name(), device)?;
+    Ok(GrayDecoder::from_decoder(
+        decoder,
+        backend != MotionBackend::Software,
+    ))
 }
 
 pub fn decoded_frame_backend(frame: &Video, backend: &str) -> bool {

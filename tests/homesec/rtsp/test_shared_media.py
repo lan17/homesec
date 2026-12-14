@@ -23,6 +23,7 @@ from homesec.recordings import RecordingRoots
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
 from homesec.sources.rtsp.discovery import ProbeStreamInfo
+from homesec.sources.rtsp.hardware import HardwareAccelConfig
 from homesec.sources.rtsp.helper_client import HelperClient, HelperError
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
@@ -74,6 +75,7 @@ def emit(value):
 
 emit({'event': 'ready', 'video_port': 20001, 'audio_port': 20003, 'media_port': 8189,
       'recording_clock_selection': mode != 'legacy_clock',
+      **({} if mode == 'legacy_motion' else {'motion_hardware_decode': True}),
       **({} if mode == 'legacy_pre_roll' else {'recording_pre_roll': True}),
       **({} if mode == 'legacy_shared_recording' else {'wallclock_aac_pre_roll': True}),
       'recording_completion_version': None if mode == 'legacy_completion' else 1,
@@ -95,11 +97,22 @@ for line in sys.stdin:
         else:
             motion_id = request.get('motion_id')
             motion_reads = 0
-            emit({'event': 'frame'})
+            if mode == 'refuse_backend' and 'backend' in request:
+                reply.update(ok=False, error_code='motion_hardware_decoder_unavailable')
+            elif mode == 'software_recovery':
+                emit({'event': 'frame', 'motion_id': motion_id, 'motion_backend': 'software'})
+            elif mode == 'accelerated':
+                emit({'event': 'frame', 'motion_id': 'old', 'motion_backend': 'software'})
+                emit({'event': 'frame', 'motion_id': motion_id, 'motion_backend': 'vaapi'})
+            else:
+                emit({'event': 'frame'})
     elif command in ('read_motion', 'discard_frame') and mode == 'delayed_first_frame' and motion_reads == 0:
         motion_reads += 1
         time.sleep(request['wait_timeout_s'])
         reply['frame_available'] = False
+    elif command == 'read_motion' and mode == 'between_keyframes' and motion_reads == 1:
+        motion_reads += 1
+        reply.update(frame_available=False, motion_backend='software')
     elif command == 'read_motion':
         if motion_id is None or request.get('motion_id') != motion_id:
             reply.update(ok=False, error_code='motion_generation_mismatch')
@@ -717,6 +730,71 @@ def test_unconfirmed_native_preview_detach_never_starts_fallback_or_kills_record
     finally:
         publisher.shutdown()
         session.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "backends"),
+    [
+        ("accelerated", ["vaapi", "vaapi"]),
+        ("legacy_motion", [None, None]),
+        ("software_recovery", ["vaapi", None]),
+        ("between_keyframes", ["vaapi", None]),
+        ("refuse_backend", ["vaapi", None, None]),
+    ],
+)
+def test_shared_hardware_motion_keeps_history_across_decoder_selection(
+    tmp_path: Path, mode: str, backends: list[str | None]
+) -> None:
+    # Given: A shared camera with hardware enabled and a five-second recording buffer.
+    helper = helper_script(tmp_path, mode)
+    session = SharedMediaSession(helper_path=str(helper), preview_config=None)
+    recording = recorder(session, helper)
+    session.configure_pre_roll(profile(), 5)
+    failures: list[bool] = []
+    source = build_motion_input(
+        pixel_threshold=47,
+        min_changed_pct=30.0,
+        blur_kernel=7,
+        recording_sensitivity_factor=2.0,
+        frame_queue_size=3,
+        rtsp_connect_timeout_s=2.0,
+        rtsp_io_timeout_s=3.0,
+        hwaccel_active=True,
+        hwaccel_config=HardwareAccelConfig("vaapi", "/dev/dri/renderD128"),
+        on_hwaccel_failure=lambda: failures.append(True),
+        helper_path=str(helper),
+        on_frame=lambda: None,
+        helper_factory=session.motion_client,
+    )
+    try:
+        # When: Motion starts, triggers a clip, and reconnects during recording.
+        source.start(profile().input_url)
+        assert source.read_motion(0.2, 20.0) is not None
+        first = recording.start(tmp_path / "event.mp4", tmp_path / "event.log", use_pre_roll=True)
+        assert first is not None
+        assert source.read_motion(0.2, 20.0) is not None
+        source.start(profile().input_url)
+        assert source.discard_frame(0.2)
+        assert recording.stop(first, None)
+    finally:
+        source.stop()
+        session.shutdown()
+
+    # Then: The same helper owns the writer. Only a current decoder failure disables hardware.
+    trace = requests(helper)
+    assert len({r["pid"] for r in trace}) == 1
+    calls = [r["request"] for r in trace]
+    starts = [call for call in calls if call["command"] == "start_motion"]
+    assert [call.get("backend") for call in starts] == backends
+    assert all(call.get("pre_roll_s") == 5 for call in starts)
+    assert all(
+        call.get("device") == ("/dev/dri/renderD128" if call.get("backend") else None)
+        for call in starts
+    )
+    assert [call["use_pre_roll"] for call in calls if call["command"] == "start_recording"] == [
+        True
+    ]
+    assert failures == ([] if mode == "accelerated" else [True])
 
 
 @pytest.mark.parametrize("audio_mode", ["copy", "none"])

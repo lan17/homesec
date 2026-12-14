@@ -58,9 +58,9 @@ The following observations bound the baseline. They identify current defects, do
 Eligible RTSP cameras use one main stream for motion and recording and keep
 five seconds of compressed history in memory by default. The first clip can
 start earlier to include a keyframe. Rotation still counts live time. Main-stream
-motion can cost more CPU. For hardware-accelerated cameras, set
-`stream.disable_hwaccel: true` in that camera's `source.config` to allow shared
-software motion. H.264 cameras can share wall-clock timestamps and G.711 to AAC
+motion can cost more CPU. Hardware and software decoders can both use the
+shared input. Set `stream.disable_hwaccel: true` only to force software decoding.
+H.264 cameras can share wall-clock timestamps and G.711 to AAC
 conversion when Python and the helper both support it.
 Set `recording.pre_roll_s` to `0` to disable buffering
 and restore substream preference. See [eligibility and limits](shared-rust-media.md#motion-pre-roll).
@@ -103,7 +103,7 @@ for operator review. File loss or replacement may require manual recovery.
 - **Repeat suppression is not durable processing replay.** The local-folder source accepts an ID before callback completion, and the source boundary contains callback failures. It does not guarantee retry of failed processing or exactly-once delivery. Manifest-based restart suppression is source-supported without a focused restart test identified. The `*.mp4` glob follows platform case rules; uppercase `.MP4` is excluded where matching is case-sensitive, unlike FTP's case-insensitive extension allowlist. Focused uppercase local-ingestion coverage was not identified. See the [local-folder source](../src/homesec/sources/local_folder.py).
 - **Publication conditions do not prove universal media integrity.** Native finalization requires a complete MP4 trailer and successful publication. Playability also depends on media and decoder compatibility. The baseline does not promise universal codec/hardware compatibility or gapless rotation. Failed native recordings can leave excluded `.partial` files; this does not mean every finalization failure produces a scanned MP4. See the [shared-media guide](shared-rust-media.md).
 - **Deprecated `stream.ffmpeg_flags` preserve separate media inputs.** HomeSec ignores individual flags and uses the same native workers for separate inputs.
-- **Runtime qualification depends on the profile and device.** Startup inspection tries MP4 copy, AAC conversion, and silent recording. Separate native recording covers profiles ineligible for shared media. Hardware motion makes one software retry after an early hardware failure and remembers the result for the source. A worker whose shutdown cannot be confirmed keeps ownership and blocks replacement. See the [inspection evidence matrix](shared-rust-media.md#inspection-compatibility-evidence) for tested codecs and remaining physical-device qualification.
+- **Runtime qualification depends on the profile and device.** Startup inspection tries MP4 copy, AAC conversion, and silent recording. Separate native recording covers profiles ineligible for shared media. Shared motion switches to software on decoder failure and retains the recording buffer. Standalone motion retries in software on early failure. A worker whose shutdown cannot be confirmed keeps ownership and blocks replacement. See the [inspection evidence matrix](shared-rust-media.md#inspection-compatibility-evidence) for tested codecs and remaining physical-device qualification.
 
 ### Storage retention
 

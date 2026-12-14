@@ -5,18 +5,19 @@ mod pre_roll;
 use self::pre_roll::{History, Replay};
 use crate::camera_input::{
     CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, MediaReadEnd, Metadata,
-    PREVIEW_STARTUP_TIMEOUT,
+    PREVIEW_STARTUP_TIMEOUT, TrackInfo,
 };
 use crate::completion::{Completion, Identity};
 use crate::decode::{GrayDecoder, GrayFrame};
+use crate::inspection_hardware;
 use crate::motion::MotionDetector;
 use crate::packet::{MAX_PACKET_BYTES, take_length_prefixed, trimmed_annex_b_nals};
 use crate::preview::{
     AUDIO_CLOCK, AudioTranscoder, MAX_AUDIO_PACKET_BYTES, VIDEO_CLOCK, VideoTranscoder,
 };
 use crate::protocol::{
-    CaptureTiming, Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode,
-    RecordingTimestampMode, Reply, Request,
+    CaptureTiming, MotionBackend, Operation, PreviewSettings, PreviewVideoCodec,
+    RecordingAudioMode, RecordingTimestampMode, Reply, Request,
 };
 use crate::recording::{
     DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration,
@@ -33,6 +34,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+// Allow frame reordering and the 10 fps preparation filter to fill. Start
+// counting only at a keyframe and only check while video packets keep arriving.
+const HARDWARE_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 const PACKETS: usize = 16;
 const MAX_STREAMS: usize = 2;
 pub(crate) const RETIREMENT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -194,6 +198,8 @@ struct RetiringInput {
 struct Frames {
     ready: VecDeque<GrayFrame>,
     received: u64,
+    backend: MotionBackend,
+    waiting_for_software: bool,
 }
 struct Motion {
     motion_id: Option<String>,
@@ -525,6 +531,8 @@ impl SharedRuntime {
             Operation::StartMotion {
                 motion_id,
                 rtsp_url,
+                backend,
+                device,
                 pre_roll_s,
                 audio_mode,
                 timing,
@@ -574,9 +582,11 @@ impl SharedRuntime {
                         let outcome = (|| {
                             let metadata =
                                 wait_metadata(&hub, &thread_stop, &thread_failure, readiness)?;
-                            let mut decoder =
-                                GrayDecoder::from_parameters(metadata.video.parameters)?;
-                            let mut wait_keyframe = true;
+                            let mut decoder = SharedMotionDecoder::new(
+                                metadata.video,
+                                backend,
+                                device.as_deref(),
+                            )?;
                             while !thread_stop.load(Ordering::Acquire) {
                                 // Gaussian blur and motion comparisons can be
                                 // expensive for accepted operator settings. Run
@@ -601,26 +611,29 @@ impl SharedRuntime {
                                 if packet.track != Track::Video {
                                     continue;
                                 }
-                                if wait_keyframe && !packet.packet.is_key() {
-                                    continue;
+                                let previous = decoder.backend;
+                                decoder.push(packet.packet, |backend, frame| {
+                                    if publish_prepared_frame(
+                                        &thread_frames,
+                                        frame_queue_size,
+                                        backend,
+                                        frame,
+                                    )
+                                    .is_err()
+                                    {
+                                        fail(&thread_failure, "motion_worker_failed");
+                                    }
+                                    let _ = waker.wake();
+                                })?;
+                                if previous != decoder.backend {
+                                    // A failure between keyframes may leave the queue empty
+                                    // for longer than a normal frame read. Report the switch
+                                    // without publishing a synthetic frame or heartbeat.
+                                    let mut frames =
+                                        thread_frames.lock().map_err(|_| "motion_worker_failed")?;
+                                    frames.waiting_for_software =
+                                        frames.backend != MotionBackend::Software;
                                 }
-                                wait_keyframe = false;
-                                decoder.push_shared_packet(
-                                    packet.packet,
-                                    metadata.video.time_base,
-                                    |frame| {
-                                        if publish_prepared_frame(
-                                            &thread_frames,
-                                            frame_queue_size,
-                                            frame,
-                                        )
-                                        .is_err()
-                                        {
-                                            fail(&thread_failure, "motion_worker_failed");
-                                        }
-                                        let _ = waker.wake();
-                                    },
-                                )?;
                             }
                             Ok(())
                         })();
@@ -822,6 +835,8 @@ impl SharedRuntime {
             motion.notified = frames.received;
             self.replies.push(Reply {
                 event: Some("frame"),
+                motion_id: motion.motion_id.clone(),
+                motion_backend: Some(frames.backend.name()),
                 ..Reply::default()
             });
         }
@@ -870,6 +885,13 @@ impl SharedRuntime {
             } else if Instant::now() >= read.deadline {
                 let mut reply = Reply::success(read.id);
                 reply.frame_available = Some(false);
+                if motion
+                    .frames
+                    .lock()
+                    .is_ok_and(|frames| frames.waiting_for_software)
+                {
+                    reply.motion_backend = Some(MotionBackend::Software.name());
+                }
                 self.replies.push(reply);
                 return;
             }
@@ -1323,11 +1345,96 @@ fn operation_motion_id(operation: &Operation) -> Option<&str> {
         _ => None,
     }
 }
-fn publish_prepared_frame(frames: &Mutex<Frames>, capacity: usize, frame: GrayFrame) -> Result<()> {
+
+/// Own only the motion decoder. Replacing it never detaches the motion
+/// subscription, resets compressed history or touches a live recording.
+struct SharedMotionDecoder {
+    video: TrackInfo,
+    decoder: GrayDecoder,
+    backend: MotionBackend,
+    // None until a keyframe, then the time of that packet or the last output.
+    progress: Option<Instant>,
+}
+
+impl SharedMotionDecoder {
+    fn new(video: TrackInfo, backend: MotionBackend, device: Option<&str>) -> Result<Self> {
+        if backend != MotionBackend::Software
+            && let Ok(decoder) =
+                inspection_hardware::open_motion_decoder(&video.parameters, backend, device)
+        {
+            return Ok(Self {
+                video,
+                decoder,
+                backend,
+                progress: None,
+            });
+        }
+        Ok(Self {
+            decoder: GrayDecoder::from_parameters(video.parameters.clone())?,
+            video,
+            backend: MotionBackend::Software,
+            progress: None,
+        })
+    }
+
+    fn push(
+        &mut self,
+        packet: Arc<ffmpeg::Packet>,
+        mut emit: impl FnMut(MotionBackend, GrayFrame),
+    ) -> Result<()> {
+        if self.progress.is_none() && !packet.is_key() {
+            return Ok(());
+        }
+        let progress = self.progress.get_or_insert_with(Instant::now);
+        let backend = self.backend;
+        let retry =
+            (backend != MotionBackend::Software && packet.is_key()).then(|| Arc::clone(&packet));
+        let mut emitted = false;
+        let result = self
+            .decoder
+            .push_shared_packet(packet, self.video.time_base, |frame| {
+                emitted = true;
+                emit(backend, frame);
+            });
+        if backend == MotionBackend::Software {
+            return result;
+        }
+        if emitted {
+            *progress = Instant::now();
+        }
+        if result.is_ok() && progress.elapsed() < HARDWARE_FRAME_TIMEOUT {
+            return Ok(());
+        }
+
+        // Hardware can accept the device but fail on the camera's actual
+        // stream. Retry a failed IDR once if it produced no frames. Otherwise
+        // wait for the next IDR rather than decoding dependent pictures.
+        self.decoder = GrayDecoder::from_parameters(self.video.parameters.clone())?;
+        self.backend = MotionBackend::Software;
+        self.progress = None;
+        if let Some(keyframe) = retry.filter(|_| !emitted) {
+            self.progress = Some(Instant::now());
+            self.decoder
+                .push_shared_packet(keyframe, self.video.time_base, |frame| {
+                    emit(MotionBackend::Software, frame);
+                })?;
+        }
+        Ok(())
+    }
+}
+
+fn publish_prepared_frame(
+    frames: &Mutex<Frames>,
+    capacity: usize,
+    backend: MotionBackend,
+    frame: GrayFrame,
+) -> Result<()> {
     let mut frames = frames.lock().map_err(|_| "motion_worker_failed")?;
     if frames.ready.len() == capacity {
         frames.ready.pop_front();
     }
+    frames.backend = backend;
+    frames.waiting_for_software = false;
     frames.ready.push_back(frame);
     frames.received = frames.received.saturating_add(1);
     Ok(())
@@ -2543,6 +2650,134 @@ mod tests {
         }
     }
 
+    fn motion_with_failed_transfer() -> (SharedMotionDecoder, Vec<Arc<ffmpeg::Packet>>) {
+        // Feed a real software frame into the hardware download boundary. Its
+        // missing hardware context deterministically fails on the first output,
+        // even on hosts with working acceleration.
+        ffmpeg::init().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/recording/h264-aac-bframes.mp4");
+        let mut input = ffmpeg::format::input(&fixture).unwrap();
+        let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let video = TrackInfo {
+            parameters: stream.parameters().clone(),
+            time_base: stream.time_base(),
+        };
+        let decoder =
+            inspection_hardware::open_video_decoder(&video.parameters, "software", None).unwrap();
+        let index = stream.index();
+        let packets = input
+            .packets()
+            .filter(|(stream, _)| stream.index() == index)
+            .map(|(_, packet)| Arc::new(packet))
+            .collect();
+        (
+            SharedMotionDecoder {
+                video,
+                decoder: GrayDecoder::from_decoder(decoder, true),
+                backend: MotionBackend::Vaapi,
+                progress: None,
+            },
+            packets,
+        )
+    }
+
+    #[test]
+    fn hardware_transfer_failure_resumes_at_the_next_keyframe_on_the_same_input() {
+        // Given: Frame reordering delays the first failed download until after the IDR.
+        let (mut decoder, packets) = motion_with_failed_transfer();
+        let mut keyframes = 0;
+        let mut outputs = Vec::new();
+
+        // When: The motion consumer processes both groups from the recorder's packets.
+        for packet in packets {
+            keyframes += usize::from(packet.is_key());
+            let clock = (packet.dts(), packet.pts());
+            decoder
+                .push(Arc::clone(&packet), |backend, _| {
+                    outputs.push((keyframes, backend.name()));
+                })
+                .unwrap();
+            assert_eq!(clock, (packet.dts(), packet.pts()));
+        }
+
+        // Then: Only the second group yields frames and every frame reports software.
+        assert!(!outputs.is_empty());
+        assert!(outputs.iter().all(|output| *output == (2, "software")));
+    }
+
+    #[test]
+    fn silent_hardware_retries_the_arriving_keyframe_before_waiting_for_another() {
+        // Given: Hardware accepts packets but has produced no frame within its budget.
+        let (mut decoder, packets) = motion_with_failed_transfer();
+        decoder.progress = Some(Instant::now() - HARDWARE_FRAME_TIMEOUT);
+        let mut outputs = Vec::new();
+
+        // When: One keyframe arrives and the delayed decoder accepts it without output.
+        for (index, packet) in packets.into_iter().enumerate() {
+            if index > 0 && packet.is_key() {
+                break;
+            }
+            decoder
+                .push(packet, |backend, _| outputs.push(backend.name()))
+                .unwrap();
+        }
+
+        // Then: Software reuses that keyframe without waiting for the next group.
+        assert!(!outputs.is_empty());
+        assert!(outputs.iter().all(|backend| *backend == "software"));
+    }
+
+    #[test]
+    fn software_resync_reports_a_pending_keyframe_without_inventing_a_frame() {
+        // Given: A running consumer has drained its last hardware frame.
+        let (_poll, mut runtime) = runtime();
+        let (frames, _) = test_motion(&mut runtime, None, None);
+        publish_prepared_frame(&frames, 2, MotionBackend::Vaapi, gray(0)).unwrap();
+        assert!(
+            read_motion(&mut runtime, "initial", 0.1)
+                .frame_available
+                .unwrap()
+        );
+
+        // When: A read expires while the replacement decoder waits for a keyframe.
+        frames.lock().unwrap().waiting_for_software = true;
+        let pending = read_motion(&mut runtime, "pending", 0.1);
+
+        // Then: The source can wait for software without advancing the detector baseline.
+        assert_eq!(pending.motion_backend, Some("software"));
+        assert_eq!(pending.frame_available, Some(false));
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(255)).unwrap();
+        let resumed = read_motion(&mut runtime, "resumed", 0.1);
+        assert!(resumed.observation.unwrap().motion);
+        assert!(
+            read_motion(&mut runtime, "empty", 0.1)
+                .motion_backend
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_frame_heartbeat_reports_the_latest_decoder_and_motion_owner() {
+        // Given: A single motion owner supplies frames across a backend change.
+        let (_poll, mut runtime) = runtime();
+        let (frames, _) = test_motion(&mut runtime, Some("current"), None);
+
+        for backend in [MotionBackend::Vaapi, MotionBackend::Software] {
+            // When: A new prepared frame is available.
+            publish_prepared_frame(&frames, 2, backend, gray(0)).unwrap();
+            let event = runtime
+                .poll()
+                .into_iter()
+                .find(|reply| reply.event == Some("frame"))
+                .unwrap();
+
+            // Then: Its heartbeat identifies the actual producer for this generation.
+            assert_eq!(event.motion_id.as_deref(), Some("current"));
+            assert_eq!(event.motion_backend, Some(backend.name()));
+        }
+    }
+
     #[test]
     fn blocked_detection_keeps_control_responsive_and_stop_cancels_its_reply() {
         // Given: The selected-frame CPU boundary is blocked after one read is submitted.
@@ -2550,7 +2785,7 @@ mod tests {
         let (entered, executing) = mpsc::sync_channel(1);
         let (release, blocked) = mpsc::sync_channel(1);
         let (frames, finished) = test_motion(&mut runtime, None, Some((entered, blocked)));
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         assert!(
             runtime
                 .handle(Request {
@@ -2603,9 +2838,9 @@ mod tests {
 
         // A successor owns fresh channels and baseline even if the public ID is reused.
         let (frames, _) = test_motion(&mut runtime, None, None);
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         read_motion(&mut runtime, "baseline", 10.0);
-        publish_prepared_frame(&frames, 2, gray(255)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(255)).unwrap();
         let reply = read_motion(&mut runtime, "reused-id", 10.0);
         let observation = reply.observation.unwrap();
         assert_eq!(observation.changed_pixels, 64);
@@ -2617,11 +2852,11 @@ mod tests {
         // Given: Prepared frames have a two-frame queue and the real detector starts from darkness.
         let (_poll, mut runtime) = runtime();
         let (frames, _) = test_motion(&mut runtime, None, None);
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         read_motion(&mut runtime, "baseline", 10.0);
         // When: A dropped bright frame precedes retained darkness and a changed frame.
         for value in [255, 0, 40] {
-            publish_prepared_frame(&frames, 2, gray(value)).unwrap();
+            publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(value)).unwrap();
         }
         let unchanged = read_motion(&mut runtime, "unchanged", 10.0)
             .observation
@@ -2629,7 +2864,7 @@ mod tests {
         let high_threshold = read_motion(&mut runtime, "high-threshold", 101.0)
             .observation
             .unwrap();
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         assert!(
             runtime
                 .handle(Request {
@@ -2647,11 +2882,11 @@ mod tests {
                 .iter()
                 .any(|reply| reply.request_id == "discard" && reply.frame_available == Some(true))
         );
-        publish_prepared_frame(&frames, 2, gray(40)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(40)).unwrap();
         let after_discard = read_motion(&mut runtime, "after-discard", 50.0)
             .observation
             .unwrap();
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         let low_threshold = read_motion(&mut runtime, "low-threshold", 50.0)
             .observation
             .unwrap();
@@ -2744,6 +2979,8 @@ mod tests {
             operation: Operation::StartMotion {
                 motion_id: Some(motion_id.into()),
                 rtsp_url: url.into(),
+                backend: MotionBackend::Software,
+                device: None,
                 pre_roll_s: 0.0,
                 audio_mode: None,
                 timing: CaptureTiming::default(),
@@ -2765,9 +3002,9 @@ mod tests {
         // Given: The successor's detector has consumed darkness and retains a bright next frame.
         let (_poll, mut runtime) = runtime();
         let (frames, _) = test_motion(&mut runtime, Some("successor"), None);
-        publish_prepared_frame(&frames, 2, gray(0)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(0)).unwrap();
         read_motion(&mut runtime, "baseline", 10.0);
-        publish_prepared_frame(&frames, 2, gray(255)).unwrap();
+        publish_prepared_frame(&frames, 2, MotionBackend::Software, gray(255)).unwrap();
         // When: Delayed read/discard/stop commands arrive with the previous generation's ID.
         for operation in [
             Operation::ReadMotion {

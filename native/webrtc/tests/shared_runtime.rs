@@ -156,12 +156,11 @@ impl Helper {
         self.success(Self::start_motion_request(camera, connect));
     }
 
-    fn start_buffered_motion(
-        &mut self,
+    fn buffered_motion_request(
         camera: &RtspCamera,
         audio_mode: &str,
         timestamp_mode: &str,
-    ) {
+    ) -> Value {
         let mut motion = Self::start_motion_request(camera, 5.0);
         motion["pre_roll_s"] = json!(5);
         motion["audio_mode"] = json!(audio_mode);
@@ -170,7 +169,20 @@ impl Helper {
             json!(timestamp_mode == "stream" && audio_mode == "aac");
         // Do not count a queue of old frames as live time after a new writer starts.
         motion["frame_queue_size"] = json!(1);
-        self.success(motion);
+        motion
+    }
+
+    fn start_buffered_motion(
+        &mut self,
+        camera: &RtspCamera,
+        audio_mode: &str,
+        timestamp_mode: &str,
+    ) {
+        self.success(Self::buffered_motion_request(
+            camera,
+            audio_mode,
+            timestamp_mode,
+        ));
     }
 
     fn start_recording(&mut self, camera: &RtspCamera, id: &str, path: &Path) -> Value {
@@ -972,11 +984,18 @@ fn shared_recording_replays_five_seconds_of_motion_history_then_continues_live()
     assert_motion_pre_roll("H264_AC3", ffmpeg_next::codec::Id::AC3, 1536);
 }
 
+struct HardwareMotion {
+    backend: &'static str,
+    device: Option<&'static str>,
+    expected_backend: &'static str,
+}
+
 fn record_motion_pre_roll(
     directory: &Path,
     camera_mode: &'static str,
     audio_mode: &str,
     timestamp_mode: &str,
+    hardware: Option<HardwareMotion>,
 ) -> (PathBuf, PathBuf) {
     use ffmpeg_next::format;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -987,7 +1006,13 @@ fn record_motion_pre_roll(
     let next = directory.join("rotation.mp4");
     let id = "08446150-8ed7-4509-82c8-d941741cdab2";
     let mut helper = Helper::start(false);
-    helper.start_buffered_motion(&camera, audio_mode, timestamp_mode);
+    let mut motion = Helper::buffered_motion_request(&camera, audio_mode, timestamp_mode);
+    if let Some(config) = &hardware {
+        assert_eq!(helper.ready["motion_hardware_decode"], true);
+        motion["backend"] = json!(config.backend);
+        motion["device"] = json!(config.device);
+    }
+    helper.success(motion);
     let advance = |helper: &mut Helper, frames| {
         for _ in 0..frames {
             let reply = helper.success(json!({"command": "discard_frame", "wait_timeout_s": 5.0}));
@@ -995,6 +1020,12 @@ fn record_motion_pre_roll(
         }
     };
     advance(&mut helper, 75);
+    if let Some(config) = hardware {
+        // No command is pending. Check actual decoded frames rather than the requested backend.
+        let frame = helper.replies.recv_timeout(CONTROL_WAIT).unwrap();
+        assert_eq!(frame["event"], "frame");
+        assert_eq!(frame["motion_backend"], config.expected_backend, "{frame}");
+    }
 
     // When: A trigger requests history, records two more live seconds, then rotates normally.
     let recording = |id: &str, path: &Path| {
@@ -1062,7 +1093,7 @@ fn assert_motion_pre_roll(
     use ffmpeg_next::{Rational, Rescale, codec, format};
 
     let directory = tempfile::tempdir().unwrap();
-    let (clip, _) = record_motion_pre_roll(directory.path(), camera_mode, "copy", "stream");
+    let (clip, _) = record_motion_pre_roll(directory.path(), camera_mode, "copy", "stream", None);
     let mut output = format::input(&clip).unwrap();
     // Both tracks keep their original cadence across the history-to-live boundary.
     let mut video_frames = 0;
@@ -1108,7 +1139,8 @@ fn converted_audio_on_shared_stream_keeps_pre_roll_across_isolated_video_ties() 
     let directory = tempfile::tempdir().unwrap();
 
     // When: Preflight keeps the camera clock and the live writer can repair each tie.
-    let (clip, _) = record_motion_pre_roll(directory.path(), "H264_PCMU_TIES", "aac", "stream");
+    let (clip, _) =
+        record_motion_pre_roll(directory.path(), "H264_PCMU_TIES", "aac", "stream", None);
 
     // Then: The converted audio spans the five-second lead-in and continues into live video.
     assert!(decoded_aac_samples(&clip, 8_000) >= 6 * 8_000);
@@ -1116,14 +1148,69 @@ fn converted_audio_on_shared_stream_keeps_pre_roll_across_isolated_video_ties() 
 
 #[test]
 fn wallclock_pre_roll_converts_rewinding_pcma_and_rotates_on_one_play() {
+    // Given: A synthetic H.264 and G.711 A-law camera rewinds both RTP clocks every second.
+    // When: Software motion and both writers share the same wall-clock input.
+    // Then: Both clips decode with the buffered audio and video in sync.
+    assert_wallclock_pre_roll(None);
+}
+
+#[test]
+fn missing_motion_device_preserves_pre_roll() {
+    // Given: A device selected at startup is no longer available to the shared reader.
+    // When: Software takes over motion decoding.
+    // Then: The same input still delivers the lead-in, live media and a fresh rotation.
+    assert_wallclock_pre_roll(Some(HardwareMotion {
+        backend: "vaapi",
+        device: Some("/dev/homesec-missing-render-device"),
+        expected_backend: "software",
+    }));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "requires a VideoToolbox or VAAPI H.264 decoder"]
+fn shared_hardware_motion_preserves_pre_roll() {
+    // Given: A hardware decoder and a camera requiring wall-clock timestamps and AAC conversion.
+    #[cfg(target_os = "macos")]
+    let (backend, device) = ("videotoolbox", None);
+    #[cfg(target_os = "linux")]
+    let (backend, device) = ("vaapi", Some("/dev/dri/renderD128"));
+
+    // When: The hardware trial joins a live stream between keyframes.
+    let camera = RtspCamera::start("H264_MID_GOP");
+    let mut inspector = Helper::inspector();
+    let trial = inspector.success(json!({
+        "command":"inspect_decode", "rtsp_url":camera.url, "backend":backend,
+        "device":device, "sample_frames":5, "connect_timeout_s":4.0,
+        "io_timeout_s":2.0, "operation_timeout_s":7.0
+    }));
+
+    // Then: Startup accepts actual hardware frames and the same backend supports pre-roll.
+    assert_eq!(trial["inspection"]["backend"], backend);
+    assert!(trial["inspection"]["frames_decoded"].as_u64().unwrap() >= 5);
+    drop(inspector);
+    drop(camera);
+    assert_wallclock_pre_roll(Some(HardwareMotion {
+        backend,
+        device,
+        expected_backend: backend,
+    }));
+}
+
+fn assert_wallclock_pre_roll(hardware: Option<HardwareMotion>) {
     use ffmpeg_next::{Rescale, codec, format};
 
     // Given: A synthetic H.264 and G.711 A-law camera rewinds both RTP clocks every second.
     let directory = tempfile::tempdir().unwrap();
 
-    // When: Software motion and both writers share the same wall-clock input.
-    let (clip, next) =
-        record_motion_pre_roll(directory.path(), "H264_PCMA_REWINDS", "aac", "wallclock");
+    // When: Motion and both writers share the same wall-clock input.
+    let (clip, next) = record_motion_pre_roll(
+        directory.path(),
+        "H264_PCMA_REWINDS",
+        "aac",
+        "wallclock",
+        hardware,
+    );
 
     // Then: Both clips decode AAC, with audio spanning the buffered and live portions.
     assert!(decoded_aac_samples(&clip, 8_000) >= 6 * 8_000);

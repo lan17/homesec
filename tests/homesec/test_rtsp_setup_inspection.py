@@ -85,16 +85,16 @@ async def test_setup_readiness_and_connection_use_the_same_source_helper(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("codec", "stream", "connections", "probe_hardware"),
+    ("codec", "stream", "connections"),
     [
-        ("h264", {"disable_hwaccel": True}, 1, False),
-        ("h264", {"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2, False),
-        ("h264", {"disable_hwaccel": False}, 2, True),
-        ("hevc", {"disable_hwaccel": False}, 2, False),
+        ("h264", {"disable_hwaccel": True}, 1),
+        ("h264", {"disable_hwaccel": True, "ffmpeg_flags": ["legacy"]}, 2),
+        ("h264", {"disable_hwaccel": False}, 1),
+        ("hevc", {"disable_hwaccel": False}, 2),
     ],
 )
 async def test_connection_checks_inputs_selected_by_runtime(
-    codec: str, stream: dict[str, object], connections: int, probe_hardware: bool, tmp_path: Path
+    codec: str, stream: dict[str, object], connections: int, tmp_path: Path
 ) -> None:
     # Given: A single URL and a native helper that can decode on hardware.
     helper = inspection_helper(
@@ -123,7 +123,7 @@ async def test_connection_checks_inputs_selected_by_runtime(
     hardware_requests = [
         req for req in inspection_requests(tmp_path) if req["command"] == "inspect_decode"
     ]
-    assert bool(hardware_requests) is probe_hardware
+    assert not hardware_requests
 
 
 @pytest.mark.asyncio

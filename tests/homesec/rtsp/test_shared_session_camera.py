@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import socket
@@ -19,6 +20,7 @@ import yaml
 
 from homesec.models.clip import Clip
 from homesec.sources.rtsp.core import RTSPSource, RTSPSourceConfig
+from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
 from homesec.sources.rtsp.live_publisher import (
     LivePublisherRefusalReason,
     LivePublisherStartRefusal,
@@ -51,13 +53,14 @@ def _run_process(args: list[str]) -> Iterator[None]:
 
 @pytest.mark.subprocess
 @pytest.mark.parametrize(
-    ("with_substream", "disable_pre_roll", "audio_codec", "port_busy"),
+    ("with_substream", "disable_pre_roll", "audio_codec", "port_busy", "missing_device"),
     [
-        (False, False, "aac", False),
-        (True, False, "aac", False),
-        (True, False, "pcm_alaw", False),
-        (True, False, "pcm_alaw", True),
-        (True, True, "aac", False),
+        (False, False, "aac", False, False),
+        (True, False, "aac", False, False),
+        (True, False, "pcm_alaw", False, False),
+        (True, False, "pcm_alaw", True, False),
+        (True, True, "aac", False, False),
+        (True, False, "pcm_alaw", False, True),
     ],
     ids=[
         "one-input",
@@ -65,6 +68,7 @@ def _run_process(args: list[str]) -> Iterator[None]:
         "shared-g711",
         "busy-preview-port",
         "separate-motion",
+        "shared-hardware-fallback",
     ],
 )
 def test_shared_capture_and_preview_respect_camera_reader_limits(
@@ -74,6 +78,8 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
     disable_pre_roll: bool,
     audio_codec: str,
     port_busy: bool,
+    missing_device: bool,
+    caplog: pytest.LogCaptureFixture,
     unused_tcp_port_factory: Callable[[], int],
     unused_udp_port_factory: Callable[[], int],
 ) -> None:
@@ -115,12 +121,22 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
     )
     url = f"rtsp://127.0.0.1:{rtsp_port}"
     recordings = tmp_path / "recordings"
+    if missing_device:
+        # The hardware probe succeeded, but the device disappears before motion starts.
+        caplog.set_level(logging.INFO, logger="homesec.sources.rtsp")
+        monkeypatch.setattr(
+            HardwareAccelDetector,
+            "detect",
+            lambda *_args, **_kwargs: HardwareAccelConfig(
+                "vaapi", str(tmp_path / "missing-render")
+            ),
+        )
     source_config = RTSPSourceConfig.model_validate(
         {
             "rtsp_url": f"{url}/main",
             "detect_rtsp_url": f"{url}/{names[-1]}",
             "output_dir": str(recordings),
-            "stream": {"disable_hwaccel": True},
+            "stream": {"disable_hwaccel": not missing_device},
             "recording": {"max_recording_s": 3, **({"pre_roll_s": 0} if disable_pre_roll else {})},
             "motion": {"pixel_threshold": 8, "min_changed_pct": 0.15, "blur_kernel": 0},
             "__runtime_preview__": {
@@ -237,6 +253,24 @@ def test_shared_capture_and_preview_respect_camera_reader_limits(
 
         # Then: The same readers served every role, shutdown released them, and the clip decodes.
         _wait_for("reader release", lambda: camera_paths() == dict.fromkeys(names, ()))
+        if missing_device:
+            starts = [
+                r for r in caplog.records if getattr(r, "event_type", None) == "recording_start"
+            ]
+            assert starts
+            assert all(r.hwaccel is None and r.hwaccel_device is None for r in starts)
+            assert all(
+                r.detect_stream_is_same and r.detect_stream_source == "recording_stream"
+                for r in starts
+            )
+            assert (
+                sum(
+                    getattr(record, "event_type", None) == "motion_backend_fallback"
+                    and getattr(record, "reason", None) == "shared_hardware_decode_failed"
+                    for record in caplog.records
+                )
+                == 1
+            )
         subprocess.run(
             [
                 ffmpeg,
