@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from threading import Event, Lock
 from typing import Literal, Protocol
@@ -16,6 +15,7 @@ from homesec.sources.rtsp.discovery import (
     ProbeStreamInfo,
     build_camera_key,
 )
+from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
 from homesec.sources.rtsp.inspection import (
     InspectionFailure,
     InspectionGroup,
@@ -119,6 +119,7 @@ class CameraPreflightOutcome(BaseModel):
 
     camera_key: str
     motion_profile: MotionProfile
+    motion_hardware: HardwareAccelConfig | None = None
     recording_profile: RecordingProfile
     concurrent_preview_supported: bool | None = None
     concurrent_preview_downgrade_reason: str | None = None
@@ -171,15 +172,13 @@ class _SessionOpenSpec:
     timestamp_mode: RecordingTimestampMode = "stream"
 
 
-def _camera_sessions(
-    consumers: list[_SessionOpenSpec], shared_media: bool | Callable[[], bool]
-) -> list[InspectionRole]:
+def _camera_sessions(consumers: list[_SessionOpenSpec], shared_media: bool) -> list[InspectionRole]:
     """Match the native input key: only shared consumers of the exact URL reuse a session."""
     sessions: list[InspectionRole] = []
     shared: dict[str, InspectionRole] = {}
     for consumer in consumers:
         existing = shared.get(consumer.input_url) if consumer.shared else None
-        if existing is not None and (shared_media() if callable(shared_media) else shared_media):
+        if existing is not None and shared_media:
             if consumer.kind == "decode":
                 existing.kind = "decode"
             if consumer.include_audio:
@@ -215,7 +214,9 @@ class RTSPStartupPreflight:
         helper_path: str = "homesec-webrtc",
         total_timeout_s: float | None = None,
         stop_event: Event | None = None,
+        probe_hardware: bool = False,
     ) -> None:
+        self._probe_hardware = probe_hardware
         self._rtsp_connect_timeout_s = rtsp_connect_timeout_s
         self._rtsp_io_timeout_s = rtsp_io_timeout_s
         self._session_overlap_s = max(0.1, session_overlap_s)
@@ -249,7 +250,7 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
-        shared_media: bool | Callable[[], bool] = False,
+        shared_media: bool = False,
         shared_preview: bool = False,
         prefer_shared_main: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
@@ -307,7 +308,7 @@ class RTSPStartupPreflight:
         preview_rtsp_url: str | None = None,
         preview_probe_rtsp_url: str | None = None,
         preview_audio_enabled: bool = False,
-        shared_media: bool | Callable[[], bool] = False,
+        shared_media: bool = False,
         shared_preview: bool = False,
         prefer_shared_main: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
@@ -442,11 +443,8 @@ class RTSPStartupPreflight:
         if motion_stream.url != recording_input.input_url:
             motion_urls.append(recording_input.input_url)
             # Pre-roll needs motion to keep the recording input open between clips.
-            if prefer_shared_main and recording_input.shared:
-                if callable(shared_media):
-                    shared_media = shared_media()
-                if shared_media:
-                    motion_urls.reverse()
+            if prefer_shared_main and recording_input.shared and shared_media:
+                motion_urls.reverse()
 
         for attempt, motion_url in enumerate(motion_urls):
             if attempt:
@@ -519,9 +517,17 @@ class RTSPStartupPreflight:
                         "Concurrent preview could not be classified during startup"
                     )
 
+        # Hardware capability is stream-specific. Check only the selected URL,
+        # after the overlap trials have released the camera's reader slots.
+        hardware = (
+            HardwareAccelDetector.detect(motion_input.input_url, inspection=self._inspection)
+            if self._probe_hardware and not self._cancelled.is_set()
+            else None
+        )
         return CameraPreflightOutcome(
             camera_key=camera_key,
             motion_profile=MotionProfile(input_url=motion_input.input_url),
+            motion_hardware=hardware,
             recording_profile=recording_profile,
             concurrent_preview_supported=diagnostics.concurrent_preview_supported,
             concurrent_preview_downgrade_reason=diagnostics.concurrent_preview_downgrade_reason,

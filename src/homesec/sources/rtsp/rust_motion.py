@@ -28,6 +28,8 @@ from homesec.sources.rtsp.recording_profile import MotionProfile
 logger = logging.getLogger(__name__)
 
 _MAX_NATIVE_WAIT_S = 120.0
+_HardwareBackend = Literal["vaapi", "cuda", "qsv", "videotoolbox"]
+_MotionBackend = _HardwareBackend | Literal["software"]
 
 
 class _MotionSettings(BaseModel):
@@ -46,7 +48,7 @@ class _MotionRequest(BaseModel):
     command: Literal["start", "read_motion", "discard_frame", "status", "stop"]
     rtsp_url: str | None = Field(default=None, min_length=1, max_length=16 * 1024)
     motion_config: _MotionSettings | None = None
-    backend: Literal["vaapi", "cuda", "qsv", "videotoolbox"] | None = None
+    backend: _HardwareBackend | None = None
     device: str | None = Field(default=None, min_length=1, max_length=4096)
     frame_queue_size: int | None = Field(default=None, ge=1)
     connect_timeout_s: float | None = Field(default=None, gt=0, le=120)
@@ -77,6 +79,7 @@ class _MotionRequest(BaseModel):
 class _MotionReply(HelperMessage):
     observation: MotionObservation | None = None
     motion_hardware_decode: bool = False
+    motion_backend: _MotionBackend | None = None
     frame_available: bool = False
     # Set locally by the shared adapter when motion opens the recording input.
     recording_startup_timeout_s: float = Field(default=0.0, ge=0, le=_MAX_NATIVE_WAIT_S)
@@ -150,7 +153,19 @@ class RustMotionInput:
 
     def _message(self, reply: _MotionReply, generation: int) -> None:
         if reply.event == "frame" and generation == self._callback_generation and not self._stopped:
+            if self._backend is not None and reply.motion_backend == "software":
+                self._disable_hardware("shared_hardware_decode_failed")
             self._on_frame()
+
+    def _disable_hardware(self, reason: str) -> None:
+        self._backend = None
+        self._hardware_failed = True
+        if self._on_hwaccel_failure is not None:
+            self._on_hwaccel_failure()
+        logger.info(
+            "Using software motion decoding",
+            extra={"event_type": "motion_backend_fallback", "reason": reason},
+        )
 
     def set_motion_profile(self, profile: MotionProfile) -> None:
         if self._fallback is not None:
@@ -165,18 +180,16 @@ class RustMotionInput:
                 self._start_fallback("previous_native_failure")
                 return
             hardware = self._hardware if not self._hardware_failed else None
-            use_shared = (
-                hardware is None
-                and self._helper_factory is not None
-                and self._fallback_url != rtsp_url
-            )
+            if hardware is not None and not hardware.is_available:
+                hardware = None
+            use_shared = self._helper_factory is not None and self._fallback_url != rtsp_url
             reason = self._start_helper(
                 use_shared=use_shared, hardware=hardware, fallback=self._fallback_url == rtsp_url
             )
             if reason == "camera_session_budget_exceeded" and self._fallback_url == rtsp_url:
                 self._fallback_url = None
-                if hardware is None and self._helper_factory is not None:
-                    reason = self._start_helper(use_shared=True)
+                if self._helper_factory is not None:
+                    reason = self._start_helper(use_shared=True, hardware=hardware)
             if reason is not None and reason != "camera_session_budget_exceeded":
                 self._start_fallback(reason)
 
@@ -209,9 +222,13 @@ class RustMotionInput:
             ready = self._helper.wait_ready(timeout_s=2.0)
             fields: dict[str, object] = {}
             if hardware is not None:
-                if not ready.motion_hardware_decode:
+                if ready.motion_hardware_decode:
+                    fields.update(backend=hardware.hwaccel, device=hardware.hwaccel_device)
+                elif use_shared:
+                    # Older shared helpers can still warm the recording buffer.
+                    self._disable_hardware("motion_hardware_decoder_unavailable")
+                else:
                     return "motion_hardware_decoder_unavailable"
-                fields.update(backend=hardware.hwaccel, device=hardware.hwaccel_device)
             if self._admission is not None and not self._admission.acquire(
                 self, role="motion", shared_url=self._url if use_shared else None, fallback=fallback
             ):
@@ -271,26 +288,27 @@ class RustMotionInput:
                     extra={"event_type": "motion_backend_fallback", "reason": reason},
                 )
                 return False
-            shared_retry = self._using_shared
             if self._backend is not None and not self._has_frame:
-                self._hardware_failed = True
-                if self._on_hwaccel_failure is not None:
-                    self._on_hwaccel_failure()
-            elif not shared_retry:
+                # Normal hardware failures recover in the shared worker. If it
+                # never produced a frame, retry software with the same admission.
+                self._disable_hardware(reason)
+                retry_error = self._start_helper(use_shared=self._using_shared)
+            elif self._using_shared:
+                logger.info(
+                    "Using standalone software motion input",
+                    extra={"event_type": "motion_backend_fallback", "reason": reason},
+                )
+                retry_error = self._start_helper(use_shared=False, fallback=True)
+                if retry_error is None:
+                    self._fallback_url = self._url
+            else:
                 self._fallback_url = None
                 logger.warning(
                     "Native motion input unavailable; source will reconnect",
                     extra={"event_type": "motion_backend_failed", "reason": reason},
                 )
                 return False
-            logger.info(
-                "Using standalone software motion input",
-                extra={"event_type": "motion_backend_fallback", "reason": reason},
-            )
-            retry_error = self._start_helper(use_shared=False, fallback=shared_retry)
             if retry_error is None:
-                if shared_retry:
-                    self._fallback_url = self._url
                 return True
             self._close_helper()
             return False
@@ -330,6 +348,7 @@ class RustMotionInput:
                 and not self._has_frame
                 and (
                     self._warming_recorder
+                    or self._backend is not None
                     or (
                         self._admission is not None and not self._admission.can_replace_motion(self)
                     )
@@ -363,6 +382,18 @@ class RustMotionInput:
                         if frame_received:
                             self._has_frame = True
                             return reply, False
+                        if (
+                            self._using_shared
+                            and self._backend is not None
+                            and reply.motion_backend == "software"
+                            and timeout_s > 0
+                        ):
+                            # The decoder switched between keyframes. Give it one
+                            # startup window to resync without losing the packet history.
+                            self._disable_hardware("shared_hardware_decode_failed")
+                            remaining = self._connect_timeout + self._io_timeout
+                            deadline = time.monotonic() + remaining
+                            continue
                         if wait_s < remaining:
                             remaining = deadline - time.monotonic()
                             if remaining > 0:

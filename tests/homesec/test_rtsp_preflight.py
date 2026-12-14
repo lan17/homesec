@@ -123,24 +123,17 @@ def test_shared_main_preference_requires_a_shareable_recording_and_source(
         discovery=_FakeDiscovery(streams),
         helper_path=str(inspection_helper(tmp_path)),
     )
-    hardware_checks: list[str] = []
-
-    def shared_media() -> bool:
-        hardware_checks.append("detect")
-        return sharing_available
-
     # When: setup checks whether motion can keep the negotiated recording stream open.
     outcome = preflight.run(
         camera_name="test",
         primary_rtsp_url=sub,
         detect_rtsp_url=main,
-        shared_media=shared_media,
+        shared_media=sharing_available,
         prefer_shared_main=prefer_shared_main,
     )
 
-    # Then: only an eligible preference spends a hardware check and joins the main input.
+    # Then: only an eligible preference joins the main input.
     assert not isinstance(outcome, PreflightError)
-    assert hardware_checks == (["detect"] if prefer_shared_main and video_codec == "h264" else [])
     assert outcome.recording_profile.input_url == main
     assert outcome.motion_profile.input_url == (main if expect_shared else sub)
     assert outcome.diagnostics.selected_motion_url == outcome.motion_profile.input_url

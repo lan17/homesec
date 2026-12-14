@@ -1,10 +1,11 @@
 //! Always-on camera motion input. Pixels stay here; Python consumes typed observations.
 use crate::camera_input::InspectionInput;
-use crate::decode::{GrayDecoder, GrayFrame};
+use crate::decode::GrayFrame;
 use crate::inspection_hardware;
 use crate::motion::MotionDetector;
 use crate::protocol::{
-    Control, NativeOperationSettings, Observation, controls, output, valid_motion_read,
+    Control, MotionBackend, NativeOperationSettings, Observation, controls, output,
+    valid_motion_read,
 };
 use ffmpeg_next::{Packet, Rational, Rescale};
 use mio::{Events, Poll, Token, Waker};
@@ -25,36 +26,13 @@ struct Request {
     operation: Operation,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Backend {
-    #[default]
-    Software,
-    Vaapi,
-    Cuda,
-    Qsv,
-    Videotoolbox,
-}
-
-impl Backend {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Software => "software",
-            Self::Vaapi => "vaapi",
-            Self::Cuda => "cuda",
-            Self::Qsv => "qsv",
-            Self::Videotoolbox => "videotoolbox",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct Input {
     rtsp_url: String,
     connect_timeout_s: f64,
     io_timeout_s: f64,
     #[serde(default)]
-    backend: Backend,
+    backend: MotionBackend,
     device: Option<String>,
 }
 
@@ -359,13 +337,11 @@ fn prepare(
             rate,
         )
     };
-    let decoder = inspection_hardware::open_video_decoder(
+    let mut decoder = inspection_hardware::open_motion_decoder(
         &parameters,
-        input.backend.name(),
+        input.backend,
         input.device.as_deref(),
     )?;
-    let mut decoder =
-        GrayDecoder::from_decoder(decoder, !matches!(input.backend, Backend::Software));
     let mut clock = MotionClock::new(frame_rate, time_base)?;
     while !stop.load(Ordering::Acquire) {
         let packet = source.read()?.ok_or("rtsp_source_failed")?;

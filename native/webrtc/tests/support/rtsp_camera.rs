@@ -519,6 +519,10 @@ fn stream_h264(
             _ => frames.last_mut().unwrap().push(nal),
         }
     }
+    if mode == "H264_MID_GOP" {
+        // Model joining a live stream immediately after an IDR.
+        frames.rotate_left(1);
+    }
     if mode == "H264_AAC_BURST" {
         // A valid user-data SEI exercises RTP fragmentation without needing a
         // large encoded fixture or changing the decoded picture.
