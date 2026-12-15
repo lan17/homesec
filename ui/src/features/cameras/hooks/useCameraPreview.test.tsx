@@ -14,6 +14,12 @@ function freezePreviewClock() {
   vi.spyOn(Date, 'now').mockReturnValue(PREVIEW_TEST_NOW_MS)
 }
 
+function delayedResponse() {
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => { release = resolve })
+  return { promise, release }
+}
+
 function createWrapper() {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -80,11 +86,10 @@ describe('useCameraPreview', () => {
     const wrapper = createWrapper()
     const ready = { camera_name: 'front', state: 'ready' as const, viewer_count: 2, httpStatus: 200 }
     vi.spyOn(apiClient, 'getCameraPreviewStatus').mockResolvedValue({ ...ready, enabled: true })
-    let finishFirst!: () => void
-    const firstRequest = new Promise<void>((resolve) => { finishFirst = resolve })
+    const firstRequest = delayedResponse()
     const ensure = vi.spyOn(apiClient, 'ensureCameraPreviewActive')
       .mockImplementationOnce(async () => {
-        await firstRequest
+        await firstRequest.promise
         return { ...ready, transport: 'hls', playlist_url: '/playlist.m3u8', idle_timeout_s: 30 }
       })
       .mockResolvedValue({ ...ready, transport: 'webrtc', signaling_url: '/sessions', idle_timeout_s: 30 })
@@ -101,7 +106,7 @@ describe('useCameraPreview', () => {
     await act(async () => { await current.result.current.start() })
     await waitFor(() => expect(current.result.current.session?.transport).toBe('webrtc'))
     await act(async () => {
-      finishFirst()
+      firstRequest.release()
       await pending
     })
     await act(async () => { await current.result.current.stop() })
@@ -114,6 +119,36 @@ describe('useCameraPreview', () => {
     expect(restored.result.current.canStop).toBe(false)
     await act(async () => { await restored.result.current.stop() })
     expect(forceStop).not.toHaveBeenCalled()
+    restored.unmount()
+  })
+
+  it.each(['hls', 'webrtc'] as const)('refreshes status without attaching a late %s start', async (transport) => {
+    // Given: The camera is idle and its start is still in flight when the user filters it out.
+    const wrapper = createWrapper()
+    const camera = { camera_name: 'front', enabled: true, httpStatus: 200 }
+    const status = vi.spyOn(apiClient, 'getCameraPreviewStatus').mockResolvedValue({ ...camera, state: 'idle' })
+    const response = delayedResponse()
+    const ensure = vi.spyOn(apiClient, 'ensureCameraPreviewActive').mockImplementation(async () => {
+      await response.promise
+      return { ...camera, state: 'ready', transport, idle_timeout_s: 30 }
+    })
+    const first = renderHook(() => useCameraPreview('front'), { wrapper })
+    await waitFor(() => expect(first.result.current.status?.state).toBe('idle'))
+    const pending = first.result.current.start()
+    await waitFor(() => expect(ensure).toHaveBeenCalledOnce())
+    first.unmount()
+
+    // When: The publisher starts, then the user returns before the idle status expires.
+    status.mockResolvedValue({ ...camera, state: 'ready', viewer_count: 1 })
+    response.release()
+    await pending
+    const restored = renderHook(() => useCameraPreview('front'), { wrapper })
+
+    // Then: The publisher is visible without an automatic attachment or WebRTC force-stop.
+    await waitFor(() => expect(restored.result.current.status?.state).toBe('ready'))
+    expect(restored.result.current.session).toBeNull()
+    expect(restored.result.current.canStop).toBe(transport === 'hls')
+    expect(ensure).toHaveBeenCalledOnce()
     restored.unmount()
   })
 

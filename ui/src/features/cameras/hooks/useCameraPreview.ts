@@ -82,20 +82,22 @@ export function useCameraPreview(cameraName: string): CameraPreviewState {
     setSessionState(null)
   }, [])
 
-  const startMutation = useMutation<PreviewSessionSnapshot | null, Error>({
+  const startMutation = useMutation<void, Error>({
     mutationFn: async () => {
       const revision = sessionRevisionRef.current
       const nextSession = await apiClient.ensureCameraPreviewActive(cameraName)
-      return revision === sessionRevisionRef.current && cameraName === activeCameraRef.current
-        ? nextSession
-        : null
-    },
-    onSuccess: async (nextSession) => {
-      if (!nextSession) {
-        return
+      if (revision === sessionRevisionRef.current && cameraName === activeCameraRef.current) {
+        setRefreshError(null)
+        storeSession(nextSession)
+      } else if (nextSession.transport === 'webrtc') {
+        // Protect other viewers even if this card disappeared before its first start
+        // completed. A late reply cannot replace a newer viewer's transport.
+        queryClient.setQueryData<PreviewSessionSnapshot['transport']>(
+          QUERY_KEYS.cameraPreviewTransport(cameraName),
+          (known) => known ?? 'webrtc',
+        )
       }
-      setRefreshError(null)
-      storeSession(nextSession)
+      // The publisher may have started even if this viewer has already left.
       await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.cameraPreview(cameraName) })
     },
   })

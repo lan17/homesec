@@ -177,6 +177,25 @@ test('start live view is reachable above the mobile navigation without scrolling
   expect((await bounds(start)).bottom).toBeLessThanOrEqual((await bounds(nav)).top)
 })
 
+test('mobile navigation labels fit at 200% text size', async ({ page }) => {
+  // Given: The smallest supported phone with text enlarged to 200%.
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('/live')
+  await page.addStyleTag({ content: 'html { font-size: 32px }' })
+
+  // When: The fixed mobile navigation renders.
+  const nav = page.getByRole('navigation', { name: 'Mobile primary' })
+  await expect(nav).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+
+  // Then: Every label fits inside its tab and the entire bar fits on screen.
+  for (const name of ['Live', 'Events', 'Settings']) {
+    const tab = nav.getByRole('link', { name })
+    await expect(tab).toBeInViewport({ ratio: 1 })
+    expect(await tab.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  }
+})
+
 test('filtering cameras fits at 320px without starting a stream', async ({ page }) => {
   // Given: A narrow phone with two cameras and no active streams.
   await page.setViewportSize({ width: 320, height: 568 })
