@@ -75,6 +75,48 @@ describe('useCameraPreview', () => {
     unmount()
   })
 
+  it('ignores a late start from a previous mount when stopping a new WebRTC viewer', async () => {
+    // Given: Filtering removes a card while its original start request is in flight.
+    const wrapper = createWrapper()
+    const ready = { camera_name: 'front', state: 'ready' as const, viewer_count: 2, httpStatus: 200 }
+    vi.spyOn(apiClient, 'getCameraPreviewStatus').mockResolvedValue({ ...ready, enabled: true })
+    let finishFirst!: () => void
+    const firstRequest = new Promise<void>((resolve) => { finishFirst = resolve })
+    const ensure = vi.spyOn(apiClient, 'ensureCameraPreviewActive')
+      .mockImplementationOnce(async () => {
+        await firstRequest
+        return { ...ready, transport: 'hls', playlist_url: '/playlist.m3u8', idle_timeout_s: 30 }
+      })
+      .mockResolvedValue({ ...ready, transport: 'webrtc', signaling_url: '/sessions', idle_timeout_s: 30 })
+    const forceStop = vi.spyOn(apiClient, 'stopCameraPreview').mockResolvedValue({
+      accepted: true, state: 'idle', httpStatus: 202,
+    })
+    const first = renderHook(() => useCameraPreview('front'), { wrapper })
+    const pending = first.result.current.start()
+    await waitFor(() => expect(ensure).toHaveBeenCalledOnce())
+    first.unmount()
+
+    // When: The remounted viewer starts WebRTC before the old HLS response arrives.
+    const current = renderHook(() => useCameraPreview('front'), { wrapper })
+    await act(async () => { await current.result.current.start() })
+    await waitFor(() => expect(current.result.current.session?.transport).toBe('webrtc'))
+    await act(async () => {
+      finishFirst()
+      await pending
+    })
+    await act(async () => { await current.result.current.stop() })
+
+    // Then: Stopping detaches only this viewer, including after another remount.
+    expect(forceStop).not.toHaveBeenCalled()
+    current.unmount()
+    const restored = renderHook(() => useCameraPreview('front'), { wrapper })
+    await waitFor(() => expect(restored.result.current.status?.state).toBe('ready'))
+    expect(restored.result.current.canStop).toBe(false)
+    await act(async () => { await restored.result.current.stop() })
+    expect(forceStop).not.toHaveBeenCalled()
+    restored.unmount()
+  })
+
   it.each(['unattached', 'hls'] as const)('preserves %s camera-wide stop after switching from WebRTC', async (attachment) => {
     // Given: A stopped WebRTC viewer and a different camera with a ready publisher
     vi.spyOn(apiClient, 'getCameraPreviewStatus').mockImplementation(async (cameraName) => ({

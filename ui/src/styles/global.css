@@ -526,7 +526,7 @@ button, input, select, textarea {
 }
 
 .live-camera-filter {
-  flex: 1 1 12rem;
+  flex: 1 1 10rem;
   min-height: 2.75rem;
   max-width: 20rem;
 }
@@ -534,7 +534,6 @@ button, input, select, textarea {
 .live-page .responsive-page-shell__actions {
   flex: 1 1 15rem;
   min-width: 0;
-  flex-wrap: nowrap;
 }
 
 .settings-grid {
@@ -1134,13 +1133,14 @@ button, input, select, textarea {
 
 .camera-preview__actions,
 .push-to-talk__actions {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 
-.camera-preview__actions {
-  grid-template-columns: minmax(0, 1fr) minmax(max-content, 1fr);
+.camera-preview__actions .button,
+.push-to-talk__button {
+  flex: 1 0 auto;
 }
 
 .camera-preview__placeholder .button--primary {
@@ -1156,6 +1156,8 @@ button, input, select, textarea {
 
 .camera-preview__actions .button,
 .push-to-talk__actions .button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding-inline: var(--space-2);
 }
 

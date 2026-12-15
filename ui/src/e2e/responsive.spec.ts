@@ -62,6 +62,28 @@ test.beforeEach(async ({ page, baseURL }) => {
   }
 })
 
+test('Live works while external stylesheets are unreachable', async ({ page, baseURL }) => {
+  // Given: The local console is reachable but external stylesheet requests stall.
+  let release!: () => void
+  const stalled = new Promise<void>((resolve) => { release = resolve })
+  await page.route((url) => url.origin !== baseURL, async (route) => {
+    if (route.request().resourceType() === 'stylesheet') {
+      await stalled
+    }
+    await route.abort()
+  })
+
+  try {
+    // When: The operator opens Live without waiting for network idle.
+    await page.goto('/live?camera=garage', { waitUntil: 'commit' })
+
+    // Then: Camera controls work before any external request completes.
+    await expect(page.getByRole('button', { name: 'Start live view' })).toBeEnabled()
+  } finally {
+    release()
+  }
+})
+
 for (const width of [981, 1024]) {
   test(`focused video and fullscreen control fit at ${width}px`, async ({ page }) => {
     // Given: Two cameras share the desktop layout near the two-column breakpoint.
@@ -181,11 +203,16 @@ test('filtering cameras fits at 320px without starting a stream', async ({ page 
   expect(starts).toEqual([])
 })
 
-test('returning to the mobile grid with Back keeps the selected preview', async ({ page }) => {
-  // Given: A phone has explicitly started the second camera from the filtered view.
+test('Back keeps the preview selected through mobile history', async ({ page }) => {
+  // Given: The phone returns to Garage through history and starts its preview.
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/live')
-  await page.getByRole('combobox', { name: 'Filter cameras' }).selectOption('garage')
+  const filter = page.getByRole('combobox', { name: 'Filter cameras' })
+  await filter.selectOption('garage')
+  await filter.selectOption('front_door')
+  await expect(page).toHaveURL(/camera=front_door$/)
+  await page.goBack()
+  await expect(filter).toHaveValue('garage')
   await page.getByRole('button', { name: /start live view/i }).click()
   await expect(page.locator('video')).toBeVisible()
 
@@ -197,4 +224,51 @@ test('returning to the mobile grid with Back keeps the selected preview', async 
   const garage = page.getByRole('article').filter({ hasText: 'garage' })
   await expect(garage.locator('video')).toBeVisible()
   await expect(page.locator('video')).toHaveCount(1)
+})
+
+test('filtering away and back cannot re-enable Stop for a detached WebRTC viewer', async ({ page }) => {
+  // Given: Another viewer keeps Garage ready after this viewer stops locally.
+  await page.route('/api/v1/preview/cameras/garage', (route) => {
+    if (route.request().method() !== 'GET') {
+      return route.fallback()
+    }
+    return route.fulfill({
+      json: { camera_name: 'garage', state: 'ready', enabled: true, viewer_count: 1 },
+    })
+  })
+  await page.goto('/live?camera=garage')
+  await page.getByRole('button', { name: 'Show live view' }).click()
+  await expect(page.locator('video')).toBeVisible()
+  const stop = page.getByRole('button', { name: 'Stop live view' })
+  await stop.click()
+  await expect(stop).toBeDisabled()
+
+  // When: The user filters away and back, remounting the preview controls.
+  const filter = page.getByRole('combobox', { name: 'Filter cameras' })
+  await filter.selectOption('front_door')
+  await expect(page.getByRole('heading', { name: 'front_door' })).toBeVisible()
+  await filter.selectOption('garage')
+
+  // Then: The other viewer is still reported and no camera-wide stop is offered.
+  await expect(page.getByText('1 viewer')).toBeVisible()
+  await expect(page.locator('video')).toHaveCount(0)
+  await expect(stop).toBeDisabled()
+})
+
+test('preview actions fit their labels with enlarged text on a small phone', async ({ page }) => {
+  // Given: A narrow phone with the default text size increased to 150%.
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('/live')
+  await page.addStyleTag({ content: 'html { font-size: 24px }' })
+
+  // When: A preview exposes the playback and talk controls.
+  await page.getByRole('button', { name: 'Start live view' }).click()
+  await expect(page.getByRole('button', { name: 'Reconnect' })).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+
+  // Then: Labels fit within their own buttons, even when the controls wrap.
+  for (const name of ['Reconnect', 'Stop live view', 'Hold to talk', 'Refresh talk status']) {
+    const button = page.getByRole('button', { name })
+    expect(await button.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  }
 })

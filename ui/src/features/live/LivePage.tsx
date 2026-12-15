@@ -30,6 +30,11 @@ export function LivePage() {
   const focusedCameraName =
     visibleCameras.find((camera) => camera.name === gridFocus)?.name ?? visibleCameras[0]?.name
 
+  // Remember the resolved camera for the mobile grid, including links and history navigation.
+  if (filteredCamera && gridFocus !== filteredCamera.name) {
+    setGridFocus(filteredCamera.name)
+  }
+
   if (isChecking || shouldRedirect) {
     return null
   }
@@ -41,8 +46,6 @@ export function LivePage() {
     } else {
       nextParams.delete('camera')
     }
-    // Keep this preview mounted when clearing the filter or going back to the mobile grid.
-    setGridFocus(name || filteredCamera?.name)
     setSearchParams(nextParams)
   }
 
