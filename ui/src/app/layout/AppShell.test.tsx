@@ -63,11 +63,11 @@ describe('AppShell navigation', () => {
     // Given: The application shell is mounted
     renderShell('/live')
 
-    // When: The user sees the navigation and theme indicator
-    const darkIndicator = screen.getByText('Dark mode')
+    // When: The user opens the production console
+    const brand = screen.getByRole('link', { name: 'HomeSec Live' })
 
     // Then: The shared production shell is dark-only, not the sample preview
-    expect(darkIndicator.tagName).toBe('SPAN')
+    expect(brand.getAttribute('href')).toBe('/live')
     expect(screen.queryByRole('button', { name: /light|dark/i })).toBeNull()
     expect(document.documentElement.dataset.theme).toBe('dark')
     expect(screen.queryByText(/sample camera data/i)).toBeNull()
@@ -126,6 +126,6 @@ describe('AppShell navigation', () => {
 
     // Then: The non-nominal camera state stays visible instead of being hidden as nominal
     expect(systemStatus.getAttribute('href')).toBe('/system')
-    expect(systemStatus.className).not.toContain('app-shell__header-status--nominal')
+    expect(systemStatus.className).toContain('app-shell__header-status--attention')
   })
 })

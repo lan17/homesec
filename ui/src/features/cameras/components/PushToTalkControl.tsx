@@ -251,11 +251,10 @@ export function PushToTalkControl({ cameraName }: PushToTalkControlProps) {
   return (
     <section className="push-to-talk" aria-label="Push to talk">
       <header className="push-to-talk__header">
-        <div>
-          <p className="camera-preview__title">Push to talk</p>
-          <p className="camera-preview__subtitle">Hold the button to speak through this camera.</p>
-        </div>
-        <StatusBadge tone={talkTone(talkState)}>{talkLabel(talkState)}</StatusBadge>
+        <p className="camera-preview__title">Push to talk</p>
+        {talkState !== 'idle' ? (
+          <StatusBadge tone={talkTone(talkState)}>{talkLabel(talkState)}</StatusBadge>
+        ) : null}
       </header>
 
       {message ? <p className="camera-preview__message">{message}</p> : null}
@@ -263,8 +262,9 @@ export function PushToTalkControl({ cameraName }: PushToTalkControlProps) {
         <p className="push-to-talk__hint">Talking. Release to stop.</p>
       ) : null}
 
-      <div className="inline-form__actions push-to-talk__actions">
+      <div className="push-to-talk__actions">
         <Button
+          variant="ghost"
           className={talkButtonClassName}
           aria-pressed={isStarting || isStreaming}
           disabled={disabled}
@@ -321,6 +321,7 @@ export function PushToTalkControl({ cameraName }: PushToTalkControlProps) {
         </Button>
         <Button
           variant="ghost"
+          aria-label="Refresh talk status"
           onClick={() => {
             void refreshStatus()
           }}

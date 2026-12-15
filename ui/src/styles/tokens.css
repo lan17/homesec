@@ -16,23 +16,22 @@
   --space-7: 3rem;
 
   --duration-fast: 130ms;
-  --duration-normal: 220ms;
 
-  --surface-0: #20231f;
+  --surface-0: #181b17;
   --surface-1: #20231f;
   --surface-2: #2b2f28;
-  --surface-elevated: #20231f;
+  --surface-elevated: var(--surface-1);
+  --surface-inset: #111410;
   --text-primary: #eee9dc;
   --text-secondary: #c7c8bc;
   --text-muted: #b2b3a7;
-  --line: #b2b4a7;
+  --line: #53584e;
+  --control-line: #848a7d;
   --accent: #ff705b;
   --accent-strong: #ff8c7c;
   --accent-contrast: #141713;
-  --success: #a2c39d;
+  --success: #b3d7a5;
   --warning: #f0bf70;
-  --danger: #ff8c7c;
+  --danger: #ff9487;
   --shadow: none;
-  --gradient-start: #20231f;
-  --gradient-end: #20231f;
 }

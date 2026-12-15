@@ -35,6 +35,19 @@ Override host/port if needed:
 VITE_DEV_HOST=0.0.0.0 VITE_DEV_PORT=5173 make ui-run-local
 ```
 
+## Browser tests
+
+Playwright serves the production build on localhost and mocks the API. Run
+these checks from the repository root after installing UI dependencies.
+
+```bash
+make ui-build
+cd ui
+pnpm exec playwright install chromium webkit
+pnpm test:e2e --browser chromium
+pnpm test:e2e --browser webkit
+```
+
 ## API Client Generation
 
 The UI uses generated OpenAPI artifacts in `src/api/generated/`:

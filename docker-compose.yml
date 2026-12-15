@@ -2,8 +2,7 @@ services:
   homesec:
     build: .
     image: leva/homesec:latest
-    # Build this checkout, including its UI, instead of pulling an older release.
-    pull_policy: build
+    pull_policy: always
     container_name: homesec
     restart: unless-stopped
     depends_on:

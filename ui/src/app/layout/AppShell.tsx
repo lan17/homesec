@@ -40,17 +40,19 @@ export function AppShell() {
   const camerasQuery = useCamerasQuery()
   const cameraIssue = cameraIssueSummary(camerasQuery.data)
   const systemStatus = cameraIssue ?? systemStatusText(healthQuery.data?.status, healthQuery.isError)
-  const systemStatusClassName = !cameraIssue && !healthQuery.isError && healthQuery.data?.status === 'healthy'
-    ? 'app-shell__header-status app-shell__header-status--nominal'
-    : 'app-shell__header-status'
+  const needsAttention = cameraIssue || healthQuery.isError
+    || (healthQuery.data && healthQuery.data.status !== 'healthy')
+  const statusTone = needsAttention ? 'attention' : healthQuery.data ? 'nominal' : 'pending'
 
   return (
     <div className="app-shell">
-      <div className="app-shell__background" />
       <header className="app-shell__topbar">
         <NavLink className="app-shell__brand-link" to="/live" aria-label="HomeSec Live">
-          <p className="app-shell__brand"><span className="app-shell__brand-mark" aria-hidden="true">HS</span>HomeSec</p>
-          <p className="app-shell__title">Operator console / Home security</p>
+          <p className="app-shell__brand">
+            <span className="app-shell__brand-mark" aria-hidden="true">HS</span>
+            HomeSec
+          </p>
+          <p className="app-shell__title">Operator console</p>
         </NavLink>
         <nav className="app-shell__nav" aria-label="Primary">
           {DESKTOP_NAV_LINKS.map((link) => (
@@ -60,12 +62,9 @@ export function AppShell() {
           ))}
         </nav>
 
-        <div className="app-shell__header">
-          <NavLink className={systemStatusClassName} to="/system">
-            {systemStatus}
-          </NavLink>
-          <span className="app-shell__theme-label">Dark mode</span>
-        </div>
+        <NavLink className={`app-shell__header-status app-shell__header-status--${statusTone}`} to="/system">
+          {systemStatus}
+        </NavLink>
       </header>
 
       <main className="app-shell__content" role="main">

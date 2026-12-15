@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 
 import type { CameraResponse } from '../../api/generated/types'
 import { clearApiKey, isUnauthorizedAPIError, saveApiKey } from '../../api/client'
@@ -22,15 +22,28 @@ export function LivePage() {
   const cameras = camerasQuery.data ?? EMPTY_CAMERAS
   const unauthorized = isUnauthorizedAPIError(camerasQuery.error)
   const isCompactViewport = useCompactViewport()
-  const cameraNames = useMemo(() => cameras.map((camera) => camera.name), [cameras])
-  const [selectedCameraName, setSelectedCameraName] = useState<string | null>(null)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const cameraName = searchParams.get('camera')
+  const filteredCamera = cameras.find((camera) => camera.name === cameraName)
+  const visibleCameras = filteredCamera ? [filteredCamera] : cameras
+  const [gridFocus, setGridFocus] = useState<string>()
   const focusedCameraName =
-    selectedCameraName && cameraNames.includes(selectedCameraName)
-      ? selectedCameraName
-      : cameraNames[0] ?? null
+    visibleCameras.find((camera) => camera.name === gridFocus)?.name ?? visibleCameras[0]?.name
 
   if (isChecking || shouldRedirect) {
     return null
+  }
+
+  function selectCameraFilter(name: string): void {
+    const nextParams = new URLSearchParams(searchParams)
+    if (name) {
+      nextParams.set('camera', name)
+    } else {
+      nextParams.delete('camera')
+    }
+    // Keep this preview mounted when clearing the filter or going back to the mobile grid.
+    setGridFocus(name || filteredCamera?.name)
+    setSearchParams(nextParams)
   }
 
   async function refreshCameras(): Promise<void> {
@@ -50,11 +63,31 @@ export function LivePage() {
   return (
     <ResponsivePageShell
       title="Live"
-      lead="Watch cameras, talk through supported speakers, and jump to recent events."
+      className="live-page"
       actions={
-        <Button variant="ghost" onClick={refreshCameras} disabled={camerasQuery.isFetching}>
-          {camerasQuery.isFetching ? 'Refreshing...' : 'Refresh cameras'}
-        </Button>
+        <>
+          {cameras.length > 1 || filteredCamera ? (
+            <select
+              aria-label="Filter cameras"
+              className="input live-camera-filter"
+              value={filteredCamera?.name ?? ''}
+              onChange={(event) => selectCameraFilter(event.target.value)}
+            >
+              <option value="">All cameras</option>
+              {cameras.map(({ name }) => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+            </select>
+          ) : null}
+          <Button
+            variant="ghost"
+            aria-label="Refresh cameras"
+            onClick={refreshCameras}
+            disabled={camerasQuery.isFetching}
+          >
+            {camerasQuery.isFetching ? 'Refreshing…' : 'Refresh'}
+          </Button>
+        </>
       }
     >
       {unauthorized ? (
@@ -95,13 +128,13 @@ export function LivePage() {
 
       {cameras.length > 0 ? (
         <div className="live-camera-list">
-          {cameras.map((camera) => (
+          {visibleCameras.map((camera) => (
             <LiveCameraCard
               key={camera.name}
               camera={camera}
               isCompactViewport={isCompactViewport}
               isFocused={focusedCameraName === camera.name}
-              onFocusCamera={setSelectedCameraName}
+              onFocusCamera={setGridFocus}
             />
           ))}
         </div>
