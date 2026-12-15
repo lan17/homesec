@@ -38,32 +38,17 @@ function renderPreview({
   if (canShowPreview(camera)) {
     if (isCompactViewport && !isFocused) {
       return (
-        <MediaPanel
-          title="Preview"
-          subtitle="Open one camera at a time on mobile."
-          actions={
-            <Button
-              variant="ghost"
-              onClick={() => {
-                onFocusCamera?.(camera.name)
-              }}
-            >
-              Open live view
-            </Button>
-          }
-          placeholder="Open live view to start preview controls."
-        />
+        <Button
+          variant="ghost"
+          className="live-camera-card__open"
+          onClick={() => onFocusCamera?.(camera.name)}
+        >
+          Open live view
+        </Button>
       )
     }
 
-    return (
-      <CameraPreviewPanel
-        cameraName={camera.name}
-        title="Live view"
-        subtitle="Watch this camera and use push-to-talk when available."
-        showTalkControl
-      />
-    )
+    return <CameraPreviewPanel cameraName={camera.name} title="Live view" showTalkControl />
   }
 
   return (
@@ -109,7 +94,7 @@ export function LiveCameraCard(props: LiveCameraCardProps) {
       }
       actions={
         <>
-          <Link className="button button--primary" to={`/events?${eventsSearch(camera.name)}`}>
+          <Link className="button button--ghost" to={`/events?${eventsSearch(camera.name)}`}>
             View Events
           </Link>
           <Link className="button button--ghost" to="/settings/cameras">

@@ -59,6 +59,20 @@ describe('AppShell navigation', () => {
     useCamerasQueryMock.mockReset()
   })
 
+  it('uses the dark operator console without offering a light-mode switch', () => {
+    // Given: The application shell is mounted
+    renderShell('/live')
+
+    // When: The user opens the production console
+    const brand = screen.getByRole('link', { name: 'HomeSec Live' })
+
+    // Then: The shared production shell is dark-only, not the sample preview
+    expect(brand.getAttribute('href')).toBe('/live')
+    expect(screen.queryByRole('button', { name: /light|dark/i })).toBeNull()
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(screen.queryByText(/sample camera data/i)).toBeNull()
+  })
+
   it('renders homeowner-first desktop navigation with System available', () => {
     // Given: App shell is mounted on the live route
     renderShell('/live')
@@ -112,6 +126,6 @@ describe('AppShell navigation', () => {
 
     // Then: The non-nominal camera state stays visible instead of being hidden as nominal
     expect(systemStatus.getAttribute('href')).toBe('/system')
-    expect(systemStatus.className).not.toContain('app-shell__header-status--nominal')
+    expect(systemStatus.className).toContain('app-shell__header-status--attention')
   })
 })

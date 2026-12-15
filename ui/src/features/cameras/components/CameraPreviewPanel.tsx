@@ -30,7 +30,6 @@ type WebKitVideoElement = HTMLVideoElement & {
 interface CameraPreviewPanelProps {
   cameraName: string
   title?: string
-  subtitle?: string
   showTalkControl?: boolean
   className?: string
 }
@@ -69,7 +68,10 @@ function previewLabel(state: string | undefined): string {
   }
 }
 
-function startLabel(statusState: string | undefined): string {
+function startLabel(statusState: string | undefined, hasSession: boolean): string {
+  if (hasSession) {
+    return 'Reconnect'
+  }
   if (statusState === 'ready' || statusState === 'degraded' || statusState === 'starting') {
     return 'Show live view'
   }
@@ -111,7 +113,6 @@ async function exitActiveFullscreen(): Promise<void> {
 export function CameraPreviewPanel({
   cameraName,
   title = 'Live preview',
-  subtitle = 'Start a live view when you need it.',
   showTalkControl = true,
   className,
 }: CameraPreviewPanelProps) {
@@ -335,7 +336,7 @@ export function CameraPreviewPanel({
         if (!data.fatal) {
           return
         }
-        setPlaybackError({ url: playlistUrl, attempt: previewAttempt, error: 'Preview playback failed. Restart preview.' })
+        setPlaybackError({ url: playlistUrl, attempt: previewAttempt, error: 'Playback failed. Reconnect to try again.' })
         keepPlaybackActive = false
         clearResumeTimeout()
         clearResumeInterval()
@@ -412,14 +413,25 @@ export function CameraPreviewPanel({
   }, [error, isWebRTC, playerError, playlistReady, playlistUrl, status?.enabled, warning, webRTC.error, webRTC.state])
 
   const showVideo = isWebRTC || Boolean(playlistUrl && playlistReady && !playerError)
+  const startInPreview = !session && !statusMessage && !canStop && (effectiveState ?? 'idle') === 'idle'
+  const prioritizeStop = showVideo && !statusMessage
+  const startButton = (
+    <Button
+      variant={prioritizeStop ? 'ghost' : 'primary'}
+      onClick={() => {
+        setPreviewAttempt((attempt) => attempt + 1)
+        void start()
+      }}
+      disabled={isPending || status?.enabled === false}
+    >
+      {isStarting ? 'Starting...' : startLabel(effectiveState, Boolean(session))}
+    </Button>
+  )
 
   return (
     <section className={className ? `camera-preview ${className}` : 'camera-preview'}>
       <header className="camera-preview__header">
-        <div>
-          <p className="camera-preview__title">{title}</p>
-          <p className="camera-preview__subtitle">{subtitle}</p>
-        </div>
+        <p className="camera-preview__title">{title}</p>
         <div className="camera-item__badges">
           <StatusBadge tone={previewTone(effectiveState)}>{previewLabel(effectiveState)}</StatusBadge>
           {viewerCount !== null && viewerCount !== undefined ? (
@@ -458,7 +470,7 @@ export function CameraPreviewPanel({
           </>
         ) : (
           <div className="camera-preview__placeholder">
-            {statusMessage ?? 'Start live view to watch this camera.'}
+            {startInPreview ? startButton : statusMessage ?? 'Start live view to watch this camera.'}
           </div>
         )}
       </div>
@@ -467,28 +479,22 @@ export function CameraPreviewPanel({
         <p className="camera-preview__message">{statusMessage}</p>
       ) : null}
 
-      {showTalkControl ? <PushToTalkControl cameraName={cameraName} /> : null}
+      {!startInPreview ? (
+        <div className="camera-preview__actions">
+          {startButton}
+          <Button
+            variant={prioritizeStop ? 'primary' : 'ghost'}
+            onClick={() => {
+              void stop()
+            }}
+            disabled={isStopping || !canStop}
+          >
+            {isStopping ? 'Stopping...' : 'Stop live view'}
+          </Button>
+        </div>
+      ) : null}
 
-      <div className="inline-form__actions">
-        <Button
-          onClick={() => {
-            setPreviewAttempt((attempt) => attempt + 1)
-            void start()
-          }}
-          disabled={isPending || status?.enabled === false}
-        >
-          {isStarting ? 'Starting...' : startLabel(effectiveState)}
-        </Button>
-        <Button
-          variant="ghost"
-          onClick={() => {
-            void stop()
-          }}
-          disabled={isStopping || !canStop}
-        >
-          {isStopping ? 'Stopping...' : 'Stop live view'}
-        </Button>
-      </div>
+      {showTalkControl ? <PushToTalkControl cameraName={cameraName} /> : null}
     </section>
   )
 }

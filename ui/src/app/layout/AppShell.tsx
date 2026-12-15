@@ -4,7 +4,6 @@ import { useCamerasQuery } from '../../api/hooks/useCamerasQuery'
 import { useHealthQuery } from '../../api/hooks/useHealthQuery'
 import { MobileBottomNav, type MobileBottomNavLink } from '../../components/ui/MobileBottomNav'
 import { cameraIssueSummary } from '../../features/cameras/cameraHealth'
-import { useTheme } from '../providers/theme-context'
 
 const DESKTOP_NAV_LINKS = [
   { to: '/live', label: 'Live' },
@@ -37,22 +36,23 @@ function systemStatusText(status: string | undefined, isError: boolean): string 
 }
 
 export function AppShell() {
-  const { theme, toggleTheme } = useTheme()
   const healthQuery = useHealthQuery()
   const camerasQuery = useCamerasQuery()
   const cameraIssue = cameraIssueSummary(camerasQuery.data)
   const systemStatus = cameraIssue ?? systemStatusText(healthQuery.data?.status, healthQuery.isError)
-  const systemStatusClassName = !cameraIssue && !healthQuery.isError && healthQuery.data?.status === 'healthy'
-    ? 'app-shell__header-status app-shell__header-status--nominal'
-    : 'app-shell__header-status'
+  const needsAttention = cameraIssue || healthQuery.isError
+    || (healthQuery.data && healthQuery.data.status !== 'healthy')
+  const statusTone = needsAttention ? 'attention' : healthQuery.data ? 'nominal' : 'pending'
 
   return (
     <div className="app-shell">
-      <div className="app-shell__background" />
       <header className="app-shell__topbar">
         <NavLink className="app-shell__brand-link" to="/live" aria-label="HomeSec Live">
-          <p className="app-shell__brand">HomeSec</p>
-          <p className="app-shell__title">Home security</p>
+          <p className="app-shell__brand">
+            <span className="app-shell__brand-mark" aria-hidden="true">HS</span>
+            HomeSec
+          </p>
+          <p className="app-shell__title">Operator console</p>
         </NavLink>
         <nav className="app-shell__nav" aria-label="Primary">
           {DESKTOP_NAV_LINKS.map((link) => (
@@ -62,18 +62,9 @@ export function AppShell() {
           ))}
         </nav>
 
-        <div className="app-shell__header">
-          <NavLink className={systemStatusClassName} to="/system">
-            {systemStatus}
-          </NavLink>
-          <button
-            type="button"
-            className="button button--ghost app-shell__theme-button"
-            onClick={toggleTheme}
-          >
-            {theme === 'dark' ? 'Dark' : 'Light'}
-          </button>
-        </div>
+        <NavLink className={`app-shell__header-status app-shell__header-status--${statusTone}`} to="/system">
+          {systemStatus}
+        </NavLink>
       </header>
 
       <main className="app-shell__content" role="main">

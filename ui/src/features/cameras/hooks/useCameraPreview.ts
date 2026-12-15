@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import {
   apiClient,
@@ -39,18 +39,27 @@ interface StoredPreviewSession {
 export function useCameraPreview(cameraName: string): CameraPreviewState {
   const queryClient = useQueryClient()
   const [sessionState, setSessionState] = useState<StoredPreviewSession | null>(null)
-  const [knownTransport, setKnownTransport] = useState<Pick<PreviewSessionSnapshot, 'camera_name' | 'transport'> | null>(null)
-  const knownTransportRef = useRef(knownTransport)
+  // Filtering unmounts the viewer. Remember only the transport for this camera so a
+  // remount cannot turn a local WebRTC detach into a camera-wide stop.
+  const { data: knownTransport } = useQuery<PreviewSessionSnapshot['transport']>({
+    queryKey: QUERY_KEYS.cameraPreviewTransport(cameraName),
+    queryFn: skipToken,
+    gcTime: Infinity,
+  })
   const [refreshError, setRefreshError] = useState<Error | null>(null)
   const sessionStateRef = useRef<StoredPreviewSession | null>(null)
   const statusRequestSeqRef = useRef(0)
-  const activeCameraRef = useRef(cameraName)
+  const activeCameraRef = useRef<string | null>(cameraName)
   const sessionRevisionRef = useRef(0)
   const refreshesInFlightRef = useRef(0)
 
   useEffect(() => {
     activeCameraRef.current = cameraName
-    sessionRevisionRef.current += 1
+    return () => {
+      // A late start or refresh must not overwrite a remounted viewer's transport.
+      activeCameraRef.current = null
+      sessionRevisionRef.current += 1
+    }
   }, [cameraName])
 
   const storeSession = useCallback((nextSession: PreviewSessionSnapshot) => {
@@ -63,11 +72,9 @@ export function useCameraPreview(cameraName: string): CameraPreviewState {
       statusRequestSeq: statusRequestSeqRef.current,
     }
     sessionStateRef.current = nextState
-    const nextTransport = { camera_name: nextSession.camera_name, transport: nextSession.transport }
-    knownTransportRef.current = nextTransport
-    setKnownTransport(nextTransport)
+    queryClient.setQueryData(QUERY_KEYS.cameraPreviewTransport(nextSession.camera_name), nextSession.transport)
     setSessionState(nextState)
-  }, [])
+  }, [queryClient])
 
   const clearSession = useCallback(() => {
     sessionRevisionRef.current += 1
@@ -75,20 +82,22 @@ export function useCameraPreview(cameraName: string): CameraPreviewState {
     setSessionState(null)
   }, [])
 
-  const startMutation = useMutation<PreviewSessionSnapshot | null, Error>({
+  const startMutation = useMutation<void, Error>({
     mutationFn: async () => {
       const revision = sessionRevisionRef.current
       const nextSession = await apiClient.ensureCameraPreviewActive(cameraName)
-      return revision === sessionRevisionRef.current && cameraName === activeCameraRef.current
-        ? nextSession
-        : null
-    },
-    onSuccess: async (nextSession) => {
-      if (!nextSession) {
-        return
+      if (revision === sessionRevisionRef.current && cameraName === activeCameraRef.current) {
+        setRefreshError(null)
+        storeSession(nextSession)
+      } else if (nextSession.transport === 'webrtc') {
+        // Protect other viewers even if this card disappeared before its first start
+        // completed. A late reply cannot replace a newer viewer's transport.
+        queryClient.setQueryData<PreviewSessionSnapshot['transport']>(
+          QUERY_KEYS.cameraPreviewTransport(cameraName),
+          (known) => known ?? 'webrtc',
+        )
       }
-      setRefreshError(null)
-      storeSession(nextSession)
+      // The publisher may have started even if this viewer has already left.
       await queryClient.invalidateQueries({ queryKey: QUERY_KEYS.cameraPreview(cameraName) })
     },
   })
@@ -133,9 +142,7 @@ export function useCameraPreview(cameraName: string): CameraPreviewState {
     },
   })
   const session = sessionState?.snapshot.camera_name === cameraName ? sessionState.snapshot : null
-  // The publisher transport stays known after this viewer detaches. Scope that
-  // identity to the camera so another camera retains its legacy stop behavior.
-  const isWebRTC = knownTransport?.camera_name === cameraName && knownTransport.transport === 'webrtc'
+  const isWebRTC = (session?.transport ?? knownTransport) === 'webrtc'
   const authorizationExpiresAt = session?.transport === 'webrtc'
     ? session.lease_expires_at ?? session.token_expires_at
     : session?.token_expires_at
@@ -254,8 +261,11 @@ export function useCameraPreview(cameraName: string): CameraPreviewState {
     },
     stop: async () => {
       sessionRevisionRef.current += 1
-      const transport = knownTransportRef.current
-      if (transport?.camera_name === cameraName && transport.transport === 'webrtc') {
+      const active = sessionStateRef.current?.snapshot
+      const transport = active?.camera_name === cameraName
+        ? active.transport
+        : queryClient.getQueryData(QUERY_KEYS.cameraPreviewTransport(cameraName))
+      if (transport === 'webrtc') {
         // WebRTC player cleanup closes this viewer; other viewers keep watching.
         clearSession()
         setRefreshError(null)

@@ -179,14 +179,14 @@ describe('CameraPreviewPanel', () => {
 
     // When: Playback fails and the user explicitly starts another attempt
     act(() => { errorHandler?.('error', { fatal: true }) })
-    await waitFor(() => expect(screen.getByText('Preview playback failed. Restart preview.')).toBeTruthy())
-    fireEvent.click(screen.getByRole('button', { name: 'Show live view' }))
+    await waitFor(() => expect(screen.getByText('Playback failed. Reconnect to try again.')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
 
     // Then: A new player mounts and consumes the same URL instead of retaining the old failure
     await waitFor(() => expect(hlsConstructMock).toHaveBeenCalledTimes(2))
     expect(hlsLoadSourceMock.mock.calls[1]?.[0]).toBe('http://localhost:8081/api/v1/preview/cameras/front/playlist.m3u8')
     expect(container.querySelector('video')).toBeTruthy()
-    expect(screen.queryByText('Preview playback failed. Restart preview.')).toBeNull()
+    expect(screen.queryByText('Playback failed. Reconnect to try again.')).toBeNull()
   })
 
   it('renders disabled preview state from the hook', () => {
@@ -265,7 +265,7 @@ describe('CameraPreviewPanel', () => {
 
     // When: Rendering and using the preview controls
     render(<CameraPreviewPanel cameraName="front" />)
-    await user.click(screen.getByRole('button', { name: 'Show live view' }))
+    await user.click(screen.getByRole('button', { name: 'Reconnect' }))
     await user.click(screen.getByRole('button', { name: 'Stop live view' }))
 
     // Then: The panel forwards button actions to the hook handlers
@@ -283,7 +283,7 @@ describe('CameraPreviewPanel', () => {
     render(<CameraPreviewPanel cameraName="front" showTalkControl={false} />)
 
     // Then: Preview controls remain while push-to-talk is not mounted
-    expect(screen.getByRole('button', { name: 'Show live view' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Hold to talk' })).toBeNull()
     expect(usePushToTalkMock).not.toHaveBeenCalled()
   })
@@ -453,6 +453,7 @@ describe('CameraPreviewPanel', () => {
 
     // When: The user tries the ordinary Stop control after detaching
     render(<CameraPreviewPanel cameraName="front" showTalkControl={false} />)
+    expect(screen.getByRole('button', { name: 'Show live view' })).toBeTruthy()
     const stopButton = screen.getByRole('button', { name: 'Stop live view' })
     await user.click(stopButton)
 
@@ -503,7 +504,7 @@ describe('CameraPreviewPanel', () => {
 
     // Then: The session stays labeled as active instead of regressing to stale idle state
     expect(screen.getByText('Ready')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Show live view' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeTruthy()
   })
 
   it('wires push-to-talk hold and release actions', async () => {

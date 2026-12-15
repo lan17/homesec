@@ -569,7 +569,6 @@ export function ClipsPage() {
       <header className="page__header">
         <div>
           <h1 className="page__title">Events</h1>
-          <p className="page__lead">Review recorded security events and quickly filter what matters.</p>
         </div>
         <Button variant="ghost" onClick={refreshClips} disabled={clipsQuery.isFetching}>
           {clipsQuery.isFetching ? 'Refreshing...' : 'Refresh'}
