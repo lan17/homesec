@@ -239,7 +239,7 @@ fn publish(options: Start, stop: Arc<AtomicBool>) -> Result<()> {
         if packet.stream() == video.index {
             for packet in video_start.accept(packet).into_iter().flatten() {
                 if let Some(encoder) = video_encoder.as_mut() {
-                    let encoded = encoder.push(&packet)?;
+                    let encoded = encoder.push(packet)?;
                     if !encoded.is_empty() && output.is_none() {
                         let parameters = encoder.parameters().ok_or("hls_video_unavailable")?;
                         output = Some(HlsMuxer::open(

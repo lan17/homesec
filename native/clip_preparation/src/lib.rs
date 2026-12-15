@@ -11,7 +11,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyInt},
 };
-use reader::{JpegError, Metadata, Reader, Sample};
+use reader::{JpegError, Metadata, Reader};
 
 create_exception!(homesec._native_media, ClipOpenError, PyOSError);
 
@@ -84,19 +84,12 @@ impl ClipReader {
             .detach(|| self.with_reader(|reader| reader.read_bgr(index)))
             .map_err(PyRuntimeError::new_err)?
             .map_err(PyRuntimeError::new_err)?;
-        Ok(sample.map(
-            |Sample {
-                 data,
-                 width,
-                 height,
-                 timestamp_ms,
-             }| BgrSample {
-                data: PyBytes::new(py, &data).unbind(),
-                width,
-                height,
-                timestamp_ms,
-            },
-        ))
+        Ok(sample.map(|sample| BgrSample {
+            data: PyBytes::new(py, sample.data.as_ref()).unbind(),
+            width: sample.width,
+            height: sample.height,
+            timestamp_ms: sample.timestamp_ms,
+        }))
     }
 
     fn read_jpeg(
@@ -129,19 +122,12 @@ impl ClipReader {
                 }
                 JpegError::Preparation(error) => PyRuntimeError::new_err(error),
             })?;
-        Ok(sample.map(
-            |Sample {
-                 data,
-                 width,
-                 height,
-                 timestamp_ms,
-             }| JpegSample {
-                data: PyBytes::new(py, &data).unbind(),
-                width,
-                height,
-                timestamp_ms,
-            },
-        ))
+        Ok(sample.map(|sample| JpegSample {
+            data: PyBytes::new(py, sample.data.as_ref()).unbind(),
+            width: sample.width,
+            height: sample.height,
+            timestamp_ms: sample.timestamp_ms,
+        }))
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

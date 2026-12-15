@@ -48,7 +48,7 @@ if "--motion" in sys.argv:
 peers = {}
 def reply(payload):
     print(json.dumps(payload), flush=True)
-capture = {'capture_protocol_version':1} if '--shared' in sys.argv else {}
+capture = {'capture_protocol_version':1, 'recording_completion_version':1} if '--shared' in sys.argv else {}
 reply({'event':'ready','media_port':8189,'native_preview':True,**capture})
 for raw in sys.stdin:
     command = json.loads(raw)

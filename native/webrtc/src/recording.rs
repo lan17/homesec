@@ -7,18 +7,25 @@
 //! finalizing it before opening another. Decode is used only to validate
 //! that unfamiliar video formats start with an independently playable picture.
 
+use crate::packet::{MAX_PACKET_BYTES, is_annex_b, take_length_prefixed, trimmed_annex_b_nals};
 use crate::video_decoder::software_video_decoder;
 use ffmpeg::{Rational, Rescale, codec, format, media};
 use ffmpeg_next as ffmpeg;
-use h264_reader::nal::{Nal, RefNal, UnitType, pps::PicParameterSet, sps::SeqParameterSet};
+use h264_reader::nal::{
+    Nal, RefNal, UnitType,
+    pps::PicParameterSet,
+    slice::{SliceHeader, SliceHeaderError},
+    sps::SeqParameterSet,
+};
 use h264_reader::rbsp::BitRead;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const COMPLETION_KEY: &CStr = c"org.homesec.completion";
 const MAX_EXTRA_BYTES: i32 = 64 * 1024;
 const IO_BUFFER_BYTES: usize = 32 * 1024;
 const MAX_STREAM_DTS_REGRESSION_MS: i64 = 50;
@@ -41,6 +48,22 @@ pub struct StreamConfig {
 }
 
 impl StreamConfig {
+    /// Check optional history before committing anything to the MP4. A damaged
+    /// earlier picture must not prevent a clean live start at the next IDR.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn accepts_buffered_video(
+        &self,
+        packet: &ffmpeg::Packet,
+        require_picture: bool,
+    ) -> bool {
+        let (Some(VideoConfig::H264(config)), Some(data)) = (&self.video, packet.data()) else {
+            return false;
+        };
+        config
+            .validate_packet(data, packet.is_key(), require_picture || packet.is_key())
+            .is_ok()
+    }
+
     pub fn copy(parameters: codec::Parameters, time_base: Rational) -> Result<Self> {
         if time_base.numerator() <= 0 || time_base.denominator() <= 0 {
             return Err("recording_parameters_invalid");
@@ -147,7 +170,7 @@ pub fn initial_video_parameters(
     if parameters.id() == codec::Id::HEVC {
         // RTP supplies Annex B. An in-band complete VPS/SPS/PPS trio supersedes
         // stale SDP. Container-demuxed length-prefixed hvcC stays intact.
-        if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+        if is_annex_b(data) {
             let sets = annex_b_nals(data)?
                 .into_iter()
                 .filter(|nal| matches!(hevc_type(nal), Ok(32..=34)))
@@ -171,7 +194,7 @@ pub fn initial_video_parameters(
     // Container-demuxed AVCC packets retain their existing framing/header.
     // The startup correction applies to RTSP's Annex B access units only.
     if h264.length_bytes.is_some() {
-        h264.validate_packet(data, true)?;
+        h264.validate_packet(data, true, false)?;
         return Ok(parameters);
     }
     let nals = annex_b_nals(data)?;
@@ -290,6 +313,7 @@ struct Stream {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DtsPolicy {
     Strict,
     Wallclock,
@@ -352,6 +376,7 @@ impl Mp4Recorder {
         // preserves both track clocks, including nonzero camera A/V offsets.
         let mut options = ffmpeg::Dictionary::new();
         options.set("movie_timescale", &movie_timescale.to_string());
+        options.set("movflags", "use_metadata_tags");
         output
             .write_header_with(options)
             .map_err(|_| "recording_header_failed")?;
@@ -422,7 +447,9 @@ impl Mp4Recorder {
         let keyframe = packet.is_key();
         if let Some(video) = &stream.video {
             match video {
-                VideoConfig::H264(config) => config.validate_packet(data, keyframe)?,
+                VideoConfig::H264(config) => {
+                    config.validate_packet(data, keyframe, false)?;
+                }
                 VideoConfig::Hevc(config) => {
                     let picture = config.validate_packet(data, keyframe)?;
                     if !self.started && keyframe {
@@ -502,6 +529,26 @@ impl Mp4Recorder {
             return Err("recording_write_failed");
         }
         Ok(WriteOutcome::Written)
+    }
+
+    /// The non-fragmented muxer emits these tags in moov during write_trailer.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn set_completion(&mut self, value: &str) -> Result<()> {
+        let value = CString::new(value).map_err(|_| "recording_completion_invalid")?;
+        // SAFETY: The writer exclusively owns this dictionary. av_dict_set
+        // copies the key and value and updates the muxer's own dictionary slot.
+        let result = unsafe {
+            ffmpeg::ffi::av_dict_set(
+                &raw mut (*self.output.as_mut_ptr()).metadata,
+                COMPLETION_KEY.as_ptr(),
+                value.as_ptr(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err("recording_finalize_failed");
+        }
+        Ok(())
     }
 
     /// Consume the writer to make finalization explicit and impossible twice.
@@ -774,25 +821,55 @@ fn hevc_type(nal: &[u8]) -> Result<u8> {
 struct H264Config {
     length_bytes: Option<usize>,
     parameter_sets: Vec<Vec<u8>>,
+    context: h264_reader::Context,
 }
 
 impl H264Config {
-    fn validate_packet(&self, data: &[u8], keyframe: bool) -> Result<()> {
+    /// Valid parameter sets or access unit delimiters alone do not prove a new picture.
+    fn validate_packet(&self, data: &[u8], keyframe: bool, require_picture: bool) -> Result<()> {
         let nals = match self.length_bytes {
             Some(length_bytes) => length_prefixed_nals(data, length_bytes)?,
             None => annex_b_nals(data)?,
         };
         validate_idr_slices(&nals, keyframe)?;
+        let mut picture = false;
         for nal in nals {
             match nal[0] & 31 {
+                1 | 2 | 5 if require_picture => {
+                    let unit = RefNal::new(nal, &[], true);
+                    let header = unit.header().map_err(|_| "recording_packet_invalid")?;
+                    let mut bits = unit.rbsp_bits();
+                    picture |= match SliceHeader::from_bits(&self.context, &mut bits, header) {
+                        Ok((slice, ..)) => slice.first_mb_in_slice == 0,
+                        // h264-reader 0.8 stops at list 1 of an explicit B weight
+                        // table. The preceding fields are valid. Stream copy only
+                        // needs the primary slice and remaining picture data.
+                        Err(SliceHeaderError::UnsupportedSyntax("B frame"))
+                            if matches!(bits.has_more_rbsp_data("slice_header"), Ok(true)) =>
+                        {
+                            starts_picture(&unit)?
+                        }
+                        Err(_) => return Err("recording_packet_invalid"),
+                    };
+                }
                 7 | 8 if !self.parameter_sets.iter().any(|original| original == nal) => {
                     return Err("recording_parameters_changed");
                 }
                 _ => {}
             }
         }
+        if require_picture && !picture {
+            return Err("recording_packet_invalid");
+        }
         Ok(())
     }
+}
+
+fn starts_picture(nal: &RefNal<'_>) -> Result<bool> {
+    nal.rbsp_bits()
+        .read_ue("first_mb_in_slice")
+        .map(|first_mb| first_mb == 0)
+        .map_err(|_| "recording_packet_invalid")
 }
 
 fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
@@ -805,14 +882,10 @@ fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
         idr = true;
         let nal = RefNal::new(bytes, &[], true);
         nal.header().map_err(|_| "recording_packet_invalid")?;
-        let first_mb = nal
-            .rbsp_bits()
-            .read_ue("first_mb_in_slice")
-            .map_err(|_| "recording_packet_invalid")?;
         // Search every slice: valid arbitrary slice order can place the
         // primary slice later. An RTP marker/key flag alone cannot prove it
         // arrived, even when packet sequence numbers remain contiguous.
-        primary_slice |= first_mb == 0;
+        primary_slice |= starts_picture(&nal)?;
     }
     if (keyframe || idr) && !primary_slice {
         return Err("recording_packet_invalid");
@@ -823,17 +896,10 @@ fn validate_idr_slices(nals: &[&[u8]], keyframe: bool) -> Result<()> {
 fn length_prefixed_nals(mut data: &[u8], length_bytes: usize) -> Result<Vec<&[u8]>> {
     let mut nals = Vec::new();
     while !data.is_empty() {
-        let size = data.get(..length_bytes).ok_or("recording_packet_invalid")?;
-        let length = size
-            .iter()
-            .fold(0_usize, |length, byte| (length << 8) | usize::from(*byte));
-        data = &data[length_bytes..];
-        let nal = data.get(..length).ok_or("recording_packet_invalid")?;
-        if nal.is_empty() || nals.len() >= 1024 {
+        if nals.len() >= 1024 {
             return Err("recording_packet_invalid");
         }
-        nals.push(nal);
-        data = &data[length..];
+        nals.push(take_length_prefixed(&mut data, length_bytes).ok_or("recording_packet_invalid")?);
     }
     Ok(nals)
 }
@@ -845,33 +911,23 @@ fn validate_h264(extra: &[u8], width: u32, height: u32) -> Result<H264Config> {
         h264_reader::avcc::AvcDecoderConfigurationRecord::try_from(extra)
             .map_err(|_| "recording_parameters_invalid")?;
         length_bytes = Some(usize::from(extra[4] & 3) + 1);
-        let mut offset = 6;
+        let mut rest = extra.get(6..).ok_or("recording_parameters_invalid")?;
         let mut nals = Vec::new();
         for group in 0..2 {
-            let count = if group == 1 {
-                let count = *extra.get(offset).ok_or("recording_parameters_invalid")?;
-                offset += 1;
-                count
-            } else {
+            let count = if group == 0 {
                 extra[5] & 31
+            } else {
+                let (&count, tail) = rest.split_first().ok_or("recording_parameters_invalid")?;
+                rest = tail;
+                count
             };
             if count == 0 {
                 return Err("recording_parameters_invalid");
             }
             for _ in 0..count {
-                let bytes = extra
-                    .get(offset..offset + 2)
-                    .ok_or("recording_parameters_invalid")?;
-                let length = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-                offset += 2;
-                let nal = extra
-                    .get(offset..offset + length)
-                    .ok_or("recording_parameters_invalid")?;
-                if nal.is_empty() {
-                    return Err("recording_parameters_invalid");
-                }
-                nals.push(nal);
-                offset += length;
+                nals.push(
+                    take_length_prefixed(&mut rest, 2).ok_or("recording_parameters_invalid")?,
+                );
             }
         }
         nals
@@ -920,34 +976,21 @@ fn validate_h264(extra: &[u8], width: u32, height: u32) -> Result<H264Config> {
     }
     Ok(H264Config {
         length_bytes,
+        context,
         parameter_sets: nals.into_iter().map(<[u8]>::to_vec).collect(),
     })
 }
 
-fn annex_b_nals(mut data: &[u8]) -> Result<Vec<&[u8]>> {
+fn annex_b_nals(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if !data.is_empty() && !is_annex_b(data) {
+        return Err("recording_parameters_invalid");
+    }
     let mut nals = Vec::new();
-    while !data.is_empty() {
-        let prefix = if data.starts_with(&[0, 0, 0, 1]) {
-            4
-        } else if data.starts_with(&[0, 0, 1]) {
-            3
-        } else {
-            return Err("recording_parameters_invalid");
-        };
-        data = &data[prefix..];
-        let end = data
-            .windows(3)
-            .position(|bytes| bytes == [0, 0, 1])
-            .unwrap_or(data.len());
-        let mut nal = &data[..end];
-        while nal.last() == Some(&0) {
-            nal = &nal[..nal.len() - 1];
-        }
+    for nal in trimmed_annex_b_nals(data) {
         if nal.is_empty() || nals.len() >= 1024 {
             return Err("recording_parameters_invalid");
         }
         nals.push(nal);
-        data = &data[end..];
     }
     Ok(nals)
 }
@@ -1007,6 +1050,8 @@ mod tests {
     enum FinalizationFault {
         Seek,
         Flush,
+        #[cfg(unix)]
+        Sync,
     }
 
     struct FailedFinalization {
@@ -1036,6 +1081,21 @@ mod tests {
             }
             self.bytes.seek(position)
         }
+    }
+
+    #[test]
+    fn explicit_weighted_b_picture_can_continue_buffered_video() {
+        // Given: The 160x120 H.264 fixture's SPS and a PPS selecting explicit B weights.
+        let extra = [
+            0, 0, 0, 1, 0x67, 0x64, 0, 0x0a, 0xac, 0xd9, 0x42, 0x84, 0x7e, 0x5c, 0x04, 0x40, 0, 0,
+            3, 0, 0x40, 0, 0, 6, 3, 0xc4, 0x89, 0x65, 0x80, 0, 0, 0, 1, 0x68, 0xef, 0x4f, 0xcb,
+        ];
+        let config = validate_h264(&extra, 160, 120).unwrap();
+        // When: The first B slice uses default weights for both reference lists.
+        let picture = [0, 0, 1, 0x41, 0x9e, 0x41, 0x46, 0x08, 0xef, 0xfc, 0x89];
+        // Then: Explicit weighting is valid for stream copy. A cut-off header still fails.
+        assert_eq!(config.validate_packet(&picture, false, true), Ok(()));
+        assert!(config.validate_packet(&picture[..7], false, true).is_err());
     }
 
     #[test]
@@ -1075,12 +1135,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_trailer_seek_or_writer_flush_cannot_report_a_completed_clip() {
-        // Given: Real H.264 and a writer which refuses a trailer seek or final flush.
+    fn failed_trailer_seek_writer_flush_or_file_sync_cannot_report_a_completed_clip() {
+        // Given: Real H.264 and a writer which refuses a trailer seek, flush or file sync.
         ffmpeg::init().unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/recording/h264-aac-bframes.mp4");
-        for fault in [FinalizationFault::Seek, FinalizationFault::Flush] {
+        for fault in [
+            FinalizationFault::Seek,
+            FinalizationFault::Flush,
+            #[cfg(unix)]
+            FinalizationFault::Sync,
+        ] {
             let mut input = format::input(&path).unwrap();
             let stream = input.stream(0).unwrap();
             let video = StreamConfig::copy(stream.parameters(), stream.time_base()).unwrap();
@@ -1089,6 +1154,12 @@ mod tests {
                 fault,
             };
             let mut recorder = Mp4Recorder::from_writer(writer, video, None).unwrap();
+            #[cfg(unix)]
+            if matches!(fault, FinalizationFault::Sync) {
+                // A socket is a real descriptor on which fsync always fails.
+                let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+                recorder.file = Some(File::from(std::os::fd::OwnedFd::from(socket)));
+            }
             let (_, first) = input.packets().next().unwrap();
             // When: A keyframe reaches the writer and the actual MP4 muxer finalizes it.
             assert_eq!(
@@ -1102,7 +1173,8 @@ mod tests {
                 }),
                 Ok(WriteOutcome::Written)
             );
-            // Then: The caller cannot publish a completed clip after either failure.
+            recorder.set_completion("test trailer metadata").unwrap();
+            // Then: A metadata-bearing trailer still cannot authorize publication after a failure.
             assert_eq!(recorder.finish(), Err("recording_finalize_failed"));
         }
     }

@@ -131,6 +131,9 @@ class _SlowShutdownComponent:
 
 
 class _FailOnRetentionPipeline:
+    def start_recovery(self) -> None:
+        pass
+
     def __init__(self) -> None:
         self.retention_requested = False
 

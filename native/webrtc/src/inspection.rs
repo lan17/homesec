@@ -77,12 +77,19 @@ enum Operation {
     InspectCapabilities {
         #[serde(default)]
         report_capture_protocol: bool,
+        #[serde(default)]
+        report_wallclock_aac_pre_roll: bool,
         backend: Option<String>,
         device: Option<String>,
     },
     InspectMetadata {
         #[serde(flatten)]
         input: InputRequest,
+    },
+    InspectCompletion {
+        root: String,
+        filename: String,
+        operation_timeout_s: f64,
     },
     InspectDecode {
         #[serde(flatten)]
@@ -121,6 +128,10 @@ struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     capture_protocol_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wallclock_aac_pre_roll: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording_completion_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     inspection: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<&'static str>,
@@ -133,6 +144,9 @@ pub(crate) enum Evidence {
         capabilities: inspection_hardware::Capabilities,
     },
     Metadata(Metadata),
+    Completion {
+        completion: Option<crate::completion::Completion>,
+    },
     Decode {
         frames_decoded: usize,
         backend: String,
@@ -336,21 +350,26 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     let operation_cancel = Arc::clone(&cancel);
                     let (send, receive) = mpsc::sync_channel(1);
                     let worker = thread::spawn(move || {
-                        let version = matches!(
-                            request.operation,
-                            Operation::InspectCapabilities {
-                                report_capture_protocol: true,
-                                ..
-                            }
-                        )
-                        .then_some(protocol::CAPTURE_PROTOCOL_VERSION);
-                        let outcome =
-                            execute(request.operation, operation_cancel).map_err(normalized);
                         let mut reply = Reply {
                             request_id: request.request_id,
-                            capture_protocol_version: version,
                             ..Reply::default()
                         };
+                        // Older supervisors reject unknown fields in inspection replies.
+                        if let Operation::InspectCapabilities {
+                            report_capture_protocol,
+                            report_wallclock_aac_pre_roll,
+                            ..
+                        } = &request.operation
+                        {
+                            reply.capture_protocol_version = report_capture_protocol
+                                .then_some(protocol::CAPTURE_PROTOCOL_VERSION);
+                            reply.recording_completion_version =
+                                report_capture_protocol.then_some(crate::completion::VERSION);
+                            reply.wallclock_aac_pre_roll =
+                                report_wallclock_aac_pre_roll.then_some(true);
+                        }
+                        let outcome =
+                            execute(request.operation, operation_cancel).map_err(normalized);
                         match outcome {
                             Ok(evidence) => {
                                 reply.ok = true;
@@ -420,6 +439,16 @@ fn execute(operation: Operation, cancel: Arc<AtomicBool>) -> Result<Evidence> {
         }
         Operation::InspectMetadata { input } => {
             metadata(&input.open(cancel, false)?).map(Evidence::Metadata)
+        }
+        Operation::InspectCompletion {
+            root,
+            filename,
+            operation_timeout_s,
+        } => {
+            let deadline = Instant::now() + seconds(operation_timeout_s)?;
+            let completion =
+                crate::completion::inspect(Path::new(&root), &filename, deadline, cancel)?;
+            Ok(Evidence::Completion { completion })
         }
         Operation::InspectDecode {
             input,
@@ -923,54 +952,28 @@ fn observe_timing(
 }
 /// Count malformed SEI payload lengths without exposing media or log text.
 fn truncated_sei(bytes: &[u8]) -> usize {
-    let mut nals = Vec::new();
-    if bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]) {
-        let mut starts = Vec::new();
-        let mut index = 0;
-        while index + 3 <= bytes.len() {
-            let length = if bytes[index..].starts_with(&[0, 0, 0, 1]) {
-                4
-            } else if bytes[index..].starts_with(&[0, 0, 1]) {
-                3
-            } else {
-                index += 1;
-                continue;
-            };
-            starts.push((index, index + length));
-            index += length;
-        }
-        for (index, &(_, start)) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).map_or(bytes.len(), |&(end, _)| end);
-            nals.push(&bytes[start..end]);
-        }
-    } else {
-        // Container-demuxed AVC packets use bounded length prefixes. Discover
-        // the framing only when every declared NAL exactly covers this packet.
-        for prefix in (1..=4).rev() {
-            let mut candidate = Vec::new();
-            let mut index = 0;
-            while index + prefix <= bytes.len() {
-                let length = bytes[index..index + prefix]
-                    .iter()
-                    .fold(0_usize, |length, byte| (length << 8) | usize::from(*byte));
-                index += prefix;
-                if length == 0 || length > bytes.len() - index {
-                    break;
-                }
-                candidate.push(&bytes[index..index + length]);
-                index += length;
-            }
-            if index == bytes.len() && !candidate.is_empty() {
-                nals = candidate;
-                break;
-            }
+    if crate::packet::is_annex_b(bytes) {
+        return count_truncated_sei(crate::packet::annex_b_nals(bytes));
+    }
+    // Container-demuxed AVC packets use one to four length bytes. Prefer
+    // the widest framing with at least one NAL and no leftover bytes.
+    for prefix in (1..=4).rev() {
+        let mut rest = bytes;
+        let Some(first) = crate::packet::take_length_prefixed(&mut rest, prefix) else {
+            continue;
+        };
+        let more = std::iter::from_fn(|| crate::packet::take_length_prefixed(&mut rest, prefix));
+        let count = count_truncated_sei(std::iter::once(first).chain(more));
+        if rest.is_empty() {
+            return count;
         }
     }
+    0
+}
+
+fn count_truncated_sei<'a>(nals: impl Iterator<Item = &'a [u8]>) -> usize {
     let mut count = 0;
-    for nal in nals
-        .into_iter()
-        .filter(|nal| nal.first().is_some_and(|byte| byte & 31 == 6))
-    {
+    for nal in nals.filter(|nal| nal.first().is_some_and(|byte| byte & 31 == 6)) {
         let mut payload = Vec::with_capacity(nal.len());
         let mut zeroes = 0;
         for &byte in &nal[1..] {
@@ -1056,8 +1059,7 @@ fn overlap(
             };
             let mut input = match request.open(
                 Arc::clone(&cancel),
-                matches!(role.kind, RoleKind::Recording)
-                    && role.timestamp_mode == TimestampMode::Wallclock,
+                role.timestamp_mode == TimestampMode::Wallclock,
             ) {
                 Ok(input) => input,
                 Err(error) => {
@@ -1635,5 +1637,32 @@ mod tests {
         ];
         // Then: Both malformed payloads count once, and an ordinary payload does not.
         assert_eq!(signals, [1, 1, 0]);
+    }
+
+    #[test]
+    fn sei_diagnostics_require_the_last_length_to_have_a_payload() {
+        // Given: A valid length prefix around a truncated SEI type 764 payload.
+        let mut bytes = vec![0, 0, 0, 8, 6, 255, 255, 254, 30, 1, 2, 0x80];
+        let complete = truncated_sei(&bytes);
+        // When: Another length field has no corresponding NAL.
+        bytes.extend_from_slice(&[0, 0, 0, 3]);
+        let incomplete = truncated_sei(&bytes);
+        // Then: Only complete packet framing provides reliable diagnostic evidence.
+        assert_eq!(complete, 1);
+        assert_eq!(incomplete, 0);
+    }
+
+    #[test]
+    fn sei_diagnostics_keep_zero_bytes_in_payload_lengths() {
+        // Given: Two complete SEIs ending in zero, around one truncated SEI.
+        let complete = [6, 255, 255, 254, 2, 1, 0];
+        let mut bytes = vec![0, 0, 1];
+        bytes.extend_from_slice(&complete);
+        bytes.extend_from_slice(&[0, 0, 0, 1, 6, 255, 255, 254, 2, 1, 0, 0, 1]);
+        bytes.extend_from_slice(&complete);
+        // When: Inspecting the raw payloads across both Annex B prefix widths.
+        let signals = truncated_sei(&bytes);
+        // Then: Only the middle SEI is missing a byte.
+        assert_eq!(signals, 1);
     }
 }

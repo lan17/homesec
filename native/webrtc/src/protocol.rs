@@ -1,3 +1,4 @@
+use crate::motion::{MotionConfig, MotionDetector, MotionObservation};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CONTROL_BYTES: usize = 256 * 1024;
@@ -22,6 +23,31 @@ pub struct NativeOperationSettings {
     pub recording_sensitivity_factor: f64,
 }
 
+impl NativeOperationSettings {
+    pub(crate) fn into_detector(self) -> Result<MotionDetector, &'static str> {
+        let config = MotionConfig {
+            pixel_threshold: self.pixel_threshold,
+            min_changed_pct: self.min_changed_pct,
+            blur_kernel: self.blur_kernel,
+            recording_sensitivity_factor: self.recording_sensitivity_factor,
+        };
+        // The detector preserves Python's infinity comparisons. Only finite
+        // settings and thresholds are valid on the worker protocol.
+        if !config.min_changed_pct.is_finite()
+            || !config.recording_sensitivity_factor.is_finite()
+            || !config.recording_threshold().is_finite()
+        {
+            return Err("invalid_motion_config");
+        }
+        MotionDetector::new(config).map_err(|_| "invalid_motion_config")
+    }
+}
+
+pub(crate) fn valid_motion_read(timeout: f64, threshold: Option<f64>) -> bool {
+    (0.0..=120.0).contains(&timeout)
+        && threshold.is_none_or(|value| value.is_finite() && value >= 0.0)
+}
+
 #[derive(Serialize)]
 pub struct Observation {
     pub changed_pixels: usize,
@@ -29,14 +55,24 @@ pub struct Observation {
     pub motion: bool,
 }
 
-impl From<crate::motion::MotionObservation> for Observation {
-    fn from(value: crate::motion::MotionObservation) -> Self {
+impl From<MotionObservation> for Observation {
+    fn from(value: MotionObservation) -> Self {
         Self {
             changed_pixels: value.changed_pixels,
             changed_pct: value.changed_pct,
             motion: value.motion,
         }
     }
+}
+
+/// The same negotiated timing fields travel with each shared consumer.
+/// Missing fields preserve the original camera-clock protocol.
+#[derive(Clone, Copy, Default, Deserialize)]
+pub struct CaptureTiming {
+    #[serde(default)]
+    pub timestamp_mode: RecordingTimestampMode,
+    #[serde(default)]
+    pub repair_small_stream_dts: bool,
 }
 
 #[derive(Deserialize)]
@@ -47,10 +83,17 @@ pub enum Operation {
         connect_timeout_s: Option<f64>,
         io_timeout_s: Option<f64>,
         preview_settings: Option<PreviewSettings>,
+        #[serde(flatten)]
+        timing: CaptureTiming,
     },
     StartMotion {
         motion_id: Option<String>,
         rtsp_url: String,
+        #[serde(default)]
+        pre_roll_s: f64,
+        audio_mode: Option<RecordingAudioMode>,
+        #[serde(flatten)]
+        timing: CaptureTiming,
         motion_config: NativeOperationSettings,
         frame_queue_size: usize,
         connect_timeout_s: f64,
@@ -70,13 +113,14 @@ pub enum Operation {
     },
     StartRecording {
         recording_id: String,
+        completion_camera: Option<String>,
+        #[serde(default)]
+        use_pre_roll: bool,
         rtsp_url: String,
         output_path: String,
         audio_mode: RecordingAudioMode,
-        #[serde(default)]
-        timestamp_mode: RecordingTimestampMode,
-        #[serde(default)]
-        repair_small_stream_dts: bool,
+        #[serde(flatten)]
+        timing: CaptureTiming,
         connect_timeout_s: f64,
         io_timeout_s: f64,
     },
@@ -168,6 +212,8 @@ pub struct Reply {
     pub recording_finished: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_finalized: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_completion: Option<crate::completion::Completion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,5 +322,42 @@ pub fn output(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> 
     match acknowledgement.recv_timeout(Duration::from_millis(500)) {
         Ok(true) => Ok(()),
         _ => Err("control_output_failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_settings_refuse_nonfinite_values_at_the_worker_boundary() {
+        // Given: The detector itself allows infinity for Python parity.
+        for (minimum, sensitivity) in [(f64::INFINITY, 1.0), (1.0, f64::INFINITY)] {
+            let settings = NativeOperationSettings {
+                pixel_threshold: 10,
+                min_changed_pct: minimum,
+                blur_kernel: 0,
+                recording_sensitivity_factor: sensitivity,
+            };
+            // When: Either worker constructs the detector from protocol settings.
+            let result = settings.into_detector();
+            // Then: The same refusal is returned before opening the camera.
+            assert!(matches!(result, Err("invalid_motion_config")));
+        }
+    }
+
+    #[test]
+    fn motion_reads_and_discards_accept_only_bounded_waits_and_finite_thresholds() {
+        // Given: Both queue operations use the same wait limit, but only reads have thresholds.
+        // When: A wait or threshold is outside its allowed range.
+        for value in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(!valid_motion_read(value, None));
+            assert!(!valid_motion_read(0.0, Some(value)));
+        }
+        // Then: Both wait endpoints are inclusive and thresholds can exceed 100 percent.
+        assert!(!valid_motion_read(121.0, None));
+        assert!(valid_motion_read(120.0, None));
+        assert!(valid_motion_read(0.0, Some(0.0)));
+        assert!(valid_motion_read(120.0, Some(101.0)));
     }
 }

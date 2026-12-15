@@ -1,15 +1,22 @@
 //! Source-owned compressed packet fanout. Decode, disk I/O and WebRTC each
 //! consume independent bounded queues; none runs on the camera input thread.
+mod pre_roll;
+
+use self::pre_roll::{History, Replay};
 use crate::camera_input::{
     CameraInput, Event as CameraEvent, MAX_PROBE_PACKETS, MediaReadEnd, Metadata,
     PREVIEW_STARTUP_TIMEOUT,
 };
+use crate::completion::{Completion, Identity};
 use crate::decode::{GrayDecoder, GrayFrame};
-use crate::motion::{MotionConfig, MotionDetector};
-use crate::preview::{AudioTranscoder, VideoTranscoder};
+use crate::motion::MotionDetector;
+use crate::packet::{MAX_PACKET_BYTES, take_length_prefixed, trimmed_annex_b_nals};
+use crate::preview::{
+    AUDIO_CLOCK, AudioTranscoder, MAX_AUDIO_PACKET_BYTES, VIDEO_CLOCK, VideoTranscoder,
+};
 use crate::protocol::{
-    Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode, RecordingTimestampMode,
-    Reply, Request,
+    CaptureTiming, Operation, PreviewSettings, PreviewVideoCodec, RecordingAudioMode,
+    RecordingTimestampMode, Reply, Request,
 };
 use crate::recording::{
     DtsPolicy, EncodedPacket, Mp4Recorder, StreamConfig, Track, copy_packet_duration,
@@ -24,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const PACKETS: usize = 16;
 const MAX_STREAMS: usize = 2;
@@ -43,13 +50,43 @@ struct Consumer {
     failure: Failure,
     audio: bool,
 }
+
+#[derive(Clone)]
 struct Packet {
     track: Track,
-    packet: ffmpeg::Packet,
+    packet: Arc<ffmpeg::Packet>,
 }
+
+enum Subscription {
+    Motion(Option<History>),
+    Recording {
+        audio: RecordingAudioMode,
+        use_pre_roll: bool,
+    },
+    Preview {
+        audio: bool,
+    },
+}
+
+struct Feed {
+    packets: mpsc::Receiver<Packet>,
+    hub: Arc<Mutex<Hub>>,
+    failure: Failure,
+    replay: Replay,
+}
+
+impl Consumer {
+    fn enqueue(&self, track: Track, packet: Arc<ffmpeg::Packet>) {
+        if self.sender.try_send(Packet { track, packet }).is_err() {
+            fail(&self.failure, "media_queue_overflow");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Hub {
     metadata: Option<Metadata>,
+    history: Option<History>,
     recording_input_end: Option<MediaReadEnd>,
     consumers: HashMap<String, Consumer>,
 }
@@ -59,27 +96,40 @@ impl Hub {
             CameraEvent::Ready(metadata) => self.metadata = Some(metadata),
             CameraEvent::ReadEnded(end) => {
                 self.recording_input_end = Some(end);
-                // Keep queued packets available in decode order, but signal
-                // disconnection when every accepted packet has been consumed.
+                self.history = None;
+                // Only recorders drain on disconnect. Tell live consumers why the
+                // camera stopped before dropping their senders.
+                for id in ["motion", "preview"] {
+                    if let Some(consumer) = self.consumers.get(id) {
+                        fail(&consumer.failure, end.code());
+                    }
+                }
                 self.consumers.clear();
             }
             CameraEvent::Packet { track, packet } => {
-                // av_packet_ref clones share immutable compressed storage. A
-                // full consumer fails independently; camera reads never wait.
-                for consumer in self.consumers.values() {
-                    if track == Track::Audio && !consumer.audio {
-                        continue;
-                    }
-                    if consumer
-                        .sender
-                        .try_send(Packet {
-                            track,
-                            packet: packet.clone(),
-                        })
-                        .is_err()
-                    {
-                        fail(&consumer.failure, "media_queue_overflow");
-                    }
+                let history = self
+                    .history
+                    .as_mut()
+                    .filter(|history| history.accepts(track));
+                let mut recipients = self
+                    .consumers
+                    .values()
+                    .filter(|consumer| track == Track::Video || consumer.audio);
+                let last = recipients.next();
+                if last.is_none() && history.is_none() {
+                    return;
+                }
+                // ffmpeg::Packet::clone copies the bytes. Give the final
+                // recipient the original Arc so a lone decoder owns it on receipt.
+                let packet = Arc::new(packet);
+                if let Some(history) = history {
+                    history.push(track, &packet, Instant::now());
+                }
+                for consumer in recipients {
+                    consumer.enqueue(track, Arc::clone(&packet));
+                }
+                if let Some(last) = last {
+                    last.enqueue(track, packet);
                 }
             }
         }
@@ -87,16 +137,49 @@ impl Hub {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum InputMode {
-    Shared,
-    Wallclock,
-    CompatibleRecording,
+    Capture(DtsPolicy),
     Preview,
+}
+
+// The first consumer selects the demux clock, even for preview-first startup.
+// Key by the writer policy so a later recorder joins the validated input.
+impl From<CaptureTiming> for DtsPolicy {
+    fn from(timing: CaptureTiming) -> Self {
+        match (timing.timestamp_mode, timing.repair_small_stream_dts) {
+            (RecordingTimestampMode::Wallclock, _) => Self::Wallclock,
+            (RecordingTimestampMode::Stream, true) => Self::CompatibleStream,
+            (RecordingTimestampMode::Stream, false) => Self::Strict,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct InputKey {
     url: String,
     mode: InputMode,
+}
+
+// Libavformat can assign one wall-clock tick to several packets in a burst.
+// Separate ties before preview and history see them. Preserve actual rewinds
+// so the recorder can discard history from the previous timeline.
+fn separate_wallclock_ticks(
+    packet: &mut ffmpeg::Packet,
+    previous: &mut Option<(i64, i64)>,
+) -> Result<()> {
+    let (Some(dts), Some(pts)) = (packet.dts(), packet.pts()) else {
+        return Ok(());
+    };
+    let mut adjusted = dts;
+    if let Some((raw, last)) = *previous
+        && raw <= dts
+        && dts <= last
+    {
+        adjusted = last.checked_add(1).ok_or("recording_timestamp_invalid")?;
+        packet.set_dts(Some(adjusted));
+        packet.set_pts(Some(pts.max(adjusted)));
+    }
+    *previous = Some((dts, adjusted));
+    Ok(())
 }
 
 struct Input {
@@ -141,11 +224,12 @@ struct DetectionResult {
     token: u64,
     reply: Reply,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RecordingState {
     started: bool,
     finished: bool,
     finalized: bool,
+    completion: Option<Completion>,
 }
 struct Recording {
     input: InputKey,
@@ -222,7 +306,7 @@ pub struct SharedRuntime {
     read: Option<PendingMotion>,
     pending_motion_start: Option<(Request, Instant)>,
     recordings: HashMap<String, Recording>,
-    completed: VecDeque<(String, bool)>,
+    completed: VecDeque<(String, RecordingState)>,
     preview: Option<Preview>,
     retired_motion: Option<JoinHandle<()>>,
     retired_preview: Option<JoinHandle<()>>,
@@ -252,9 +336,13 @@ impl SharedRuntime {
         id: &str,
         connect: Duration,
         io: Duration,
-        audio: bool,
-        queue_depth: usize,
-    ) -> Result<(mpsc::Receiver<Packet>, Arc<Mutex<Hub>>, Failure)> {
+        subscription: Subscription,
+    ) -> Result<Feed> {
+        let audio = match subscription {
+            Subscription::Motion(_) => false,
+            Subscription::Recording { audio, .. } => audio != RecordingAudioMode::None,
+            Subscription::Preview { audio } => audio,
+        };
         if self.retiring_inputs.contains_key(id) {
             return Err("camera_session_budget_exceeded");
         }
@@ -262,9 +350,9 @@ impl SharedRuntime {
             if !self.retiring_inputs.is_empty() {
                 return Err("camera_session_budget_exceeded");
             }
-            // The two shared stream slots cover main/substream. Each dedicated
-            // mode gets a private session.
-            let limit = if input.mode == InputMode::Shared {
+            // Only the main recording URL uses a compatibility policy.
+            // The default policy can serve distinct main and substream URLs.
+            let limit = if input.mode == InputMode::Capture(DtsPolicy::Strict) {
                 MAX_STREAMS
             } else {
                 1
@@ -281,12 +369,17 @@ impl SharedRuntime {
             let hub = Arc::new(Mutex::new(Hub::default()));
             let sink = Arc::clone(&hub);
             let waker = Arc::clone(&self.waker);
-            let independent_recording = matches!(
+            let drain_on_end = matches!(
                 input.mode,
-                InputMode::CompatibleRecording | InputMode::Wallclock
+                InputMode::Capture(DtsPolicy::CompatibleStream | DtsPolicy::Wallclock)
             );
-            let deliver = move |event| {
-                if independent_recording || !matches!(event, CameraEvent::ReadEnded(_)) {
+            let wallclock = input.mode == InputMode::Capture(DtsPolicy::Wallclock);
+            let mut last_ticks = [None; 2];
+            let deliver = move |mut event| {
+                if wallclock && let CameraEvent::Packet { track, packet } = &mut event {
+                    separate_wallclock_ticks(packet, &mut last_ticks[*track as usize])?;
+                }
+                if drain_on_end || !matches!(event, CameraEvent::ReadEnded(_)) {
                     sink.lock()
                         .map_err(|_| "camera_input_failed")?
                         .deliver(event);
@@ -295,12 +388,12 @@ impl SharedRuntime {
                 Ok(())
             };
             let source = match input.mode {
-                InputMode::CompatibleRecording | InputMode::Wallclock => {
+                InputMode::Capture(DtsPolicy::CompatibleStream | DtsPolicy::Wallclock) => {
                     CameraInput::start_capture_with_readiness_timeout(
                         input.url.clone(),
                         connect,
                         io,
-                        input.mode == InputMode::Wallclock,
+                        wallclock,
                         recording_startup_timeout(connect, io),
                         deliver,
                     )?
@@ -308,7 +401,7 @@ impl SharedRuntime {
                 InputMode::Preview => {
                     CameraInput::start_preview(input.url.clone(), audio, connect, io, deliver)?
                 }
-                InputMode::Shared if id == "preview" => {
+                InputMode::Capture(DtsPolicy::Strict) if id == "preview" => {
                     // Capture all tracks with the original clock so later consumers can join.
                     CameraInput::start_capture_with_readiness_timeout(
                         input.url.clone(),
@@ -319,7 +412,7 @@ impl SharedRuntime {
                         deliver,
                     )?
                 }
-                InputMode::Shared => {
+                InputMode::Capture(DtsPolicy::Strict) => {
                     CameraInput::start(input.url.clone(), false, connect, io, deliver)?
                 }
             };
@@ -336,11 +429,24 @@ impl SharedRuntime {
         }
         // A cold input releases libavformat's discovery packets as a burst.
         // Already-running inputs keep the normal subscriber queue limit.
-        let queue_depth = if hub.metadata.is_none() {
-            queue_depth.max(MAX_PROBE_PACKETS + PACKETS)
-        } else {
-            queue_depth
-        };
+        let queue_depth =
+            if hub.metadata.is_none() || matches!(subscription, Subscription::Recording { .. }) {
+                MAX_PROBE_PACKETS + PACKETS
+            } else {
+                PACKETS
+            };
+        // Snapshot history and attach the live queue under one lock. No packet can
+        // land between the last buffered packet and the first live one.
+        let mut replay = Replay::default();
+        match subscription {
+            Subscription::Motion(history) => hub.history = history,
+            Subscription::Recording {
+                use_pre_roll: true, ..
+            } if let Some(history) = &mut hub.history => {
+                replay = history.snapshot(Instant::now());
+            }
+            _ => {}
+        }
         let (sender, receiver) = mpsc::sync_channel(queue_depth);
         let failure = Arc::new(Mutex::new(None));
         hub.consumers.insert(
@@ -351,12 +457,20 @@ impl SharedRuntime {
                 audio,
             },
         );
-        Ok((receiver, Arc::clone(&input.hub), failure))
+        Ok(Feed {
+            packets: receiver,
+            hub: Arc::clone(&input.hub),
+            failure,
+            replay,
+        })
     }
     fn unsubscribe(&mut self, key: &InputKey, id: &str) {
         let empty = self.inputs.get(key).is_some_and(|input| {
             input.hub.lock().is_ok_and(|mut hub| {
                 hub.consumers.remove(id);
+                if id == "motion" {
+                    hub.history = None;
+                }
                 hub.consumers.is_empty()
             })
         });
@@ -382,7 +496,8 @@ impl SharedRuntime {
         let retiring = self.retiring_inputs.contains_key(recording_id);
         // This branch has no live writer, including when spawning one failed after subscription.
         reply.recording_finished = Some(retiring || completed.is_some());
-        reply.recording_finalized = Some(completed.is_some_and(|(_, finalized)| *finalized));
+        reply.recording_finalized = Some(completed.is_some_and(|(_, state)| state.finalized));
+        reply.recording_completion = completed.and_then(|(_, state)| state.completion.clone());
         reply.recording_active = Some(retiring);
     }
 
@@ -410,6 +525,9 @@ impl SharedRuntime {
             Operation::StartMotion {
                 motion_id,
                 rtsp_url,
+                pre_roll_s,
+                audio_mode,
+                timing,
                 motion_config,
                 frame_queue_size,
                 connect_timeout_s,
@@ -424,26 +542,24 @@ impl SharedRuntime {
                 }
                 let connect = timeout(connect_timeout_s)?;
                 let io = timeout(io_timeout_s)?;
-                let config = MotionConfig {
-                    pixel_threshold: motion_config.pixel_threshold,
-                    min_changed_pct: motion_config.min_changed_pct,
-                    blur_kernel: motion_config.blur_kernel,
-                    recording_sensitivity_factor: motion_config.recording_sensitivity_factor,
-                };
-                if !config.min_changed_pct.is_finite()
-                    || !config.recording_sensitivity_factor.is_finite()
-                    || !config.recording_threshold().is_finite()
-                {
-                    return Err("invalid_motion_config");
-                }
-                let mut detector =
-                    MotionDetector::new(config).map_err(|_| "invalid_motion_config")?;
+                let mut detector = motion_config.into_detector()?;
                 let input = InputKey {
                     url: rtsp_url,
-                    mode: InputMode::Shared,
+                    mode: InputMode::Capture(timing.into()),
                 };
-                let (packets, hub, failure) =
-                    self.subscribe(&input, "motion", connect, io, false, PACKETS)?;
+                // A timely RTSP handshake can precede the first keyframe by a full GOP.
+                let readiness = if input.mode == InputMode::Capture(DtsPolicy::Strict) {
+                    connect
+                } else {
+                    recording_startup_timeout(connect, io)
+                };
+                let history = History::new(pre_roll_s, audio_mode)?;
+                let Feed {
+                    packets,
+                    hub,
+                    failure,
+                    ..
+                } = self.subscribe(&input, "motion", connect, io, Subscription::Motion(history))?;
                 let frames = Arc::new(Mutex::new(Frames::default()));
                 let (detection, requests) = mpsc::sync_channel(1);
                 let (results, observations) = mpsc::sync_channel(1);
@@ -457,7 +573,7 @@ impl SharedRuntime {
                     .spawn(move || {
                         let outcome = (|| {
                             let metadata =
-                                wait_metadata(&hub, &thread_stop, &thread_failure, connect)?;
+                                wait_metadata(&hub, &thread_stop, &thread_failure, readiness)?;
                             let mut decoder =
                                 GrayDecoder::from_parameters(metadata.video.parameters)?;
                             let mut wait_keyframe = true;
@@ -489,8 +605,8 @@ impl SharedRuntime {
                                     continue;
                                 }
                                 wait_keyframe = false;
-                                decoder.push_packet(
-                                    &packet.packet,
+                                decoder.push_shared_packet(
+                                    packet.packet,
                                     metadata.video.time_base,
                                     |frame| {
                                         if publish_prepared_frame(
@@ -570,22 +686,24 @@ impl SharedRuntime {
             }
             Operation::StartRecording {
                 recording_id,
+                completion_camera,
+                use_pre_roll,
                 rtsp_url,
                 output_path,
                 audio_mode,
-                timestamp_mode,
-                repair_small_stream_dts,
+                timing,
                 connect_timeout_s,
                 io_timeout_s,
             } => {
                 let result = self.start_recording(
                     id.clone(),
                     &recording_id,
+                    completion_camera,
+                    use_pre_roll,
                     rtsp_url,
                     output_path,
                     audio_mode,
-                    timestamp_mode,
-                    repair_small_stream_dts,
+                    timing,
                     connect_timeout_s,
                     io_timeout_s,
                 );
@@ -635,6 +753,7 @@ impl SharedRuntime {
                     });
                     reply.recording_finished = state.as_ref().map(|s| s.finished);
                     reply.recording_finalized = Some(state.as_ref().is_some_and(|s| s.finalized));
+                    reply.recording_completion = state.and_then(|s| s.completion.clone());
                     if let Some(code) = failure_code(&recording.failure) {
                         Err(code)
                     } else {
@@ -660,10 +779,7 @@ impl SharedRuntime {
         seconds: f64,
         threshold: Option<f64>,
     ) -> Option<Reply> {
-        let code = if !seconds.is_finite()
-            || !(0.0..=120.0).contains(&seconds)
-            || threshold.is_some_and(|v| !v.is_finite() || v < 0.0)
-        {
+        let code = if !crate::protocol::valid_motion_read(seconds, threshold) {
             Some("invalid_motion_request")
         } else if self.motion.is_none() {
             Some("motion_not_started")
@@ -782,11 +898,12 @@ impl SharedRuntime {
         &mut self,
         request: String,
         id: &str,
+        completion_camera: Option<String>,
+        use_pre_roll: bool,
         url: String,
         output: String,
         audio: RecordingAudioMode,
-        clock: RecordingTimestampMode,
-        repair_small_stream_dts: bool,
+        timing: CaptureTiming,
         connect_s: f64,
         io_s: f64,
     ) -> Result<()> {
@@ -811,14 +928,12 @@ impl SharedRuntime {
         {
             return Err("recording_path_invalid");
         }
-        let (mode, dts_policy) = match (clock, repair_small_stream_dts) {
-            (RecordingTimestampMode::Wallclock, _) => (InputMode::Wallclock, DtsPolicy::Wallclock),
-            (RecordingTimestampMode::Stream, true) => {
-                (InputMode::CompatibleRecording, DtsPolicy::CompatibleStream)
-            }
-            (RecordingTimestampMode::Stream, false) => (InputMode::Shared, DtsPolicy::Strict),
-        };
-        let startup_timeout = if mode == InputMode::Shared {
+        let identity = completion_camera
+            .map(|camera| Identity::new(id, &path, camera))
+            .transpose()?;
+        let dts_policy = DtsPolicy::from(timing);
+        let mode = InputMode::Capture(dts_policy);
+        let startup_timeout = if mode == InputMode::Capture(DtsPolicy::Strict) {
             connect + io
         } else {
             recording_startup_timeout(connect, io)
@@ -827,13 +942,20 @@ impl SharedRuntime {
         let input = InputKey { url, mode };
         // Libavformat releases its buffered discovery packets as a burst.
         // A recorder preserves those packets without stalling the shared input.
-        let (packets, hub, failure) = self.subscribe(
+        let Feed {
+            packets,
+            hub,
+            failure,
+            replay,
+        } = self.subscribe(
             &input,
             id,
             connect,
             io,
-            audio != RecordingAudioMode::None,
-            MAX_PROBE_PACKETS + PACKETS,
+            Subscription::Recording {
+                audio,
+                use_pre_roll,
+            },
         )?;
         let state = Arc::new(Mutex::new(RecordingState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -846,8 +968,10 @@ impl SharedRuntime {
             .spawn(move || {
                 let outcome = record(
                     packets,
+                    replay,
                     hub,
                     &path,
+                    identity,
                     audio,
                     dts_policy,
                     startup_deadline,
@@ -862,6 +986,7 @@ impl SharedRuntime {
                 if let Ok(mut state) = thread_state.lock() {
                     state.finished = true;
                     state.finalized = outcome.is_ok();
+                    state.completion = outcome.ok().flatten();
                 }
                 let _ = waker.wake();
             })
@@ -911,8 +1036,9 @@ impl SharedRuntime {
         }
         for input in self.inputs.values() {
             if let Some(code) = input.source.failure()
-                && let Ok(hub) = input.hub.lock()
+                && let Ok(mut hub) = input.hub.lock()
             {
+                hub.history = None;
                 for consumer in hub.consumers.values() {
                     fail(&consumer.failure, code);
                 }
@@ -968,12 +1094,15 @@ impl SharedRuntime {
                 reply.recording_active = Some(input_retiring);
                 reply.recording_finished = Some(true);
                 reply.recording_finalized = Some(state.finalized);
+                reply.recording_completion = state.completion.clone();
                 self.replies.push(reply);
                 remove.push(id.clone());
             } else if state.finished
-                && recording.stop.load(Ordering::Acquire)
                 && recording.start_request.is_none()
+                && (state.finalized || recording.stop.load(Ordering::Acquire))
             {
+                // A disconnect can finalize a clip without a stop request.
+                // The supervisor reads its receipt via status alone.
                 remove.push(id.clone());
             }
         }
@@ -982,9 +1111,13 @@ impl SharedRuntime {
         }
         for id in remove {
             if let Some(mut recording) = self.recordings.remove(&id) {
-                let finalized = recording.state.lock().is_ok_and(|state| state.finalized);
+                let state = recording
+                    .state
+                    .lock()
+                    .map(|state| state.clone())
+                    .unwrap_or_default();
                 self.unsubscribe(&recording.input, &id);
-                self.completed.push_back((id.clone(), finalized));
+                self.completed.push_back((id.clone(), state));
                 // A retiring reader still needs its publication receipt. Expire the
                 // oldest detached writer when trimming the bounded replay history.
                 if self.completed.len() > 32
@@ -1010,6 +1143,7 @@ impl SharedRuntime {
         connect: Duration,
         io: Duration,
         settings: PreviewSettings,
+        timing: CaptureTiming,
     ) -> Result<()> {
         reap_worker(&mut self.retired_preview);
         if self.preview.is_some() || self.retired_preview.is_some() {
@@ -1018,16 +1152,22 @@ impl SharedRuntime {
         let mode = if settings.isolated_input {
             InputMode::Preview
         } else {
-            InputMode::Shared
+            InputMode::Capture(timing.into())
         };
         let input = InputKey { url, mode };
-        let (packets, hub, failure) = self.subscribe(
+        let Feed {
+            packets,
+            hub,
+            failure,
+            ..
+        } = self.subscribe(
             &input,
             "preview",
             connect,
             io,
-            settings.audio_enabled,
-            PACKETS,
+            Subscription::Preview {
+                audio: settings.audio_enabled,
+            },
         )?;
         // Preserve independent track queues. Transcoding can produce a
         // discovery burst before the transport paces frames for viewers.
@@ -1283,8 +1423,10 @@ fn receive(packets: &mpsc::Receiver<Packet>, stop: &AtomicBool) -> Result<Option
 #[allow(clippy::too_many_arguments)]
 fn record(
     packets: mpsc::Receiver<Packet>,
+    mut replay: Replay,
     hub: Arc<Mutex<Hub>>,
     path: &Path,
+    identity: Option<Identity>,
     audio: RecordingAudioMode,
     dts_policy: DtsPolicy,
     startup_deadline: Instant,
@@ -1292,7 +1434,7 @@ fn record(
     failure: &Failure,
     stop: &AtomicBool,
     waker: &Waker,
-) -> Result<()> {
+) -> Result<Option<Completion>> {
     if path.symlink_metadata().is_ok() {
         return Err("recording_path_invalid");
     }
@@ -1303,6 +1445,17 @@ fn record(
         startup_deadline.saturating_duration_since(Instant::now()),
     )?;
     let video = StreamConfig::copy(metadata.video.parameters.clone(), metadata.video.time_base)?;
+    let mut pending = replay.join(
+        &video,
+        &metadata,
+        &packets,
+        startup_deadline,
+        failure,
+        stop,
+        dts_policy,
+    )?;
+    let historical_start = replay.start();
+    let mut history = replay.into_packets();
     let mut converter = None;
     let audio_config = match audio {
         RecordingAudioMode::None => None,
@@ -1334,14 +1487,21 @@ fn record(
     let mut epoch = None;
     let mut audio_started = false;
     let mut count = 0_u64;
+    let mut capture_start = None;
     loop {
         if let Some(code) = failure_code(failure) {
             return Err(code);
         }
-        if epoch.is_none() && Instant::now() >= startup_deadline {
+        if capture_start.is_none() && Instant::now() >= startup_deadline {
             return Err("recording_keyframe_timeout");
         }
-        let mut packet = if stop.load(Ordering::Acquire) {
+        let buffered = history.next();
+        let live = buffered.is_none();
+        let packet = if let Some(buffered) = buffered {
+            buffered
+        } else if let Some(packet) = pending.pop_front() {
+            packet
+        } else if stop.load(Ordering::Acquire) {
             match packets.try_recv() {
                 Ok(packet) => packet,
                 Err(_) => break,
@@ -1396,11 +1556,10 @@ fn record(
         if packet.track == Track::Audio
             && let Some(converter) = &mut converter
         {
-            packet.packet.set_pts(Some(pts));
-            packet.packet.set_dts(Some(dts));
-            converter.push(&packet.packet, &mut |packet| {
-                write_audio(&mut writer, packet)
-            })?;
+            let mut audio = Arc::unwrap_or_clone(packet.packet);
+            audio.set_pts(Some(pts));
+            audio.set_dts(Some(dts));
+            converter.push(&audio, &mut |packet| write_audio(&mut writer, packet))?;
         } else {
             writer.push(EncodedPacket {
                 track: packet.track,
@@ -1416,10 +1575,11 @@ fn record(
             })?;
         }
         audio_started |= packet.track == Track::Audio;
-        if count == 0 {
-            // Python stops the previous clip after this acknowledgement.
-            // Header allocation is not enough: a validated IDR must already
-            // be recorded, so rotation cannot introduce a wait-for-keyframe gap.
+        if live && capture_start.is_none() && packet.track == Track::Video {
+            // History cannot prove the camera is still delivering video.
+            // A live-only rotation still waits for its first validated IDR.
+            capture_start =
+                Some(historical_start.unwrap_or_else(|| (SystemTime::now(), Instant::now())));
             state.lock().map_err(|_| "recording_worker_failed")?.started = true;
             let _ = waker.wake();
         }
@@ -1428,17 +1588,37 @@ fn record(
             return Err("recording_packet_budget_exceeded");
         }
     }
+    let (start, clock) = capture_start.ok_or("recording_no_keyframe")?;
+    let completion = identity
+        .map(|id| id.finish(start, clock.elapsed()))
+        .transpose()?;
     if let Some(converter) = &mut converter {
         converter.finish(&mut |packet| write_audio(&mut writer, packet))?;
         if !converted_audio {
             return Err("recording_audio_unavailable");
         }
     }
+    if let Some(completion) = &completion {
+        writer.set_completion(&completion.encode()?)?;
+    }
     writer.finish()?;
     if let Some(code) = failure_code(failure) {
         return Err(code);
     }
-    publish_recording(&partial, path)
+    publish_recording(&partial, path)?;
+    if completion.is_some() {
+        sync_publication(path)?;
+    }
+    Ok(completion)
+}
+
+// A sync failure cannot roll back a visible final MP4. A scanner can
+// recover it, but the live owner cannot confirm durable publication.
+fn sync_publication(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or("recording_path_invalid")?;
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| "recording_publish_uncertain")
 }
 
 fn publish_recording(partial: &Path, path: &Path) -> Result<()> {
@@ -1519,47 +1699,40 @@ fn preview(
                     if !crate::rtsp::validate_access_unit(&data)? {
                         continue;
                     }
-                    if wait_keyframe && !packet.packet.is_key() {
-                        continue;
-                    }
-                    wait_keyframe = false;
                     Some(data)
                 } else {
-                    if wait_keyframe && !packet.packet.is_key() {
-                        continue;
-                    }
-                    wait_keyframe = false;
                     None
                 };
+                if wait_keyframe && !packet.packet.is_key() {
+                    continue;
+                }
+                wait_keyframe = false;
                 let clock = clock
                     .get_or_insert_with(|| PreviewClock::new(pts, metadata.video.time_base, io));
                 let frames = if let Some(data) = copied {
                     vec![crate::preview::EncodedVideo {
-                        timestamp: pts
-                            .rescale(metadata.video.time_base, ffmpeg::Rational(1, 90_000)),
+                        timestamp: pts.rescale(metadata.video.time_base, VIDEO_CLOCK),
                         keyframe: packet.packet.is_key(),
-                        data: data.into(),
+                        data,
                     }]
                 } else {
                     encoder
                         .as_mut()
                         .ok_or("preview_encoder_unavailable")?
-                        .push(&packet.packet)?
+                        .push(Arc::unwrap_or_clone(packet.packet))?
                 };
+                // A frozen source can keep sending pictures with the same PTS
+                // without producing output. Apply the same playback deadline.
+                if frames.is_empty() {
+                    clock.at(pts, metadata.video.time_base)?;
+                }
                 for frame in frames {
                     if previous_video.is_some_and(|previous| frame.timestamp <= previous) {
                         return Err("unsupported_frame_reordering");
                     }
                     previous_video = Some(frame.timestamp);
                     if frame.keyframe {
-                        let nals = annex_nals(&frame.data);
-                        let sps = nals
-                            .iter()
-                            .find(|nal| nal.first().is_some_and(|b| b & 31 == 7))
-                            .ok_or("media_frame_invalid")?;
-                        let pps = nals
-                            .iter()
-                            .find(|nal| nal.first().is_some_and(|b| b & 31 == 8))
+                        let (sps, pps) = parameter_sets(trimmed_annex_b_nals(&frame.data))
                             .ok_or("media_frame_invalid")?;
                         let parameters = retina::codec::h264::parameters_from_sps_and_pps(
                             sps,
@@ -1586,7 +1759,7 @@ fn preview(
                     if profile.is_none() {
                         return Err("media_frame_invalid");
                     }
-                    let wallclock = clock.at(frame.timestamp, ffmpeg::Rational(1, 90_000))?;
+                    let wallclock = clock.at(frame.timestamp, VIDEO_CLOCK)?;
                     video
                         .try_send(PreviewEvent {
                             event: Event::Frame(EncodedFrame {
@@ -1601,18 +1774,26 @@ fn preview(
                 }
             }
             Track::Audio => {
-                let (Some(encoder), Some(clock)) = (&mut audio_encoder, &clock) else {
+                let (Some(encoder), Some(clock), Some(track)) =
+                    (&mut audio_encoder, &clock, &metadata.audio)
+                else {
                     continue;
                 };
-                for packet in encoder.push(&packet.packet)? {
+                let pts = packet.packet.pts();
+                let encoded = encoder.push(Arc::unwrap_or_clone(packet.packet))?;
+                if encoded.is_empty() {
+                    let pts = pts.ok_or("preview_timestamp_invalid")?;
+                    clock.at(pts, track.time_base)?;
+                }
+                for packet in encoded {
                     if packet.data.is_empty()
-                        || packet.data.len() > 4000
+                        || packet.data.len() > MAX_AUDIO_PACKET_BYTES
                         || previous_audio.is_some_and(|previous| packet.timestamp <= previous)
                     {
                         return Err("media_audio_invalid");
                     }
                     previous_audio = Some(packet.timestamp);
-                    let wallclock = clock.at(packet.timestamp, ffmpeg::Rational(1, 48_000))?;
+                    let wallclock = clock.at(packet.timestamp, AUDIO_CLOCK)?;
                     audio
                         .try_send(PreviewEvent {
                             event: Event::Audio {
@@ -1650,33 +1831,25 @@ impl VideoFraming {
         }
         let extra =
             unsafe { std::slice::from_raw_parts(raw.extradata, raw.extradata_size as usize) };
-        let (nals, length_size) = if extra.first() == Some(&1) {
+        let (sets, length_size) = if extra.first() == Some(&1) {
             if extra.len() < 7 {
                 return Err("unsupported_codec");
             }
             let length = usize::from((extra[4] & 3) + 1);
-            let mut pos = 6;
+            let mut rest = &extra[6..];
             let mut nals = Vec::new();
             for _ in 0..(extra[5] & 31) {
-                nals.push(avcc_parameter(extra, &mut pos)?);
+                nals.push(avcc_parameter(&mut rest)?);
             }
-            let pps = *extra.get(pos).ok_or("unsupported_codec")?;
-            pos += 1;
+            let (&pps, mut rest) = rest.split_first().ok_or("unsupported_codec")?;
             for _ in 0..pps {
-                nals.push(avcc_parameter(extra, &mut pos)?);
+                nals.push(avcc_parameter(&mut rest)?);
             }
-            (nals, Some(length))
+            (parameter_sets(nals), Some(length))
         } else {
-            (annex_nals(extra), None)
+            (parameter_sets(trimmed_annex_b_nals(extra)), None)
         };
-        let sps = nals
-            .iter()
-            .find(|nal| nal.first().is_some_and(|b| b & 31 == 7))
-            .ok_or("unsupported_codec")?;
-        let pps = nals
-            .iter()
-            .find(|nal| nal.first().is_some_and(|b| b & 31 == 8))
-            .ok_or("unsupported_codec")?;
+        let (sps, pps) = sets.ok_or("unsupported_codec")?;
         let parameters = retina::codec::h264::parameters_from_sps_and_pps(
             sps,
             pps,
@@ -1684,11 +1857,8 @@ impl VideoFraming {
         )
         .map_err(|_| "unsupported_codec")?;
         let profile = crate::rtsp::profile_level_id(&parameters)?;
-        let mut prefix = Vec::new();
-        for nal in [sps, pps] {
-            prefix.extend_from_slice(&[0, 0, 0, 1]);
-            prefix.extend_from_slice(nal);
-        }
+        let mut prefix = Vec::with_capacity(sps.len() + pps.len() + 8);
+        crate::rtp::append_parameter_sets(&mut prefix, sps, pps);
         Ok(Self {
             prefix,
             sps: sps.to_vec(),
@@ -1697,35 +1867,33 @@ impl VideoFraming {
             profile,
         })
     }
-    fn annex_b(&mut self, bytes: &[u8], keyframe: bool) -> Result<(Vec<u8>, bool)> {
-        let mut output = Vec::new();
-        if let Some(length) = self.length_size {
-            let mut pos = 0;
-            while pos < bytes.len() {
-                let header = bytes.get(pos..pos + length).ok_or("media_frame_invalid")?;
-                let size = header
-                    .iter()
-                    .fold(0usize, |size, byte| (size << 8) | usize::from(*byte));
-                pos += length;
-                if size == 0 || size > 2 * 1024 * 1024 {
-                    return Err("media_frame_invalid");
-                }
-                let nal = bytes.get(pos..pos + size).ok_or("media_frame_invalid")?;
-                output.extend_from_slice(&[0, 0, 0, 1]);
-                output.extend_from_slice(nal);
-                pos += size;
-            }
-        } else {
-            output.extend_from_slice(bytes);
-        }
-        if output.len() > 2 * 1024 * 1024 {
+    fn annex_b(&mut self, bytes: &[u8], keyframe: bool) -> Result<(Arc<[u8]>, bool)> {
+        if bytes.len() > MAX_PACKET_BYTES {
             return Err("media_frame_invalid");
         }
+        // Interframes from an Annex B source can go directly to the shared
+        // output buffer. AVCC needs start codes in place of its lengths.
+        let mut converted;
+        let data = if let Some(length) = self.length_size {
+            converted = Vec::with_capacity(bytes.len());
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let nal = take_length_prefixed(&mut rest, length).ok_or("media_frame_invalid")?;
+                if nal.len() > MAX_PACKET_BYTES.saturating_sub(converted.len() + 4) {
+                    return Err("media_frame_invalid");
+                }
+                converted.extend_from_slice(&[0, 0, 0, 1]);
+                converted.extend_from_slice(nal);
+            }
+            converted.as_slice()
+        } else {
+            bytes
+        };
         // Match the standalone source's eligibility checks before forwarding
         // any in-band parameters under the previously negotiated profile.
         let mut sps = self.sps.as_slice();
         let mut pps = self.pps.as_slice();
-        for nal in annex_nals(&output) {
+        for nal in trimmed_annex_b_nals(data) {
             match nal.first().map(|byte| byte & 31) {
                 Some(7) => sps = nal,
                 Some(8) => pps = nal,
@@ -1746,67 +1914,67 @@ impl VideoFraming {
             self.sps = sps.to_vec();
             self.pps = pps.to_vec();
             self.prefix.clear();
-            for nal in [&self.sps, &self.pps] {
-                self.prefix.extend_from_slice(&[0, 0, 0, 1]);
-                self.prefix.extend_from_slice(nal);
-            }
+            crate::rtp::append_parameter_sets(&mut self.prefix, &self.sps, &self.pps);
         }
-        if keyframe {
-            if output.len() + self.prefix.len() > 2 * 1024 * 1024 {
+        let output = if keyframe {
+            if data.len() + self.prefix.len() > MAX_PACKET_BYTES {
                 return Err("media_frame_invalid");
             }
-            output.splice(..0, self.prefix.iter().copied());
-        }
+            [self.prefix.as_slice(), data].concat().into()
+        } else {
+            Arc::from(data)
+        };
         Ok((output, changed))
     }
 }
-fn avcc_parameter<'a>(extra: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-    let bytes: [u8; 2] = extra
-        .get(*pos..*pos + 2)
-        .ok_or("unsupported_codec")?
-        .try_into()
-        .unwrap();
-    *pos += 2;
-    let length = usize::from(u16::from_be_bytes(bytes));
-    if length == 0 || length > 4096 {
-        return Err("unsupported_codec");
-    }
-    let nal = extra.get(*pos..*pos + length).ok_or("unsupported_codec")?;
-    *pos += length;
-    Ok(nal)
+fn avcc_parameter<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    take_length_prefixed(data, 2)
+        .filter(|nal| nal.len() <= crate::rtp::MAX_PARAMETER_BYTES)
+        .ok_or("unsupported_codec")
 }
-fn annex_nals(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut positions = Vec::new();
-    let mut pos = 0;
-    while pos + 3 <= bytes.len() {
-        let length = if bytes.get(pos..pos + 4) == Some(&[0, 0, 0, 1]) {
-            4
-        } else if bytes.get(pos..pos + 3) == Some(&[0, 0, 1]) {
-            3
-        } else {
-            pos += 1;
-            continue;
-        };
-        positions.push((pos, pos + length));
-        pos += length;
+
+/// Pick the first SPS and PPS for decoder initialization. During playback
+/// VideoFraming instead applies all in-band changes in packet order.
+fn parameter_sets<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Option<(&'a [u8], &'a [u8])> {
+    let mut sps = None;
+    let mut pps = None;
+    for nal in nals {
+        match nal.first().map(|byte| byte & 31) {
+            Some(7) if sps.is_none() => sps = Some(nal),
+            Some(8) if pps.is_none() => pps = Some(nal),
+            _ => continue,
+        }
+        if sps.is_some() && pps.is_some() {
+            break;
+        }
     }
-    positions
-        .iter()
-        .enumerate()
-        .map(|(i, (_, start))| {
-            let end = positions.get(i + 1).map_or(bytes.len(), |(pos, _)| *pos);
-            let mut nal = &bytes[*start..end];
-            while nal.last() == Some(&0) {
-                nal = &nal[..nal.len() - 1];
-            }
-            nal
-        })
-        .collect()
+    sps.zip(pps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::MotionConfig;
+
+    #[test]
+    fn wallclock_bursts_keep_decode_order_without_masking_a_clock_reset() {
+        // Given: Several packets in one tick, then a clock reset.
+        let mut previous = None;
+        let mut times = Vec::new();
+
+        // When: Shared input timestamps are prepared for all consumers.
+        for tick in [100, 100, 100, 101, 150, 90, 90] {
+            let mut packet = ffmpeg::Packet::empty();
+            packet.set_dts(Some(tick));
+            packet.set_pts(Some(tick));
+            separate_wallclock_ticks(&mut packet, &mut previous).unwrap();
+            assert_eq!(packet.pts(), packet.dts());
+            times.push(packet.dts().unwrap());
+        }
+
+        // Then: Only ties and their immediate overlap move forward.
+        assert_eq!(times, [100, 101, 102, 103, 150, 90, 91]);
+    }
 
     #[test]
     fn publishing_moves_the_completed_recording_to_its_final_name() {
@@ -1845,6 +2013,30 @@ mod tests {
         assert!(!other.exists());
     }
 
+    #[test]
+    fn unavailable_directory_after_publication_leaves_visible_file_for_recovery() {
+        // Given: The MP4 was atomically published, then the directory became inaccessible.
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("recordings");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&parent).unwrap();
+        let partial = parent.join("clip.mp4.partial");
+        let output = parent.join("clip.mp4");
+        std::fs::write(&partial, b"complete clip").unwrap();
+        publish_recording(&partial, &output).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+
+        // When: The native worker attempts to confirm publication durability.
+        let result = sync_publication(&output);
+
+        // Then: It cannot acknowledge success or remove the surviving final file.
+        assert_eq!(result, Err("recording_publish_uncertain"));
+        assert_eq!(
+            std::fs::read(moved.join("clip.mp4")).unwrap(),
+            b"complete clip"
+        );
+    }
+
     fn attach(hub: &mut Hub, id: &str, audio: bool) -> (mpsc::Receiver<Packet>, Failure) {
         let (sender, receiver) = mpsc::sync_channel(1);
         let failure = Arc::new(Mutex::new(None));
@@ -1857,6 +2049,36 @@ mod tests {
             },
         );
         (receiver, failure)
+    }
+
+    #[test]
+    fn subscribers_share_compressed_video_but_can_adjust_clocks_independently() {
+        // Given: Two consumers with different destination clocks.
+        let mut hub = Hub::default();
+        let (motion, _) = attach(&mut hub, "motion", false);
+        let (preview, _) = attach(&mut hub, "preview", false);
+        let mut packet = ffmpeg::Packet::copy(&[1, 2, 3]);
+        let payload = packet.data().unwrap().as_ptr();
+        packet.set_pts(Some(90_000));
+
+        // When: The camera delivers a packet and one subscriber retimes it.
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet,
+        });
+        let motion = motion.try_recv().unwrap().packet;
+        let preview = preview.try_recv().unwrap().packet;
+        assert_eq!(motion.data().unwrap().as_ptr(), payload);
+        assert_eq!(preview.data().unwrap().as_ptr(), payload);
+        let mut motion = Arc::unwrap_or_clone(motion);
+        motion.set_pts(Some(1_000));
+
+        // Then: The last consumer retains the original bytes and source timestamp.
+        let preview = Arc::unwrap_or_clone(preview);
+        assert_eq!(preview.data().unwrap().as_ptr(), payload);
+        assert_eq!(motion.data(), preview.data());
+        assert_eq!(motion.pts(), Some(1_000));
+        assert_eq!(preview.pts(), Some(90_000));
     }
 
     #[test]
@@ -1885,11 +2107,15 @@ mod tests {
 
     #[test]
     fn audio_packets_only_use_the_selected_recording_budget() {
-        // Given: A video-only motion/preview consumer and a recorder needing audio.
+        // Given: Only motion is listening when the first audio packet arrives.
         let mut hub = Hub::default();
         let (video, video_failure) = attach(&mut hub, "motion", false);
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Audio,
+            packet: ffmpeg::Packet::copy(&[0]),
+        });
+        // When: A recorder joins before an audio burst and the next video packet.
         let (recording, recording_failure) = attach(&mut hub, "clip", true);
-        // When: An audio burst precedes the next video packet.
         for _ in 0..10 {
             hub.deliver(CameraEvent::Packet {
                 track: Track::Audio,
@@ -1912,6 +2138,115 @@ mod tests {
         let waker = Arc::new(Waker::new(poll.registry(), mio::Token(0)).unwrap());
         let runtime = SharedRuntime::new(waker);
         (poll, runtime)
+    }
+
+    #[test]
+    fn live_keyframe_after_a_clock_jump_starts_without_incompatible_history() {
+        // Given: A clock goes backwards, repeats a timestamp or jumps forward two minutes.
+        // When: The live IDR arrives first, followed by audio.
+        // Then: Either clock discontinuity allows a fresh start on the same input.
+        assert_fresh_recording(2, None, 1);
+        assert_fresh_recording(0, Some(1), 1);
+        assert_fresh_recording(0, None, 120);
+        assert_fresh_recording(119, Some(0), 120);
+    }
+
+    fn assert_fresh_recording(old_video_s: i64, old_audio_s: Option<i64>, live_s: i64) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/recording/h264-aac-bframes.mp4");
+        let mut input = ffmpeg::format::input(&fixture).unwrap();
+        let (stream, mut key) = input
+            .packets()
+            .find(|(s, p)| s.parameters().id() == ffmpeg::codec::Id::H264 && p.is_key())
+            .unwrap();
+        let video = crate::camera_input::TrackInfo {
+            parameters: stream.parameters().clone(),
+            time_base: stream.time_base(),
+        };
+        let (stream, mut audio) = input
+            .packets()
+            .find(|(s, _)| s.parameters().id() == ffmpeg::codec::Id::AAC)
+            .unwrap();
+        let one_second = ffmpeg::Rational(1, 1);
+        let old_video = old_video_s.rescale(one_second, video.time_base);
+        let video_start = live_s.rescale(one_second, video.time_base);
+        let audio_start = live_s.rescale(one_second, stream.time_base());
+        let mut hub = Hub::default();
+        hub.deliver(CameraEvent::Ready(Metadata {
+            video,
+            audio: Some(crate::camera_input::TrackInfo {
+                parameters: stream.parameters().clone(),
+                time_base: stream.time_base(),
+            }),
+        }));
+        hub.history = History::new(5.0, Some(RecordingAudioMode::Copy)).unwrap();
+        key.set_dts(Some(old_video));
+        key.set_pts(Some(old_video));
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet: key.clone(),
+        });
+        if let Some(seconds) = old_audio_s {
+            let old_audio = seconds.rescale(one_second, stream.time_base());
+            audio.set_pts(Some(old_audio));
+            audio.set_dts(Some(old_audio));
+            hub.deliver(CameraEvent::Packet {
+                track: Track::Audio,
+                packet: audio.clone(),
+            });
+        }
+        audio.set_pts(Some(audio_start));
+        audio.set_dts(Some(audio_start));
+        let replay = hub.history.as_mut().unwrap().snapshot(Instant::now());
+        assert!(replay.start().is_some());
+        let (sender, packets) = mpsc::sync_channel(2);
+        let failure = Failure::default();
+        hub.consumers.insert(
+            "clip".to_owned(),
+            Consumer {
+                sender,
+                failure: Arc::clone(&failure),
+                audio: true,
+            },
+        );
+        let (_poll, runtime) = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+
+        key.set_dts(Some(video_start));
+        key.set_pts(Some(video_start));
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Video,
+            packet: key,
+        });
+        hub.deliver(CameraEvent::Packet {
+            track: Track::Audio,
+            packet: audio,
+        });
+        hub.deliver(CameraEvent::ReadEnded(MediaReadEnd::Eof));
+        let outcome = record(
+            packets,
+            replay,
+            Arc::new(Mutex::new(hub)),
+            &path,
+            None,
+            RecordingAudioMode::Copy,
+            DtsPolicy::Strict,
+            Instant::now() + Duration::from_secs(2),
+            &Mutex::new(RecordingState::default()),
+            &failure,
+            &AtomicBool::new(false),
+            &runtime.waker,
+        );
+
+        outcome.unwrap();
+        let mut clip = ffmpeg::format::input(&path).unwrap();
+        assert!(
+            (1..1_000_000).contains(&clip.duration()),
+            "MP4 duration {} us",
+            clip.duration()
+        );
+        assert_eq!(clip.packets().count(), 2);
     }
 
     fn hold_retiring_input(runtime: &mut SharedRuntime, id: &str) -> mpsc::Sender<()> {
@@ -1951,6 +2286,45 @@ mod tests {
     }
 
     #[test]
+    fn preview_initialization_uses_first_parameter_sets_without_padding() {
+        // Given: PPS before SPS, a duplicate PPS, and both kinds of start code.
+        let bytes = [
+            0, 0, 1, 0x68, 2, 0, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x67, 1, 0,
+        ];
+        // When: Preview initializes from the packet's parameter sets.
+        let (sps, pps) = parameter_sets(trimmed_annex_b_nals(&bytes)).unwrap();
+        // Then: Startup uses the first set of each type, with trailing zeroes removed.
+        assert_eq!(sps, [0x67, 1]);
+        assert_eq!(pps, [0x68, 2]);
+    }
+
+    #[test]
+    fn preview_caps_the_converted_frame_including_start_codes_and_keyframe_prefix() {
+        // Given: Each four-byte AVCC length will become a four-byte Annex B start code.
+        let mut framing = VideoFraming {
+            prefix: vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68],
+            sps: vec![0x67],
+            pps: vec![0x68],
+            length_size: Some(4),
+            profile: 0,
+        };
+        let mut bytes = vec![0x61; MAX_PACKET_BYTES];
+        let size = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&size.to_be_bytes());
+        // When: Either keyframe parameters or a wider start code would exceed the cap.
+        let (frame, _) = framing.annex_b(&bytes, false).unwrap();
+        let oversized = framing.annex_b(&bytes, true);
+        framing.length_size = Some(3);
+        bytes[..3].copy_from_slice(&(size + 1).to_be_bytes()[1..]);
+        let expanded = framing.annex_b(&bytes, false);
+        // Then: Only the budgeted frame can leave the converter.
+        assert_eq!(frame.len(), MAX_PACKET_BYTES);
+        assert_eq!(&frame[..5], &[0, 0, 0, 1, 0x61]);
+        assert_eq!(oversized, Err("media_frame_invalid"));
+        assert_eq!(expanded, Err("media_frame_invalid"));
+    }
+
+    #[test]
     fn copy_preview_retains_parameter_updates_before_startup_and_recovery_idr() {
         // Given: A real H.264 camera advertises an old PPS or updates it before a new IDR.
         ffmpeg::init().unwrap();
@@ -1963,7 +2337,7 @@ mod tests {
             .find(|(_, packet)| packet.is_key())
             .unwrap()
             .1;
-        let nals = annex_nals(keyframe.data().unwrap());
+        let nals = trimmed_annex_b_nals(keyframe.data().unwrap()).collect::<Vec<_>>();
         let pps = nals.iter().find(|nal| nal[0] & 31 == 8).unwrap();
         assert_eq!(*pps, &[0x68, 0xce, 0x0f, 0xc8]);
         let stale_pps = [0x68, 0xce, 0x0b, 0xc8];
@@ -2012,7 +2386,7 @@ mod tests {
                 sender
                     .send(Packet {
                         track: Track::Video,
-                        packet,
+                        packet: Arc::new(packet),
                     })
                     .unwrap();
             };
@@ -2064,11 +2438,12 @@ mod tests {
             // Then: Dependent pictures stay suppressed until the accepted IDR
             // initializes browsers with the most recent in-band PPS.
             let last = frames.last().unwrap();
-            let output = annex_nals(&last.data);
-            let delivered_pps = output.iter().find(|nal| nal[0] & 31 == 8).unwrap();
+            let delivered_pps = trimmed_annex_b_nals(&last.data)
+                .find(|nal| nal[0] & 31 == 8)
+                .unwrap();
             assert_eq!(last.timestamp, 99_000);
             assert!(last.keyframe);
-            assert_eq!(delivered_pps, pps);
+            assert_eq!(delivered_pps, *pps);
         }
     }
 
@@ -2115,7 +2490,7 @@ mod tests {
             motion_id: motion_id.map(str::to_owned),
             input: InputKey {
                 url: "test-motion".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             frames: Arc::clone(&frames),
             detection,
@@ -2318,7 +2693,7 @@ mod tests {
                 Recording {
                     input: InputKey {
                         url: "test-recording".into(),
-                        mode: InputMode::Shared,
+                        mode: InputMode::Capture(DtsPolicy::Strict),
                     },
                     state,
                     failure: Arc::new(Mutex::new(failure_code)),
@@ -2369,6 +2744,9 @@ mod tests {
             operation: Operation::StartMotion {
                 motion_id: Some(motion_id.into()),
                 rtsp_url: url.into(),
+                pre_roll_s: 0.0,
+                audio_mode: None,
+                timing: CaptureTiming::default(),
                 motion_config: crate::protocol::NativeOperationSettings {
                     pixel_threshold: 20,
                     min_changed_pct: 10.0,
@@ -2450,7 +2828,7 @@ mod tests {
             Recording {
                 input: InputKey {
                     url: "test-recording".into(),
-                    mode: InputMode::Shared,
+                    mode: InputMode::Capture(DtsPolicy::Strict),
                 },
                 state: Arc::new(Mutex::new(RecordingState {
                     started: true,
@@ -2559,7 +2937,14 @@ mod tests {
             // Given: No writer remains. A failed spawn can leave a reader with no completion record.
             let (_poll, mut runtime) = runtime();
             if let Some(finalized) = published {
-                runtime.completed.push_back(("clip".into(), finalized));
+                runtime.completed.push_back((
+                    "clip".into(),
+                    RecordingState {
+                        finished: true,
+                        finalized,
+                        ..RecordingState::default()
+                    },
+                ));
             }
             let release = hold_retiring_input(&mut runtime, "clip");
             // Other completed clips fill and rotate the normal receipt history.
@@ -2789,7 +3174,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "queued-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,
@@ -2864,7 +3249,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "early-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,
@@ -2936,7 +3321,7 @@ mod tests {
         runtime.preview = Some(Preview {
             input: InputKey {
                 url: "early-output".into(),
-                mode: InputMode::Shared,
+                mode: InputMode::Capture(DtsPolicy::Strict),
             },
             video,
             audio,

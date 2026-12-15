@@ -102,7 +102,7 @@ async def rtsp_inspection_readiness(
             raise InspectionFailure("local_capability_unavailable")
         message = (
             f"Native inspection ready: FFmpeg {evidence.library_version}, build {evidence.build_id}. "
-            "Recording and preview execution dependencies remain separate."
+            "Compiled recording and preview capabilities verified."
         )
         passed = True
     except TimeoutError:
@@ -217,6 +217,7 @@ async def test_rtsp_camera_connection(
             primary_rtsp_url=primary_url,
             detect_rtsp_url=detect_url,
             shared_media=shared_media,
+            prefer_shared_main=validated.recording.pre_roll_s > 0,
         )
 
     try:

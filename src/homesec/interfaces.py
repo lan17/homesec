@@ -6,17 +6,21 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from homesec.models.enums import ClipStatus
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from homesec.models.alert import Alert, AlertDecision
     from homesec.models.clip import Clip, ClipListCursor, ClipListPage, ClipStateData
     from homesec.models.events import ClipLifecycleEvent
     from homesec.models.filter import FilterOverrides, FilterResult
+    from homesec.models.handoff import HandoffAction, HandoffAttempt, HandoffStatus
     from homesec.models.storage import StorageUploadResult
     from homesec.models.vlm import AnalysisResult, VLMConfig
+    from homesec.recordings import RecordingRoot
     from homesec.retention.pruner import RetentionPruneSummary
 
 
@@ -84,6 +88,14 @@ class ClipSource(Shutdownable, ABC):
         ping() pattern used by other interfaces.
         """
         raise NotImplementedError
+
+
+class RecordingSource(ABC):
+    """Optional local recovery capability independent of the capture connection."""
+
+    @abstractmethod
+    def recording_root(self) -> RecordingRoot:
+        """Identify this camera's publication directory and reader."""
 
 
 class RetentionPruner(Protocol):
@@ -217,6 +229,29 @@ class StateStore(Shutdownable, ABC):
     async def ping(self) -> bool:
         """Health check. Returns True if database is reachable."""
         raise NotImplementedError
+
+
+@runtime_checkable
+class HandoffStore(Protocol):
+    """Optional transactional capability for native clip admission and fencing."""
+
+    async def claim_handoff(self, clip: Clip, token: UUID, lease_s: float) -> HandoffStatus: ...
+
+    async def change_handoff(
+        self, completion_id: UUID, token: UUID, action: HandoffAction, delay_s: float
+    ) -> HandoffStatus: ...
+
+    async def write_for_attempt(
+        self, attempt: HandoffAttempt, payload: ClipStateData | ClipLifecycleEvent
+    ) -> bool: ...
+
+    async def recheck_handoff(
+        self, clip_id: str, completion_id: UUID, result: FilterResult
+    ) -> bool: ...
+
+    async def prune_if_settled(
+        self, clip: Clip, unlink: Callable[[ClipStateData], bool]
+    ) -> bool: ...
 
 
 class EventStore(Shutdownable, ABC):

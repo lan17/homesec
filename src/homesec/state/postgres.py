@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -25,12 +30,12 @@ from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, OperationalError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 import homesec.postgres_support as postgres_support
 from homesec.interfaces import EventStore, StateStore
-from homesec.models.clip import ClipListCursor, ClipListPage, ClipStateData
+from homesec.models.clip import Clip, ClipListCursor, ClipListPage, ClipStateData
 from homesec.models.enums import ClipStatus, EventType
 from homesec.models.events import (
     AlertDecisionMadeEvent,
@@ -54,9 +59,12 @@ from homesec.models.events import (
 from homesec.models.events import (
     ClipEvent as ClipEventModel,
 )
+from homesec.models.filter import FilterResult
+from homesec.models.handoff import HandoffAction, HandoffAttempt, HandoffStatus
 
 logger = logging.getLogger(__name__)
 _BATCH_STATE_LOOKUP_SIZE = 1000
+_HANDOFF_TIMEOUT_S = 3.0
 
 # Map EventType enum to event model classes
 # Using enum values ensures consistency with event models
@@ -122,6 +130,34 @@ class ClipState(Base):
     )
 
 
+class ClipHandoff(Base):
+    """Receipts outlive individual attempts and product snapshot updates."""
+
+    __tablename__ = "clip_handoffs"
+
+    completion_id: Mapped[UUID] = mapped_column(primary_key=True)
+    clip_id: Mapped[str] = mapped_column(Text, unique=True)
+    envelope: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    local_path: Mapped[str] = mapped_column(Text)
+    phase: Mapped[str] = mapped_column(Text)
+    attempt_id: Mapped[UUID | None]
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "(phase = 'running' AND attempt_id IS NOT NULL AND lease_until IS NOT NULL) OR "
+            "(phase IN ('pending', 'settled', 'deleted') AND attempt_id IS NULL AND lease_until IS NULL)",
+            name="ck_clip_handoffs_owner",
+        ),
+        CheckConstraint("phase = 'pending' OR retry_at IS NULL", name="ck_clip_handoffs_retry"),
+    )
+
+
 class ClipEvent(Base):
     """Event history (append-only audit log)."""
 
@@ -146,6 +182,54 @@ class ClipEvent(Base):
         Index("idx_clip_events_timestamp", "timestamp"),
         Index("idx_clip_events_type", "event_type"),
     )
+
+
+class _IdentityConflict(Exception):
+    """Abort both inserts when an existing product row belongs to another clip."""
+
+
+async def _append_event(conn: AsyncConnection, event: ClipLifecycleEvent) -> None:
+    await conn.execute(
+        pg_insert(ClipEvent).values(
+            clip_id=event.clip_id,
+            timestamp=event.timestamp,
+            event_type=event.event_type,
+            event_data=event.model_dump(mode="json", exclude={"id", "event_type"}),
+        )
+    )
+
+
+async def _suppress_handoff(conn: AsyncConnection, clip_id: str, completion_id: UUID) -> None:
+    result = await conn.execute(
+        update(ClipHandoff)
+        .where(ClipHandoff.clip_id == clip_id, ClipHandoff.completion_id == completion_id)
+        .values(phase="deleted", attempt_id=None, lease_until=None, retry_at=None)
+        .returning(ClipHandoff.completion_id)
+    )
+    if result.scalar_one_or_none() is None:
+        raise RuntimeError("Missing native handoff receipt during deletion")
+
+
+async def _lock_owner(
+    conn: AsyncConnection, completion_id: UUID, token: UUID, clip_id: str | None = None
+) -> HandoffStatus:
+    """Serialize attempts and deletion, testing the deadline *after* the lock wait."""
+    locked = (
+        select(
+            ClipHandoff.phase, ClipHandoff.clip_id, ClipHandoff.attempt_id, ClipHandoff.lease_until
+        )
+        .where(ClipHandoff.completion_id == completion_id)
+        .with_for_update()
+        .cte("locked")
+    )
+    row = (await conn.execute(select(locked, func.clock_timestamp().label("now")))).one_or_none()
+    if row is None or (clip_id is not None and row.clip_id != clip_id):
+        return HandoffStatus.LOST
+    if row.phase in ("settled", "deleted"):
+        return HandoffStatus(row.phase)
+    if row.attempt_id != token or row.lease_until is None or row.lease_until <= row.now:
+        return HandoffStatus.LOST
+    return HandoffStatus.CLAIMED
 
 
 class PostgresStateStore(StateStore):
@@ -188,9 +272,8 @@ class PostgresStateStore(StateStore):
             return True
         except Exception as e:
             logger.error("Failed to initialize PostgresStateStore: %s", e, exc_info=True)
-            if self._engine is not None:
-                await self._engine.dispose()
-            self._engine = None
+            # A configured pool can reconnect when Postgres returns. A permanently
+            # disabled store would strand files captured during a startup outage.
             return False
 
     async def upsert(self, clip_id: str, data: ClipStateData) -> None:
@@ -212,9 +295,253 @@ class PostgresStateStore(StateStore):
         stmt = stmt.on_conflict_do_update(
             index_elements=[table.c.clip_id],
             set_={"data": stmt.excluded.data, "updated_at": func.now()},
+            # Legacy callbacks must never replace a native-owned snapshot.
+            where=ClipState.data["completion_id"].astext.is_(None),
         )
         async with self._engine.begin() as conn:
             await conn.execute(stmt)
+
+    async def claim_handoff(self, clip: Clip, token: UUID, lease_s: float) -> HandoffStatus:
+        """Admit and claim one observation, preserving the original path and results."""
+        if self._engine is None:
+            return HandoffStatus.UNAVAILABLE
+        if clip.completion_id is None or lease_s <= 0:
+            raise ValueError("A completion identity and a positive lease are required")
+        envelope = clip.model_dump(mode="json", exclude={"local_path"})
+        local_path = str(clip.local_path.absolute())
+        receipt = (
+            select(
+                ClipHandoff.completion_id,
+                ClipHandoff.clip_id,
+                ClipHandoff.envelope,
+                ClipHandoff.local_path,
+                ClipHandoff.phase,
+            )
+            .where(
+                or_(
+                    ClipHandoff.completion_id == clip.completion_id,
+                    ClipHandoff.clip_id == clip.clip_id,
+                )
+            )
+            .with_for_update(nowait=True)
+        )
+        observed = False
+        engine = self._engine
+
+        async def admit() -> HandoffStatus:
+            nonlocal observed
+            async with engine.begin() as conn:
+                # Probe the real table first. A connection or migration failure here
+                # permits the fresh-live outage path. A lost write reply never does.
+                row = (await conn.execute(receipt)).first()
+                observed = True
+                if row is None:
+                    await conn.execute(
+                        pg_insert(ClipHandoff)
+                        .values(
+                            completion_id=clip.completion_id,
+                            clip_id=clip.clip_id,
+                            envelope=envelope,
+                            local_path=local_path,
+                            phase="pending",
+                        )
+                        .on_conflict_do_nothing()
+                    )
+                    # A competing admission may have won either unique key.
+                    row = (await conn.execute(receipt)).first()
+                if (
+                    row is None
+                    or row.completion_id != clip.completion_id
+                    or row.clip_id != clip.clip_id
+                    or row.envelope != envelope
+                ):
+                    return HandoffStatus.CONFLICT
+                if row.phase in ("settled", "deleted"):
+                    return HandoffStatus(row.phase)
+                if row.local_path != local_path:
+                    return HandoffStatus.BUSY
+
+                claimed = await conn.execute(
+                    update(ClipHandoff)
+                    .where(
+                        ClipHandoff.completion_id == clip.completion_id,
+                        or_(
+                            ClipHandoff.attempt_id == token,
+                            ClipHandoff.lease_until <= func.clock_timestamp(),
+                            and_(
+                                ClipHandoff.phase == "pending",
+                                or_(
+                                    ClipHandoff.retry_at.is_(None),
+                                    ClipHandoff.retry_at <= func.clock_timestamp(),
+                                ),
+                            ),
+                        ),
+                    )
+                    .values(
+                        phase="running",
+                        attempt_id=token,
+                        lease_until=func.clock_timestamp() + timedelta(seconds=lease_s),
+                        retry_at=None,
+                    )
+                    .returning(ClipHandoff.completion_id)
+                )
+                if claimed.scalar_one_or_none() is None:
+                    return HandoffStatus.BUSY
+                return await self._register_clip(conn, clip, local_path)
+
+        try:
+            return await asyncio.wait_for(admit(), timeout=_HANDOFF_TIMEOUT_S)
+        except _IdentityConflict:
+            return HandoffStatus.CONFLICT
+        except Exception as exc:
+            if _extract_sqlstate(exc) == "55P03":  # NOWAIT contender
+                return HandoffStatus.BUSY
+            logger.warning(
+                "Native handoff admission failed for %s (%s), check database connectivity and migrations",
+                clip.clip_id,
+                type(exc).__name__,
+            )
+            return HandoffStatus.UNCERTAIN if observed else HandoffStatus.UNAVAILABLE
+
+    async def _register_clip(
+        self, conn: AsyncConnection, clip: Clip, local_path: str
+    ) -> HandoffStatus:
+        state = ClipStateData(
+            clip_id=clip.clip_id,
+            completion_id=clip.completion_id,
+            camera_name=clip.camera_name,
+            status=ClipStatus.QUEUED_LOCAL,
+            local_path=local_path,
+        )
+        inserted = await conn.execute(
+            pg_insert(ClipState)
+            .values(clip_id=clip.clip_id, data=state.model_dump(mode="json"))
+            .on_conflict_do_nothing()
+            .returning(ClipState.clip_id)
+        )
+        if inserted.scalar_one_or_none() is None:
+            result = await conn.execute(
+                select(ClipState.data).where(ClipState.clip_id == clip.clip_id).with_for_update()
+            )
+            current = ClipStateData.model_validate(result.scalar_one())
+            if (
+                current.completion_id != clip.completion_id
+                or current.camera_name != clip.camera_name
+                or str(Path(current.local_path).absolute()) != local_path
+            ):
+                raise _IdentityConflict
+            if current.status == ClipStatus.DELETED and current.completion_id is not None:
+                await _suppress_handoff(conn, clip.clip_id, current.completion_id)
+                return HandoffStatus.DELETED
+        return HandoffStatus.CLAIMED
+
+    async def change_handoff(
+        self, completion_id: UUID, token: UUID, action: HandoffAction, delay_s: float
+    ) -> HandoffStatus:
+        """Only the current, unexpired owner can extend or finish an attempt."""
+        if self._engine is None:
+            return HandoffStatus.UNAVAILABLE
+        deadline = func.clock_timestamp() + timedelta(seconds=delay_s)
+        stmt = update(ClipHandoff).where(ClipHandoff.completion_id == completion_id)
+        match action:
+            case "renew":
+                stmt = stmt.values(lease_until=deadline)
+                outcome = HandoffStatus.CLAIMED
+            case "release":
+                stmt = stmt.values(
+                    phase="pending", attempt_id=None, lease_until=None, retry_at=deadline
+                )
+                outcome = HandoffStatus.RELEASED
+            case "settle":
+                stmt = stmt.values(phase="settled", attempt_id=None, lease_until=None)
+                outcome = HandoffStatus.SETTLED
+        async with self._engine.begin() as conn:
+            status = await _lock_owner(conn, completion_id, token)
+            if status != HandoffStatus.CLAIMED:
+                return status
+            await conn.execute(stmt)
+            return outcome
+
+    async def write_for_attempt(
+        self, attempt: HandoffAttempt, payload: ClipStateData | ClipLifecycleEvent
+    ) -> bool:
+        """Fence both snapshot writes and best-effort events against reassignment and deletion."""
+        if self._engine is None:
+            raise RuntimeError("StateStore not initialized")
+        if payload.clip_id != attempt.clip_id:
+            return False
+        async with self._engine.begin() as conn:
+            status = await _lock_owner(conn, attempt.completion_id, attempt.token, attempt.clip_id)
+            if status != HandoffStatus.CLAIMED:
+                return False
+            if isinstance(payload, ClipStateData):
+                if payload.completion_id != attempt.completion_id:
+                    return False
+                await conn.execute(
+                    update(ClipState)
+                    .where(ClipState.clip_id == attempt.clip_id)
+                    .values(data=payload.model_dump(mode="json"))
+                )
+            else:
+                await _append_event(conn, payload)
+            return True
+
+    async def recheck_handoff(
+        self, clip_id: str, completion_id: UUID, result: FilterResult
+    ) -> bool:
+        """Cleanup may update the detection, never replace an owned or deleted snapshot."""
+        if self._engine is None:
+            return False
+        async with self._engine.begin() as conn:
+            updated = await conn.scalar(
+                update(ClipState)
+                .where(
+                    ClipState.clip_id == clip_id,
+                    ClipState.data["completion_id"].astext == str(completion_id),
+                    ClipState.data["status"].astext != ClipStatus.DELETED.value,
+                )
+                .values(
+                    data=ClipState.data.op("||")({"filter_result": result.model_dump(mode="json")})
+                )
+                .returning(ClipState.clip_id)
+            )
+            return updated is not None
+
+    async def prune_if_settled(self, clip: Clip, unlink: Callable[[ClipStateData], bool]) -> bool:
+        """Recheck the receipt and product snapshot while serializing with admission."""
+        if self._engine is None or clip.completion_id is None:
+            return False
+        path = str(clip.local_path.absolute())
+        async with self._engine.begin() as conn:
+            receipt = await conn.scalar(
+                select(ClipHandoff.completion_id)
+                .where(
+                    ClipHandoff.completion_id == clip.completion_id,
+                    ClipHandoff.clip_id == clip.clip_id,
+                    ClipHandoff.local_path == path,
+                    ClipHandoff.envelope == clip.model_dump(mode="json", exclude={"local_path"}),
+                    ClipHandoff.phase == "settled",
+                )
+                .with_for_update()
+            )
+            if receipt is None:
+                return False
+            data = await conn.scalar(
+                select(ClipState.data).where(ClipState.clip_id == clip.clip_id).with_for_update()
+            )
+            if data is None:
+                return False
+            state = ClipStateData.model_validate(data)
+            if (
+                state.completion_id != clip.completion_id
+                or state.camera_name != clip.camera_name
+                or state.clip_id != clip.clip_id
+                or state.status != ClipStatus.DONE
+                or not state.storage_uri
+                or str(Path(state.local_path).absolute()) != path
+            ):
+                return False
+            return unlink(state)
 
     async def get(self, clip_id: str) -> ClipStateData | None:
         """Retrieve clip state.
@@ -420,13 +747,27 @@ class PostgresStateStore(StateStore):
             .returning(ClipState.data, ClipState.created_at)
         )
         async with self._engine.begin() as conn:
+            # All native mutation paths acquire the handoff row before the
+            # product row. A missing migration must roll back a native mark.
+            identity = (
+                await conn.execute(
+                    select(ClipState.data["completion_id"].astext).where(
+                        ClipState.clip_id == clip_id
+                    )
+                )
+            ).one_or_none()
+            if identity is None:
+                raise ValueError(f"Clip not found: {clip_id}")
+            if identity[0] is not None:
+                await _suppress_handoff(conn, clip_id, UUID(identity[0]))
             row = (await conn.execute(stmt)).one_or_none()
-
-        if row is None:
-            raise ValueError(f"Clip not found: {clip_id}")
-
-        raw_data, created_at = row
-        return self._hydrate_clip_state(raw=raw_data, clip_id=clip_id, created_at=created_at)
+            if row is None:
+                raise ValueError(f"Clip not found: {clip_id}")
+            raw_data, created_at = row
+            state = self._hydrate_clip_state(raw=raw_data, clip_id=clip_id, created_at=created_at)
+            if str(state.completion_id) != str(identity[0]):
+                raise RuntimeError("Clip identity changed during deletion")
+            return state
 
     async def count_clips_since(self, since: datetime) -> int:
         """Count clips created since the given timestamp."""
@@ -640,17 +981,7 @@ class PostgresEventStore(EventStore):
         """Append a single event."""
         try:
             async with self._engine.begin() as conn:
-                table = cast(Any, ClipEvent.__table__)
-                payload = {
-                    "clip_id": event.clip_id,
-                    "timestamp": event.timestamp,
-                    "event_type": event.event_type,
-                    "event_data": event.model_dump(
-                        mode="json",
-                        exclude={"id", "event_type"},
-                    ),
-                }
-                await conn.execute(pg_insert(table), [payload])
+                await _append_event(conn, event)
         except Exception as e:
             logger.error("Failed to append event: %s", e, exc_info=e)
             raise
@@ -707,7 +1038,8 @@ class PostgresEventStore(EventStore):
 def create_event_store_for_postgres_state_store(state_store: PostgresStateStore) -> EventStore:
     """Create a Postgres event store sharing the state store engine.
 
-    If the state store failed to initialize, events degrade to the no-op store.
+    If the pool could not be created, events degrade to the no-op store.
+    A configured pool can reconnect after a startup connection failure.
     The returned Postgres event store borrows the state store's engine; engine
     disposal remains the responsibility of PostgresStateStore.shutdown().
     """

@@ -19,7 +19,9 @@ The existing RTSP source/runtime boundary remains the application-facing owner. 
 ```mermaid
 flowchart TD
     C["Camera main or substream"] --> I["Pinned FFmpeg RTSP demux in Rust"]
-    I --> R["Independent queue: H.264 with AAC-LC or AC-3 to MP4"]
+    I --> B["Bounded main stream history in RAM"]
+    B -->|New motion event| R["H.264 with AAC-LC or AC-3 to MP4"]
+    I -->|Live recording queue| R
     I --> P["Independent preview worker: H.264 copy or x264; camera audio to Opus"]
     P --> W["Bounded video/audio queues to WebRTC viewers"]
     I --> D["Independent queue: decode for motion"]
@@ -27,7 +29,7 @@ flowchart TD
     M --> O["Typed motion events to Python"]
     R --> F["Finalized clip handoff to existing pipeline"]
 ```
-- Share one ingestion session per selected camera stream. Preserve main/substream selection; a low-resolution detection stream can cost less than decoding the main stream.
+- Share one ingestion session per selected camera stream. Prefer the recording stream for motion when pre-roll is enabled and the two consumers can share it.
 - Preserve compressed-video copying for recording. Do not force recording through decoded frames or preview transcoding.
 - The Rust-owned OpenCV detector preserves current blur, threshold, percentage, reset, and recording-sensitivity semantics. Preview copies compressed video or decodes it in its own worker; motion preparation remains independent. Delivering sampled Python frames remains later work.
 - Python normally receives motion events, health, and completed clip references. Add bounded binary sampled-frame delivery only for a concrete analysis consumer; keep it separate from JSON control. Do not introduce C FFI between Python and Rust.
@@ -71,19 +73,113 @@ The motion-only stage merged in https://github.com/lan17/homesec/pull/113 used i
 
 The helper supports at most two selected stream URLs and two simultaneous recording IDs, allowing the existing policy to overlap the old and new clips during rotation. Matching URLs share one RTSP PLAY; choosing a separate detection substream preserves two inputs. Each recording, motion, and preview consumer receives an independent bounded queue. The normal shared queue holds 16 compressed packets. Recording and cold inputs allocate room for the bounded probe burst, and preview's separate video and audio queues accommodate that burst before paced delivery. Audio is queued only for consumers that request it. Queue overflow records a stable failure for that consumer, without waiting for it or stopping healthy recording consumers. An actual camera/input failure necessarily affects all consumers of that URL.
 
-Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. A newly attached recording or preview waits for a complete keyframe rather than beginning midway through a GOP. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
+Shared ingestion uses the pinned FFmpeg RTSP/TCP demuxer. Setup and reads use the existing source's configured connect and I/O deadlines. Metadata becomes available at the first complete timestamped IDR; actual in-band SPS/PPS replace stale initial SDP values when present. Preview and live-only recordings wait for a complete keyframe. Native recordings preserve copied H.264 packets, distinct PTS/DTS, positive packet durations, and the demuxer's audio/video clock offset using one clip epoch. B-frames can be copied into MP4, although copy preview still requires a browser-compatible stream without B-frames.
 
-The recorder shares stream-clock H.264 copy profiles with optional AAC-LC or AC-3 audio when the camera is eligible. Separate native recorders handle the other negotiated profiles, including HEVC copy, additional audio copy formats, AAC conversion, and wall-clock timestamps. A shared writer failure selects the separate native input after ownership is resolved. The preflight-selected audio mode and clock are sent as typed settings. Wall-clock capture uses its own RTSP connection. A separate stream-clock recorder can repair an isolated backward DTS step up to 50 ms while preserving the PTS–DTS offset. Larger or consecutive clock reversals still fail the clip. When a separate camera input reaches EOF or stops sending packets after recording starts, the native writer drains and finalizes the validated media. During a motion outage, the source checks for that completion between reconnect attempts and hands off the confirmed clip. Deprecated stream flags still select separate input ownership and have no effect on media arguments.
+The recorder can share H.264 video with no audio or copied AAC-LC or AC-3.
+With motion pre-roll enabled it can also share wall-clock capture and convert
+G.711 A-law or μ-law to AAC. Preflight chooses the audio mode and clock.
+For a shared input, the first consumer opens the camera with that clock,
+even if WebRTC preview starts first. Wall-clock mode uses packet arrival
+time and advances tied timestamps by one tick per track. A clock reset
+still breaks continuity.
 
-The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packet queue, writes the MP4 trailer, flushes, and syncs the file. Only then does the worker atomically publish the final name without overwriting it and report successful finalization. Python requires that confirmation before clip callbacks on normal stop, health failure, or rotation. Lost startup/stop replies retain ownership of the uncertain recording ID; compatibility recording cannot start until the writer is confirmed closed or the owned helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
+Separate native recorders handle HEVC, other audio profiles and configurations
+that cannot share the input. A shared writer failure selects the separate
+native input after ownership is resolved. Separate stream-clock recorders and
+shared G.711 conversion can repair an isolated backward DTS step up to 50 ms
+while preserving the PTS–DTS offset. Larger or consecutive clock reversals still
+fail the clip. On EOF or read timeout these recorders and wall-clock recorders
+drain and finalize the validated media. During a motion outage, the source
+checks for that completion between reconnect attempts and hands off the confirmed
+clip. Deprecated stream flags still select separate input ownership and have
+no effect on media arguments.
+
+The muxer creates `<final-name>.partial` without replacing an existing file, waits for a real IDR, and rejects invalid timing, changed SPS/PPS, oversized packets, or write errors. Stop drains the accepted packets, embeds the completion document, writes the MP4 trailer, flushes, and syncs the file. The helper then publishes the final name without overwriting it and syncs the containing directory. Normal stop, health checks and rotation require a matching completion reply before Python emits the live callback. A lost startup or stop reply keeps the uncertain writer under supervision until its closure or the helper's death is confirmed. Retiring an unresponsive shared helper also interrupts its other consumers, which then follow the existing source recovery policy.
 
 The recording directory needs filesystem support for either an atomic no-replace
 rename or a hard link. macOS ExFAT supports neither operation. When the
 filesystem cannot publish safely, the helper keeps the unpublished partial.
 
-Startup succeeds only after the first validated IDR is written. Python keeps the old clip recording through the new clip's keyframe wait. Rotation begins at the configured duration; the old clip can include that bounded GOP wait. The next clip's policy clock starts when its recorder is ready.
+### Motion pre-roll
 
-These are conventional MP4 files, not a crash-recoverable fragmented format. A forced kill or failed mux leaves a `.partial` file that is excluded from clip handoff and replay. It is retained for operator inspection or cleanup, without a promise that it is playable. An orderly helper shutdown can finalize accepted packets, but an absent finalization reply does not produce an immediate callback. Finalized files retain the existing local replay path.
+`recording.pre_roll_s` defaults to 5 seconds per camera and accepts values from 0 to 5.
+On eligible cameras, preflight first tries one main stream for both motion and recording.
+This can increase CPU use and change motion sensitivity on cameras that previously
+used a smaller substream. Set the value to 0 to restore the earlier stream preference
+and disable history. Hardware motion, separate inputs and incompatible recording
+profiles keep their live-only path.
+
+Upgrade Python and the native helper together. Older helpers keep live recording
+for profiles that require wall-clock timestamps or audio conversion. On a host
+that selects hardware motion decoding, set `stream.disable_hwaccel: true` under
+the individual camera's `source.config` to use software motion. Restart the source
+and check the preflight log for `session_mode=single_stream`. For example,
+`profile=mp4:v=copy:a=aac:ts=wallclock` can now share one input. If main-stream
+decode fails validation, preflight can retry motion on the substream.
+
+While motion owns that shared input, Rust retains compressed video and source
+audio in RAM. For G.711, a single AAC encoder per clip processes buffered and
+live packets in order. Encoding starts only when recording starts.
+Each new motion event snapshots packet references and attaches a
+live queue under the same lock. Closely spaced events can reuse the same history.
+The writer starts at the keyframe at or just before the target
+when available. Each history holds up to 16 MiB of payload and 2,048 packets,
+with at most five extra seconds to reach a keyframe. Eviction drops entire groups
+of pictures. After startup, a reconnect, or an eviction, the clip can have less
+history. With no usable history the recorder waits for a live keyframe. Detaching motion
+discards its buffer. No additional RTSP connection or continuous disk write is needed.
+
+The embedded capture time includes the buffered lead-in. The recorder waits for
+fresh video before writing history. It checks backwards from the first live
+picture and the first live audio timestamp. A clock reset, a timestamp gap
+longer than the ten-second history limit, or a damaged picture discards the
+affected group and earlier history. With stream-clock G.711 conversion the writer
+can repair one repeated video timestamp by moving it forward one tick, provided
+the next picture leaves room. To confirm a tie or wait for live audio, the
+writer allows one packet interval plus 50% for jitter on the slower outstanding
+track. The normal minimum is 200 ms, capped at half the remaining startup time.
+If audio is late, the writer keeps the video lead-in and skips unverified
+buffered audio. G.711 conversion still requires audio before the clip ends.
+If no AAC packet is produced, finalization fails with `recording_audio_unavailable`.
+Headers alone cannot confirm live video. If the first
+live packet is unusable, the writer can still start from a fresh keyframe on the
+same connection. A stalled camera cannot publish a clip from history alone.
+The first writer attempt for each event can use history, even if an earlier
+event's retry delay postponed it. Retries and rotations skip history. The
+configured rotation interval counts live time from recorder readiness, so the
+first clip may be longer by the buffered lead-in and the wait for the next
+keyframe. The old writer stays active while its successor starts.
+
+### Native completion and recovery
+
+For each new native RTSP writer, Python allocates one UUIDv4 before requesting
+capture. The pinned muxer stores up to 4 KiB of JSON under the MP4 metadata key
+`org.homesec.completion`. Version 1 carries `source_backend=rtsp`, an `identity`
+object containing `completion_id`, the original filename stem (`clip_id`) and
+sanitized `camera_name`, plus three integer microsecond fields. `start_us` is UTC
+Unix time at the first accepted video keyframe. `duration_us` measures monotonic elapsed
+time until finalization begins. `end_us` is their sum. Changes to the system
+clock during capture cannot alter this interval. The live reply and inspection
+both return this document, independent of media timestamps or discovery time.
+
+If the helper or Python dies after publication, a surviving final MP4 can still
+be identified even if the reply was lost. If directory sync fails, the helper
+reports `recording_publish_uncertain` and leaves the visible file for recovery.
+After a power loss, durability depends on successful file and directory sync
+and on filesystem and hardware guarantees. Interrupted or failed writes can
+leave `.partial` files. Preserve these for manual inspection if needed. They may
+be unplayable and never enter automatic recovery.
+
+Recovery considers top-level regular MP4s in configured recording directories.
+Local inspection uses a directory-relative, no-follow open and forces the MOV
+demuxer to read only that descriptor. Nested file and network opens are denied.
+Reads are capped at 64 MiB in aggregate and the supervisor allows three seconds
+per inspection including cleanup. These checks validate the container and
+completion document without decoding every frame. Recovery ignores unmarked
+legacy and foreign MP4s. A `recording_file_invalid` or
+`recording_completion_invalid` result warrants checking the file and the
+installed helper version. FTP and local-folder ingestion retain their own
+delivery behavior.
 
 ## Native preview conversion
 
@@ -114,10 +210,11 @@ no clip callback or repository connection.
 | `inspect_metadata` | URL and connect/I/O/operation limits; first video/audio codecs, dimensions, optional numeric and rational FPS |
 | `inspect_decode` | Selected backend/device and bounded sample; actual frame count and requested backend, with no hidden software success |
 | `inspect_recording` | MP4 video copy, copy/AAC/no audio, stream/wallclock timing, private target and duration; finalized media packet/byte counts and timing signals |
+| `inspect_completion` | Local root, MP4 basename and deadline. Returns the frozen native completion or an unmarked result without opening a camera |
 | `inspect_overlap` | At most three independent roles, including equal URLs; per-role media/completion evidence and supported/session-limit/failed classification |
 | `stop` | Cooperative cancellation followed by parent process-group termination/kill and reap when required |
 
-Startup and Test Connection check capture protocol version 1 before opening a camera, including hardware decode probes. A `capture_protocol_mismatch` means the selected `homesec-webrtc` helper needs updating. Run `make dev-setup` in the current checkout or replace the executable at the configured helper path. The camera-free check uses an opt-in `inspect_capabilities` request and preserves the inspection version 1 greeting for older supervisors.
+Startup and Test Connection check capture protocol version 1 and recording completion version 1 before opening a camera, including hardware decode probes. A `capture_protocol_mismatch` means the selected `homesec-webrtc` helper needs updating. Run `make dev-setup` in the current checkout or replace the executable at the configured helper path. Update Python and the helper together. The camera-free check uses an opt-in `inspect_capabilities` request and preserves the inspection version 1 greeting.
 
 Python validates replies
 with private Pydantic models and a 128,000-byte control limit. A missing or
@@ -146,36 +243,42 @@ and profiles than inspection.
 
 Startup groups eligible motion, recording and WebRTC consumers by the shared
 worker's exact input URL. It tests selected main and detection streams separately.
-HLS, wall-clock recording and separate-worker configurations still require their
-own opens. Successful media reads establish the number of inputs that worked.
+HLS and separate-worker configurations still require their own opens.
+Successful media reads establish the number of inputs that worked.
 An explicit RTSP capacity refusal bounds additional opens. Authentication,
 decode and timeout failures do not establish a camera's connection limit.
 The source counts a connection until its last owner detaches or the owning
 process exits. If a separate motion reader would leave no verified room for the
 recorder, motion waits for the shared input's first frame within the camera's
-connect and I/O timeouts.
+connect and I/O timeouts. When motion shares a wall-clock or G.711 recording
+input, it uses the recorder's first-keyframe budget even if a spare connection
+is available. That budget is the larger of ten seconds and the sum of the
+connect and I/O timeouts. A stalled input still expires on its I/O deadline.
 
 Runtime, readiness and Test Connection use the same source-owned helper selection:
 the existing WebRTC helper override is honored even when preview is disabled;
 HLS and defaults use `homesec-webrtc`. Setup passes existing `PreviewConfig`
 through its existing probe registry, using active configuration first, then saved
 configuration, then defaults. An invalid override fails rather than using another
-helper. The public `ffmpeg` check key is retained and describes **inspection**
-readiness, not end-to-end execution readiness.
+helper. The public `ffmpeg` check key is retained. Setup and RTSP startup verify
+capture and completion protocols, the linked FFmpeg version, build ID and
+baseline codecs, parsers, muxers and filters before camera access. Camera and
+hardware validation still require media trials.
 
 Hardware reporting separates compiled features, usable device creation, actual
 decode through the requested backend, and requested encoder availability. A hardware trial describes the tested operation. If native motion hardware fails before a usable frame, HomeSec stops that worker before one software retry and remembers the failure on that source. Failed software returns to the
 existing source retry policy, without cycling back to hardware. A process that
 cannot be reaped remains owned and blocks another input; cleanup failure is
 reported and a later stop can retry. Hardware readiness observes a complete-frame
-event without consuming or reordering the bounded frame queue. HLS retains its native software fallback. Ticket 196 owns final executable and package retirement.
+event without consuming or reordering the bounded frame queue. HLS retains its native software fallback. The [deployment check](webrtc-preview.md#docker) exercises the installed media stack without system media executables.
 
 ### Inspection compatibility evidence
 
 Evidence for this branch is deliberately separated by boundary. Protocol peers
 exercise Python policy/ownership, library fixtures exercise linked codecs, fake
-RTSP cameras exercise protocol/helper behavior, and IPyCam exercises the local
-webcam. Device and production evidence must be recorded separately.
+RTSP cameras exercise protocol/helper behavior, and IPyCam supplies synthetic
+video or webcam input as specified below. Device and production evidence must
+be recorded separately.
 
 | Combination | Required evidence / current qualification |
 | --- | --- |
@@ -191,6 +294,21 @@ webcam. Device and production evidence must be recorded separately.
 | Linux VAAPI, CUDA/NVENC, QSV | ARM64 and emulated x86-64 builds report three compiled adapters and their H.264 encoders. Without GPU devices they return a stable unavailable result. Physical GPU frame validation remains open |
 | Live IPyCam | Earlier checkpoint: startup, single-candidate setup, motion, rotation, preview publisher coexistence, recovery/HLS and shutdown passed. Final source-freeze runs retained native recording/preview but used compatible motion after the existing three-second native first-observation deadline; seven children reaped per run and inspection launched no CLI. Eight final MP4s independently decoded and four stored copies matched. The final single-candidate setup attempt timed out in 9.283 s with cleanup, under its unchanged ten-second budget. No browser-viewer/audio/Linux-GPU parity claim |
 | Other camera codecs/custom execution flags | No universal codec claim; unsupported combinations remain explicit acceptance gaps |
+
+The ticket 191 macOS smoke test used a loopback IPyCam server with synthetic
+320×240 H.264 at 15 fps and a known video-only recording profile. A closed
+local Postgres port simulated an outage. Two rotations and a stop produced
+three clips with no partials. The recovery worker uploaded two byte-identical
+copies to temporary local storage while the third callback was withheld.
+After a Python restart with the camera off and an isolated Postgres schema,
+inspection recovered all three original identities and capture intervals
+(1.978779, 2.013395 and 0.821025 seconds). Independent decoding produced
+31, 31 and 13 frames. All three uploaded, repeating the two effects which
+had no durable acknowledgement. After one repository deletion, a third
+process observed two settled receipts and one deleted receipt and issued
+zero uploads despite all three MP4s remaining present. The run exercised
+capture, local inspection, repository claims and a local storage callback.
+Analysis, notifications and production cameras were outside this smoke test.
 
 Ticket 195 exercised a full application run on macOS with only the native
 helper on the application PATH. A synthetic H.264/G.711 camera triggered motion,

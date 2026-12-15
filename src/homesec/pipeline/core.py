@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ from homesec.models.enums import VLMRunMode, VLMSkipReason
 from homesec.models.filter import FilterResult
 from homesec.models.vlm import AnalysisResult
 from homesec.notifiers.multiplex import NotifierEntry
+from homesec.pipeline.handoff import RecordingRecovery
+from homesec.recordings import FileIdentity, Recording, RecordingRoots
 from homesec.repository import ClipRepository
 from homesec.storage_paths import build_clip_path
 
@@ -62,6 +65,7 @@ class ClipPipeline:
         alert_policy: AlertPolicy,
         retention_pruner: RetentionPruner,
         notifier_entries: list[NotifierEntry] | None = None,
+        recordings: RecordingRoots | None = None,
     ) -> None:
         """Initialize pipeline with all dependencies."""
         self._config = config
@@ -76,6 +80,16 @@ class ClipPipeline:
 
         # Track in-flight processing
         self._tasks: set[asyncio.Task[None]] = set()
+        self._recovery = (
+            RecordingRecovery(
+                recordings,
+                repository,
+                config.concurrency.max_clips_in_flight,
+                self._process_recording,
+            )
+            if recordings is not None
+            else None
+        )
         self._retention_prune_task: asyncio.Task[None] | None = None
 
         # Concurrency limits
@@ -167,12 +181,30 @@ class ClipPipeline:
         if self._retention_prune_task is task:
             self._retention_prune_task = None
 
+    def start_recovery(self) -> None:
+        """Start historical discovery once all source startup checks have passed."""
+        if self._recovery is not None:
+            self._recovery.start()
+
+    async def _process_recording(self, recording: Recording, live: bool) -> None:
+        clip = recording.clip
+        if not live:
+            self.request_retention_prune(reason="clip_arrived", clip_local_path=clip.local_path)
+        await self._process_clip(clip, identity=recording.identity)
+
     def _create_task(self, loop: asyncio.AbstractEventLoop, clip: Clip) -> None:
         """Create and track a processing task in the given loop."""
-        task = loop.create_task(self._process_clip(clip))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        task.add_done_callback(self._log_task_exception)
+        if clip.completion_id is not None:
+            if self._recovery is not None:
+                self._recovery.publish(clip)
+            else:
+                logger.error("Missing recovery owner for recording %s", clip.clip_id)
+        else:
+            task = loop.create_task(self._process_clip(clip))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(self._log_task_exception)
+        # Retention must see arrivals even when all processing slots are occupied.
         self.request_retention_prune(reason="clip_arrived", clip_local_path=clip.local_path)
 
     def _log_task_exception(self, task: asyncio.Task[None]) -> None:
@@ -211,7 +243,24 @@ class ClipPipeline:
             clip.clip_id,
         )
 
-    async def _process_clip(self, clip: Clip) -> None:
+    @asynccontextmanager
+    async def _begin_processing(
+        self, clip: Clip, identity: FileIdentity | None
+    ) -> AsyncIterator[asyncio.Task[UploadOutcome | UploadError]]:
+        """Initialize the clip and own its parallel upload through every exit."""
+        if identity is not None and not identity.matches(clip.local_path):
+            raise ValueError("Recording changed before processing")
+        logger.info("Processing clip: %s", clip.clip_id)
+        await self._repository.initialize_clip(clip)
+        task = asyncio.create_task(self._upload_stage(clip))
+        try:
+            yield task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _process_clip(self, clip: Clip, *, identity: FileIdentity | None = None) -> None:
         """Process a single clip through all stages.
 
         Flow:
@@ -220,21 +269,13 @@ class ClipPipeline:
         3. Alert decision
         4. Conditional: Notify (if alert decision is True)
         """
-        async with self._sem_global:
-            logger.info("Processing clip: %s", clip.clip_id)
-
-            # Initialize state + record clip arrival
-            await self._repository.initialize_clip(clip)
-
+        async with self._sem_global, self._begin_processing(clip, identity) as upload_task:
             storage_uri: str | None = None
             view_url: str | None = None
             upload_failed = False
 
             # Stage 1 & 2: Upload and Filter in parallel
-            upload_task = asyncio.create_task(self._upload_stage(clip))
-            filter_task = asyncio.create_task(self._filter_stage(clip))
-
-            filter_result = await filter_task
+            filter_result = await self._filter_stage(clip)
 
             # Handle filter result (critical - cannot proceed without it)
             match filter_result:
@@ -397,15 +438,38 @@ class ClipPipeline:
                     await on_attempt_success(result, attempts, duration_ms)
                 return result
 
+    async def _provider_call(
+        self, clip: Clip, operation: Callable[[], Awaitable[TResult]]
+    ) -> TResult:
+        """Retain ownership until an already submitted thread or model call returns."""
+        if clip.completion_id is None:
+            return await operation()
+        if self._recovery is None:
+            raise asyncio.CancelledError
+        await self._recovery.check_provider_start(clip)
+        task = asyncio.ensure_future(operation())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Fan-out cleanup or shutdown can cancel this waiter again. The
+            # submitted provider may own a thread that cancellation cannot stop.
+            drain = asyncio.gather(task, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
+            raise
+
     async def _upload_stage(self, clip: Clip) -> UploadOutcome | UploadError:
         """Upload clip to storage. Returns UploadOutcome or UploadError."""
         dest_path = build_clip_path(clip, self._config.storage.paths)
 
         async def attempt() -> UploadOutcome:
             async with self._sem_upload:
-                storage_result = await self._storage.put_file(
-                    clip.local_path,
-                    dest_path,
+                storage_result = await self._provider_call(
+                    clip,
+                    lambda: self._storage.put_file(clip.local_path, dest_path),
                 )
                 return UploadOutcome(
                     storage_uri=storage_result.storage_uri,
@@ -458,7 +522,7 @@ class ClipPipeline:
 
         async def attempt() -> FilterResult:
             async with self._sem_filter:
-                return await self._filter.detect(clip.local_path)
+                return await self._provider_call(clip, lambda: self._filter.detect(clip.local_path))
 
         async def on_attempt_start(attempt_num: int) -> None:
             await self._repository.record_filter_started(clip.clip_id, attempt=attempt_num)
@@ -503,7 +567,10 @@ class ClipPipeline:
 
         async def attempt() -> AnalysisResult:
             async with self._sem_vlm:
-                return await self._vlm.analyze(clip.local_path, filter_result, self._config.vlm)
+                return await self._provider_call(
+                    clip,
+                    lambda: self._vlm.analyze(clip.local_path, filter_result, self._config.vlm),
+                )
 
         async def on_attempt_start(attempt_num: int) -> None:
             await self._repository.record_vlm_started(clip.clip_id, attempt=attempt_num)
@@ -573,8 +640,17 @@ class ClipPipeline:
             vlm_failed=vlm_failed,
         )
 
-        tasks = [self._notify_with_entry(entry, alert) for entry in self._notifier_entries]
-        results = await asyncio.gather(*tasks)
+        tasks = [
+            asyncio.create_task(self._notify_with_entry(entry, alert, clip))
+            for entry in self._notifier_entries
+        ]
+        try:
+            results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         errors: list[NotifyError] = []
         for result in results:
@@ -594,6 +670,7 @@ class ClipPipeline:
         self,
         entry: NotifierEntry,
         alert: Alert,
+        clip: Clip,
     ) -> None | NotifyError:
         notifier_name = entry.name
 
@@ -621,7 +698,7 @@ class ClipPipeline:
             await self._run_stage_with_retries(
                 stage=f"notify:{notifier_name}",
                 clip_id=alert.clip_id,
-                op=lambda: entry.notifier.send(alert),
+                op=lambda: self._provider_call(clip, lambda: entry.notifier.send(alert)),
                 on_attempt_success=on_attempt_success,
                 on_attempt_failure=on_attempt_failure,
             )
@@ -685,6 +762,9 @@ class ClipPipeline:
         Waits for in-flight tasks to complete. The app owns plugin shutdown.
         """
         logger.info("Shutting down pipeline...")
+
+        if self._recovery is not None:
+            await self._recovery.shutdown(timeout)
 
         # Wait for in-flight tasks
         if self._tasks:

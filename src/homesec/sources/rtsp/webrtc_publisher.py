@@ -43,6 +43,7 @@ _PREVIEW_FAILURE_CODES = {
     "codec_parameters_changed",
     "media_audio_invalid",
     "media_frame_invalid",
+    "media_port_unavailable",
     "media_queue_overflow",
     "media_timestamp_invalid",
     "preview_decoder_unavailable",
@@ -300,7 +301,11 @@ class RustWebRTCLivePublisher:
                         response = self._start_media(helper)
                     except HelperError:
                         response = _HelperMessage(ok=False)
-                    if not response.ok and self._can_isolate(helper):
+                    if (
+                        not response.ok
+                        and response.error_code != "media_port_unavailable"
+                        and self._can_isolate(helper)
+                    ):
                         response = self._restart_isolated(
                             helper, generation, response.failure_reason
                         )

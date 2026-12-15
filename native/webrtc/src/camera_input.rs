@@ -5,6 +5,7 @@
 //! nonblocking publication: decoding, muxing and socket writes belong to its
 //! consumers, never this network thread. Errors contain no camera diagnostics.
 
+use crate::packet::MAX_PACKET_BYTES;
 use crate::recording::{StreamConfig, Track, initial_video_parameters};
 use ffmpeg::{Rational, Rescale, codec, ffi, format, media};
 use ffmpeg_next as ffmpeg;
@@ -16,7 +17,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use url::Url;
 
-const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PROBE_PACKETS: usize = 64;
 pub(crate) const PREVIEW_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_TIMEOUT: Duration = Duration::from_millis(300);

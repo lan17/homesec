@@ -156,7 +156,6 @@ RUN pnpm build
 FROM python:3.14-slim-bookworm AS runtime
 
 # Install runtime dependencies
-# - ffmpeg: CLI recording/transcoding and compatibility motion
 # - libgl1: required by OpenCV
 # - libglib2.0-0: required by OpenCV
 # - postgresql-client-16: pg_dump/pg_restore version compatible with docker-compose postgres:16
@@ -170,7 +169,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
         > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
     libgl1 \
     libglib2.0-0 \
     libstdc++6 \
@@ -233,8 +231,22 @@ RUN chmod +x /app/docker-entrypoint.sh \
     && mkdir -p /config /data/recordings /data/storage /app/yolo_cache \
     && chown -R homesec:homesec /config /data /app
 
-# Switch to non-root user
+# Check all image paths in addition to the service user's PATH.
+RUN test -z "$(find / -xdev ! -type d \( -name ffmpeg -o -name ffprobe \) -print -quit)"
+
+# Verify the installed camera helper and clip extension as the service user.
 USER homesec
+RUN python - <<'PY'
+import shutil
+from homesec import _native_media
+from homesec.sources.rtsp.inspection import CapabilityEvidence, InspectionGroup
+
+assert not any(shutil.which(tool) for tool in ("ffmpeg", "ffprobe"))
+with InspectionGroup(total_timeout_s=10) as inspector:
+    proof = inspector.request("inspect_capabilities", timeout_s=5)
+assert isinstance(proof, CapabilityEvidence) and proof.baseline_ready()
+assert proof.library_version == _native_media.build_info()["ffmpeg_version"]
+PY
 
 # Health check endpoint
 EXPOSE 8081
@@ -247,3 +259,23 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # Config and env are expected to be mounted at /config/
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["run", "--config", "/config/config.yaml", "--log_level", "INFO"]
+
+# Test tools and synthetic media stay out of the shipped image.
+FROM webrtc-builder AS test-camera
+RUN python3 native/webrtc/build_native.py -- cargo build --release --locked \
+    --manifest-path native/webrtc/Cargo.toml --example rtsp_fixture
+
+FROM runtime AS test-media
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends strace
+USER homesec
+RUN --network=none \
+    --mount=type=bind,from=test-camera,source=/app/native/webrtc/target/release/examples/rtsp_fixture,target=/tmp/rtsp_fixture \
+    --mount=type=bind,source=native/webrtc/tests/fixtures/recording/h264-aac-bframes.mp4,target=/app/native/webrtc/tests/fixtures/recording/h264-aac-bframes.mp4 \
+    --mount=type=bind,source=.github/scripts/check_media_runtime.py,target=/tmp/check_media_runtime.py \
+    timeout 150 strace -f -qq -s 4096 -e trace=execve,execveat -o /tmp/exec.trace \
+        python /tmp/check_media_runtime.py /tmp/rtsp_fixture \
+    && grep -q '/homesec-webrtc"' /tmp/exec.trace \
+    && ! grep -E 'execve(at)?\(.*"([^"]*/)?(ffmpeg|ffprobe)"' /tmp/exec.trace
+
+FROM runtime AS production

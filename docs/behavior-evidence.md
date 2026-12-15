@@ -31,6 +31,23 @@ Two additional actual-code characterizations checked validation-only setup throu
 
 [Maintained spec](../openspec/specs/analysis-alerts/spec.md). S rows retain the source/test-attribution limit in the legend.
 
+### Native processing ownership and delivery
+
+The [pipeline tests](../tests/homesec/test_pipeline.py) exercise the stage
+runner against disposable PostgreSQL 16 with fake providers. Duplicate hints
+across two runtime instances produce one handled run, including exhausted
+upload, filter, analysis and notification attempts. A blocked upload thread
+outlives the shutdown grace period under a renewed claim. Queued uploads
+recheck ownership and file identity after a deletion or replacement.
+
+[Recovery tests](../tests/homesec/test_recording_recovery.py) cover 37 files,
+two competing runtimes, a copied file encountered before the canonical path,
+a live operation spanning an outage, claim and receipt uncertainty, unexpected
+failure and lost renewal. The [Postgres tests](../tests/homesec/test_clip_handoffs.py)
+also cover loss of a committed reply, lease expiry during a row lock wait,
+fenced writes and reconnect after an initial connection failure. A local
+migration upgrade and downgrade preserved the pre-existing product row.
+
 ### Native clip preparation implementation evidence
 
 | Scenario | Executed verification |
@@ -163,6 +180,26 @@ Implementation leads: [src/homesec/repository/clip_repository.py](../src/homesec
 [Maintained spec](../openspec/specs/capture-recording/spec.md). S rows retain the source/test-attribution limit in the legend.
 
 
+### Native publication and restart evidence
+
+- [Rust completion tests](../native/webrtc/src/completion.rs) recover 40
+  real muxed files independently of the 32-item reply history. They reject
+  invalid and oversized markers, path escapes and partials. The [shared
+  runtime test](../native/webrtc/tests/shared_runtime.rs) kills a helper after
+  publication without reading its reply and verifies the original capture clock.
+- [Inspector tests](../tests/homesec/rtsp/test_recording_completion.py)
+  verify identity, confinement and helper cleanup under timeout/cancellation.
+- The [synthetic IPyCam exercise](shared-rust-media.md#native-completion-and-recovery)
+  recorded three readable clips during a simulated database outage. With
+  the camera offline, a fresh process recovered all three, repeating two
+  previously unacknowledged local uploads. A third process did no uploads
+  after settlement and deletion. This exercised the recorder, recovery,
+  Postgres and local storage. Separate tests cover the remaining pipeline.
+- An additional run terminated a Python recovery worker immediately after a
+  verified local upload, before settlement. A new worker reclaimed the same
+  identity after a shortened one-second test lease. The next restart again
+  made zero uploads. Production uses a one-minute lease.
+
 ### Local folder ready-file ingestion
 
 Implementation leads: [src/homesec/sources/local_folder.py](../src/homesec/sources/local_folder.py).
@@ -214,6 +251,19 @@ Implementation leads: [src/homesec/sources/rtsp/core.py](../src/homesec/sources/
 | Motion refreshes the stop delay | S | — |
 | Recording uses its configured keepalive sensitivity | S | — |
 | Ongoing motion rotates the clip | S | — |
+
+The [shared-main pre-roll change](../openspec/changes/shared-main-pre-roll/specs/capture-recording/spec.md)
+adds these checks on synthetic inputs.
+
+- [Native RTSP recording](../native/webrtc/tests/shared_runtime.rs) checks the first keyframe, embedded capture interval, continuous H.264 and AAC or AC-3 timestamps, live rotation, one camera connection and stalled startup.
+- [Reader limits](../tests/homesec/rtsp/test_shared_session_camera.py) checks default main-stream selection and the substream opt-out with recording and preview active.
+- [Preflight](../tests/homesec/test_rtsp_preflight.py) checks fallback after main-stream decode failure. [Motion events](../tests/homesec/rtsp/test_motion_input_runtime.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check new events, retries, older helpers and session changes.
+
+The [wall-clock pre-roll change](../openspec/changes/shared-wallclock-pre-roll/specs/capture-recording/spec.md)
+extends those checks to cameras that need clock correction or audio conversion.
+
+- [Native RTSP tests](../native/webrtc/tests/shared_runtime.rs) use backward and repeated H.264 and G.711 timestamps. They check the lead-in, decodable AAC, continuous playback into live video, rotation, preview-first startup, delayed keyframes, disconnects and RTSP teardown.
+- [Preflight](../tests/homesec/test_rtsp_preflight.py) and [helper controls](../tests/homesec/rtsp/test_shared_media.py) check clock selection across consumers, opt-out and older helpers. [MediaMTX](../tests/homesec/rtsp/test_shared_session_camera.py) checks one reader with G.711 conversion and concurrent preview.
 
 ### RTSP camera unavailability and reconnection
 
@@ -804,6 +854,18 @@ Implementation leads: [src/homesec/runtime/manager.py](../src/homesec/runtime/ma
 | Candidate startup or activation fails | S | — |
 
 ## storage-retention
+
+### Native retention and deletion evidence
+
+[Retention cases](../tests/homesec/test_recording_recovery.py) use real files
+and PostgreSQL 16. An active owner with an uploaded `DONE` snapshot stays
+protected. After settlement, only the separate, same-size local copy permits
+reclamation. Missing, truncated, hardlinked, replaced and conflicting files
+stay protected. An unlink error leaves the over-limit indication set.
+[Repository and API tests](../tests/homesec/test_clip_handoffs.py) cover an
+unconfirmed deletion mark, storage failure after a committed mark, stale
+writes and suppression when a copy remains. External provider side effects
+and uncontrolled filesystem replacements are outside database locking.
 
 [Maintained spec](../openspec/specs/storage-retention/spec.md). S rows retain the source/test-attribution limit in the legend.
 

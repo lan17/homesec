@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, Lock
 from typing import Literal, Protocol
 
@@ -26,6 +26,7 @@ from homesec.sources.rtsp.inspection import (
 from homesec.sources.rtsp.recording_profile import (
     MotionProfile,
     RecordingProfile,
+    RecordingTimestampMode,
     build_recording_profile_candidates,
     can_share_recording,
 )
@@ -167,6 +168,7 @@ class _SessionOpenSpec:
     kind: Literal["decode", "metadata"] = "decode"
     include_audio: bool = False
     shared: bool = False
+    timestamp_mode: RecordingTimestampMode = "stream"
 
 
 def _camera_sessions(
@@ -178,13 +180,18 @@ def _camera_sessions(
     for consumer in consumers:
         existing = shared.get(consumer.input_url) if consumer.shared else None
         if existing is not None and (shared_media() if callable(shared_media) else shared_media):
+            if consumer.kind == "decode":
+                existing.kind = "decode"
             if consumer.include_audio:
                 existing.audio_mode = "copy"
+            if consumer.role == "recording":
+                existing.timestamp_mode = consumer.timestamp_mode
             continue
         role = InspectionRole(
             role=consumer.role,
             rtsp_url=consumer.input_url,
             kind=consumer.kind,
+            timestamp_mode=consumer.timestamp_mode,
             audio_mode="copy" if consumer.include_audio else "none",
         )
         sessions.append(role)
@@ -244,6 +251,7 @@ class RTSPStartupPreflight:
         preview_audio_enabled: bool = False,
         shared_media: bool | Callable[[], bool] = False,
         shared_preview: bool = False,
+        prefer_shared_main: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         # One cap applies to each operation; the finite plan determines group lifetime.
         candidate_count = len(_candidate_urls(primary_rtsp_url, detect_rtsp_url))
@@ -277,6 +285,7 @@ class RTSPStartupPreflight:
                     preview_audio_enabled=preview_audio_enabled,
                     shared_media=shared_media,
                     shared_preview=shared_preview,
+                    prefer_shared_main=prefer_shared_main,
                 )
             finally:
                 with self._owner_lock:
@@ -300,6 +309,7 @@ class RTSPStartupPreflight:
         preview_audio_enabled: bool = False,
         shared_media: bool | Callable[[], bool] = False,
         shared_preview: bool = False,
+        prefer_shared_main: bool = False,
     ) -> CameraPreflightOutcome | PreflightError:
         """Run startup preflight and return locked profiles or a typed error."""
 
@@ -416,34 +426,61 @@ class RTSPStartupPreflight:
         recording_input = _SessionOpenSpec(
             role="recording",
             input_url=recording_profile.input_url,
+            timestamp_mode=recording_profile.timestamp_mode,
             shared=can_share_recording(
-                recording_profile, recording_stream.video_codec, recording_stream.audio_codec
+                recording_profile,
+                recording_stream.video_codec,
+                recording_stream.audio_codec,
+                shared_pre_roll=(
+                    prefer_shared_main
+                    and self._inspection is not None
+                    and self._inspection.wallclock_aac_pre_roll
+                ),
             ),
         )
-        motion_input = _SessionOpenSpec("motion", motion_stream.url, shared=True)
-        capture = [motion_input, recording_input]
-        capture_roles = _camera_sessions(capture, shared_media)
-        result = self._inspect_sessions(capture_roles, diagnostics)
-        if result is not ConcurrentStreamOpenResult.SUPPORTED:
-            # A camera may support one shared main input instead of main + substream.
-            if motion_input.input_url != recording_input.input_url:
-                motion_input = _SessionOpenSpec("motion", recording_input.input_url, shared=True)
-                capture = [motion_input, recording_input]
-                capture_roles = _camera_sessions(capture, shared_media)
-                diagnostics.selected_motion_url = motion_input.input_url
-                diagnostics.notes.append("Retrying motion on the selected recording stream")
-                result = self._inspect_sessions(capture_roles, diagnostics)
-            if result is not ConcurrentStreamOpenResult.SUPPORTED:
-                return PreflightError(
-                    camera_key=camera_key,
-                    stage=(
-                        "session_limit"
-                        if result is ConcurrentStreamOpenResult.SESSION_LIMIT
-                        else "session_validation"
-                    ),
-                    message="RTSP concurrent session validation failed for the selected capture inputs",
-                    diagnostics=diagnostics,
+        motion_urls = [motion_stream.url]
+        if motion_stream.url != recording_input.input_url:
+            motion_urls.append(recording_input.input_url)
+            # Pre-roll needs motion to keep the recording input open between clips.
+            if prefer_shared_main and recording_input.shared:
+                if callable(shared_media):
+                    shared_media = shared_media()
+                if shared_media:
+                    motion_urls.reverse()
+
+        for attempt, motion_url in enumerate(motion_urls):
+            if attempt:
+                if motion_url != recording_input.input_url:
+                    # The recording trial already proved stream copy. A failed
+                    # main decode must not disqualify substream motion as well.
+                    recording_input = replace(
+                        recording_input,
+                        kind="metadata",
+                        shared=not recording_profile.uses_compatible_input,
+                    )
+                diagnostics.notes.append(
+                    "Retrying motion on the selected recording stream"
+                    if motion_url == recording_input.input_url
+                    else "Retrying motion on a separate stream"
                 )
+            diagnostics.selected_motion_url = motion_url
+            motion_input = _SessionOpenSpec("motion", motion_url, shared=True)
+            capture = [motion_input, recording_input]
+            capture_roles = _camera_sessions(capture, shared_media)
+            result = self._inspect_sessions(capture_roles, diagnostics)
+            if result is ConcurrentStreamOpenResult.SUPPORTED:
+                break
+        else:
+            return PreflightError(
+                camera_key=camera_key,
+                stage=(
+                    "session_limit"
+                    if result is ConcurrentStreamOpenResult.SESSION_LIMIT
+                    else "session_validation"
+                ),
+                message="RTSP concurrent session validation failed for the selected capture inputs",
+                diagnostics=diagnostics,
+            )
         diagnostics.session_mode = "single_stream" if len(capture_roles) == 1 else "dual_stream"
 
         if preview_rtsp_url is not None:

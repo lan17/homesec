@@ -72,7 +72,10 @@ network before enabling public access.
 The UDP range is shared by active camera helpers. Match the configured range to
 firewall rules and Docker port mappings. Shared motion and recording can run
 with preview disabled and do not require an advertised IP or an externally
-published WebRTC port.
+published WebRTC port. If every port in the configured range is busy at startup,
+the shared helper still runs motion and recording. Preview reports
+`media_port_unavailable` in the source log and retries the configured range
+on the next preview request without reopening the camera.
 
 `max_viewers` limits peers for each camera, including sessions negotiating a
 connection. Authentication leases are renewed by the UI. Expired leases and
@@ -103,6 +106,11 @@ copy` avoids video transcoding but requires a compatible camera H.264 profile,
 packetization, and keyframe cadence; validate new viewer joins and loss recovery
 with the actual camera and browser before using it. H.265 and H.264 with B-frames
 use the native H.264 transcode path.
+
+When the camera repeats or briefly rewinds its video clock, the WebRTC
+transcoder still decodes each picture so later frames can reference it.
+It resumes sending video when presentation time advances past the last frame
+shown. A camera clock that stays stuck eventually reaches the I/O timeout.
 
 Both preview modes use the pinned media helper. Eligible cameras share a native
 RTSP/TCP input with motion and recording. Other configurations use a standalone
@@ -161,7 +169,9 @@ Opus, native preview converts it to 48 kHz stereo Opus at 64 kbps with 20 ms
 frames. Unsupported audio selects compatibility preview. A camera without audio
 still supplies video. The resampler uses the camera clock to align the audio
 samples before encoding. Opus packets keep their 20 ms spacing through small
-variations in camera timing. After a gap longer than 100 ms between audio frames,
+variations in camera timing. If the audio clock briefly rewinds, preview skips
+frames whose start time has already passed. Video continues, and sound resumes
+on the camera's timeline. After a gap longer than 100 ms between audio frames,
 the resampler resumes at the new camera time. Audio and video share a wall clock,
 including the audio encoder's lookahead. Media that arrives early waits until
 its presentation time in a bounded slot per track, while the other
@@ -177,16 +187,15 @@ replacement invalidates old sessions and cleans up the source-owned helper.
 
 ## Native motion detection
 
-HomeSec prefers Rust motion detection for compatible H.264 CPU inputs when the
-helper is available. Rust calls the bundled FFmpeg decode and filter libraries
+HomeSec shares motion detection on compatible H.264 CPU inputs. Rust calls the bundled FFmpeg decode and filter libraries
 directly, then calls statically linked OpenCV 4.12.0 for Gaussian blur, absolute
 difference, thresholding, and changed-pixel counting. The detector borrows each
 prepared input frame for one call and reuses its owned image buffers.
 It prepares the same 320x240 grayscale frames at 10 fps and uses the existing
 motion settings, including blur normalization and recording sensitivity.
 If startup cannot supply its first frame within the source's existing read or
-readiness deadline, HomeSec detaches native motion and selects compatibility
-motion. Other shared consumers retain their input. This avoids repeated native
+readiness deadline, HomeSec detaches shared motion and starts a separate native
+motion worker. Other shared consumers retain their input. This avoids repeated native
 restarts for cameras with longer keyframe
 intervals. Once native input supplies a frame, missing frames continue through
 the existing source stall and reconnect policy.
@@ -204,11 +213,13 @@ software. Nonempty deprecated stream flags retain separate inputs.
 
 ## Shared recording lifecycle
 
-Eligible H.264 copy profiles with optional AAC-LC or AC-3 audio can share their
-input. The helper also handles additional audio copy formats, AAC conversion,
-HEVC copy, and wall-clock capture through independent recording inputs.
-Wall-clock recording opens a separate RTSP connection. Each recorder starts,
-rotates, and finalizes clips through the same native protocol.
+Eligible H.264 inputs with optional AAC-LC or AC-3 audio can share one
+connection. With [motion pre-roll](shared-rust-media.md#motion-pre-roll),
+the same input can also use wall-clock timestamps and convert G.711 audio
+to AAC. A matching shared preview uses the selected recording clock even
+when it opens the camera first. HEVC and other audio profiles use independent
+recording inputs. Each recorder starts, rotates and finalizes clips through
+the same native protocol.
 
 Each native clip starts at a real IDR, preserves copied compressed packets and
 their presentation/decode timestamps, and keeps one audio/video epoch. Native
@@ -241,8 +252,17 @@ VideoToolbox framework. Compiled adapters and successful device initialization
 do not establish camera decode support; native validation requires frames from
 the requested backend. The [hardware notice](../native/webrtc/HARDWARE-NOTICE.md)
 documents corresponding source and licenses.
-Ticket 196 removes the system FFmpeg executables from the application image and
-verifies the deployed workflows with the executables absent.
+
+The image contains neither `ffmpeg` nor `ffprobe`. The build checks the installed
+helper and clip reader against the library pin. Run `make docker-test-media` to
+repeat the publication check on a local Docker builder. A separate test stage
+uses synthetic loopback cameras with external networking disabled. It checks
+setup, discovery, motion-triggered AAC recording, clip recovery and frame
+preparation for YOLO and the analyzer with no model download,
+WebRTC publisher startup, HLS segments and detection-stream recovery. It also
+traces child processes, including failed launches by absolute path. The camera
+fixture and tracer stay in the test stage. This check uses software media paths
+and does not exercise model inference, a browser or a host GPU.
 
 The bundled FFmpeg license and source/build notice are installed in
 `/usr/share/licenses/homesec-ffmpeg/`. The
@@ -285,8 +305,6 @@ For a source checkout on Linux or macOS, install these developer tools first:
   On macOS, use Xcode Command Line Tools (`xcode-select --install`).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), Node.js 20.19+
   or 22.12+, and pnpm 10.15.1 (the version in `ui/package.json`).
-- FFmpeg, including `ffprobe`, for integration tests that generate or independently
-  verify media. The application runs using the bundled native helper.
 - `pkg-config` so the Rust build can find the privately built libraries.
 - CMake to compile the private OpenCV libraries.
 - Meson and Ninja compile dav1d on both platforms and libdrm/libva on Linux.
@@ -295,12 +313,12 @@ For a source checkout on Linux or macOS, install these developer tools first:
 - Optional NASM on x86 hosts for FFmpeg assembly optimizations. The build disables
   x86 assembly when NASM is unavailable.
 
-On Debian/Ubuntu, install the compiler tools, media test tools, and libraries
+On Debian/Ubuntu, install the compiler tools and libraries
 required by the existing OpenCV dependency:
 
 ```bash
 sudo apt-get update
-sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config ffmpeg nasm \
+sudo apt-get install build-essential python3 cmake clang libclang-dev pkg-config nasm \
   libgl1 libglib2.0-0
 ```
 
@@ -313,7 +331,7 @@ The locked build group can supply them with
 On macOS with Xcode Command Line Tools installed:
 
 ```bash
-brew install python cmake ffmpeg pkg-config
+brew install python cmake pkg-config
 ```
 
 `make rust-build` and `make rust-check` download exact
@@ -407,9 +425,19 @@ python3 native/webrtc/build_native.py -- cargo install --path native/webrtc --lo
 ```
 
 This normally installs it in `~/.cargo/bin`. Add that directory to the HomeSec
-service's `PATH`, or configure an absolute helper path. An absent or incompatible
-helper makes WebRTC preview unavailable and selects compatible legacy motion;
-it does not affect the HLS backend.
+service's `PATH`, or configure an absolute WebRTC helper path. HLS uses
+`homesec-webrtc` on `PATH`. RTSP startup and Test Connection require the matching
+helper even with preview disabled. The `ffmpeg` readiness check validates its
+capture and completion protocols, FFmpeg 8.1.3 build ID and compiled media
+capabilities before opening a camera. For `capture_protocol_mismatch` or
+`local_capability_unavailable`, check the configured executable and rebuild from
+the same revision as Python. Then restart HomeSec.
+
+Only development workflows need the system FFmpeg tools. Install `ffmpeg`
+and `ffprobe` for tests that generate or independently verify media
+(`sudo apt-get install ffmpeg` or `brew install ffmpeg`). `make fake-camera`
+also needs MediaMTX. The native test suite keeps a private same-build
+FFmpeg reference executable in the build cache.
 
 ```bash
 make rust-check # Formatting, Clippy, and Rust tests.

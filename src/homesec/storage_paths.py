@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from homesec.models.clip import Clip
 from homesec.models.config import StoragePathsConfig
+
+
+def local_storage_path(storage_uri: str) -> Path | None:
+    """Decode a local object pointer even when the current storage backend changed."""
+    if not storage_uri.startswith("local:"):
+        return None
+    return Path(storage_uri.removeprefix("local:"))
 
 
 def _sanitize_segment(value: str) -> str:

@@ -1,19 +1,32 @@
 use ffmpeg_next::{Rational, Rescale};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct FrozenClocks {
+    pub(crate) video: AtomicBool,
+    pub(crate) audio: AtomicBool,
+}
 
 /// An RTSP/TCP camera at the actual source boundary, without a media subprocess.
 pub(crate) struct RtspCamera {
     pub(crate) url: String,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    offline: Arc<AtomicBool>,
     connections: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl RtspCamera {
     pub(crate) fn start(codec: &'static str) -> Self {
+        Self::start_with_clock_freeze(codec, Arc::default())
+    }
+
+    pub(crate) fn start_with_clock_freeze(codec: &'static str, frozen: Arc<FrozenClocks>) -> Self {
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -23,10 +36,12 @@ impl RtspCamera {
         let url = format!("rtsp://{}/camera", listener.local_addr().unwrap());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let offline = Arc::new(AtomicBool::new(false));
         let connections = Arc::new(Mutex::new(Vec::new()));
         let worker = {
             let calls = Arc::clone(&calls);
             let stop = Arc::clone(&stop);
+            let offline = Arc::clone(&offline);
             let connections = Arc::clone(&connections);
             let url = url.clone();
             thread::spawn(move || {
@@ -35,14 +50,17 @@ impl RtspCamera {
                     match listener.accept() {
                         Ok((socket, _)) => {
                             socket.set_nonblocking(false).unwrap();
-                            connections
-                                .lock()
-                                .unwrap()
-                                .push(socket.try_clone().unwrap());
+                            let mut sockets = connections.lock().unwrap();
+                            if offline.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            sockets.push(socket.try_clone().unwrap());
+                            drop(sockets);
                             let calls = Arc::clone(&calls);
                             let url = url.clone();
+                            let frozen = Arc::clone(&frozen);
                             workers.push(thread::spawn(move || {
-                                serve_rtsp_camera(socket, &url, codec, calls)
+                                serve_rtsp_camera(socket, &url, codec, calls, frozen)
                             }));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -60,6 +78,7 @@ impl RtspCamera {
             url,
             calls,
             stop,
+            offline,
             connections,
             worker: Some(worker),
         }
@@ -73,14 +92,22 @@ impl RtspCamera {
             .filter(|call| *call == method)
             .count()
     }
+
+    pub(crate) fn set_offline(&self, offline: bool) {
+        self.offline
+            .store(offline, std::sync::atomic::Ordering::Release);
+        if offline {
+            for socket in self.connections.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
 }
 
 impl Drop for RtspCamera {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        for socket in self.connections.lock().unwrap().iter() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
+        self.set_offline(true);
         self.worker.take().unwrap().join().unwrap();
     }
 }
@@ -134,6 +161,7 @@ fn serve_rtsp_camera(
     url: &str,
     codec: &str,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    frozen: Arc<FrozenClocks>,
 ) {
     use std::sync::{
         Arc, Mutex,
@@ -146,6 +174,8 @@ fn serve_rtsp_camera(
     let transport_stream = codec == "MP2T_EAC3";
     let nals = annex_b_nals(if hevc {
         include_bytes!("../fixtures/inspection/hevc.h265")
+    } else if codec == "SUBSTREAM" {
+        include_bytes!("../fixtures/decode/7fps-bt709-pc.h264")
     } else if multislice {
         include_bytes!("../fixtures/baseline-multislice-160x120.h264")
     } else {
@@ -192,8 +222,10 @@ fn serve_rtsp_camera(
         "H264_HE_AAC" => Some("he-aac"),
         "H264_MP2" => Some("mp2"),
         "H264_MP3" => Some("mp3"),
-        "H264_PCMA" => Some("pcm_alaw"),
-        "H264_PCMU" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => Some("pcm_mulaw"),
+        "H264_PCMA" | "H264_PCMA_REWINDS" => Some("pcm_alaw"),
+        "H264_PCMU" | "H264_PCMU_TIES" | "H264_PCMU_LATE_CLOSE" | "H264_PCMU_LATE_STALL" => {
+            Some("pcm_mulaw")
+        }
         "H264_OPUS" => Some("libopus"),
         _ => None,
     };
@@ -390,6 +422,7 @@ fn serve_rtsp_camera(
             let stop = Arc::clone(&streaming_stop);
             let nals = nals.clone();
             let codec = codec.to_owned();
+            let frozen = Arc::clone(&frozen);
             streaming = Some(thread::spawn(move || {
                 if transport_stream {
                     stream_mpegts(writer, stop, video_channel);
@@ -403,13 +436,27 @@ fn serve_rtsp_camera(
                     {
                         return;
                     }
+                    let rewind = codec == "H264_PCMA_REWINDS";
                     let audio_writer = Arc::clone(&writer);
                     let audio_stop = Arc::clone(&stop);
+                    let frozen = Arc::clone(&frozen);
                     Some(thread::spawn(move || {
                         if let Some(codec) = copied_audio {
-                            stream_copy_audio(audio_writer, audio_stop, audio_channel, codec);
+                            stream_copy_audio(
+                                audio_writer,
+                                audio_stop,
+                                audio_channel,
+                                codec,
+                                rewind,
+                            );
                         } else {
-                            stream_aac(audio_writer, audio_stop, audio_channel, broken_audio);
+                            stream_aac(
+                                audio_writer,
+                                audio_stop,
+                                audio_channel,
+                                broken_audio,
+                                &frozen.audio,
+                            );
                         }
                     }))
                 } else {
@@ -435,7 +482,7 @@ fn serve_rtsp_camera(
                         Arc::clone(&stop),
                         video_channel,
                         nals,
-                        partial_idr,
+                        &frozen.video,
                         stale_pps || changing_preview || codec == "UNTIMED_INITIAL_IDR",
                         &codec,
                     );
@@ -460,7 +507,7 @@ fn stream_h264(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     nals: Vec<Vec<u8>>,
-    partial_idr: bool,
+    freeze_clock: &AtomicBool,
     inband_parameters: bool,
     mode: &str,
 ) {
@@ -488,6 +535,7 @@ fn stream_h264(
             }
         }
     }
+    let partial_idr = mode == "PARTIAL_IDR";
     let mut sequence = if partial_idr { 2_u16 } else { 1_u16 };
     let single_gop = mode == "UNTIMED_INITIAL_IDR";
     let mut timestamp = if single_gop { 360_000_u32 } else { 0 };
@@ -514,9 +562,14 @@ fn stream_h264(
             timestamp = 0;
         }
         let packet_timestamp = match (mode, frame_index) {
-            ("CLOCK_REPEATED", 14) => timestamp - 9000,
-            ("CLOCK_REPEATED", 15) => timestamp - 18_000,
+            ("CLOCK_REPEATED" | "CLOCK_OVERLAP", 14) => timestamp - 9000,
+            ("CLOCK_REPEATED" | "CLOCK_OVERLAP", 15) => timestamp - 18_000,
+            // After the ties, the camera rewinds by 323 ms, then advances normally.
+            ("CLOCK_OVERLAP", 16..) => timestamp - 3 * 9000 - 29_071,
             ("CLOCK_SINGLE_BACKWARDS", 14) => timestamp - 13_000,
+            // Once per second, repeat a timestamp then rewind by 330 ms.
+            ("H264_PCMA_REWINDS" | "H264_PCMU_TIES", n) if n % 10 == 5 => timestamp - 9_000,
+            ("H264_PCMA_REWINDS", n) if n % 10 == 6 => timestamp - 2 * 9_000 - 29_700,
             _ => timestamp,
         };
         let mut payloads = Vec::new();
@@ -569,7 +622,9 @@ fn stream_h264(
             }
             sequence = sequence.wrapping_add(1);
         }
-        timestamp = timestamp.wrapping_add(9000);
+        if !freeze_clock.load(std::sync::atomic::Ordering::Acquire) {
+            timestamp = timestamp.wrapping_add(9000);
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -615,6 +670,7 @@ fn stream_aac(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     broken: bool,
+    freeze_clock: &AtomicBool,
 ) {
     let packets = if broken {
         vec![vec![0xff; 8]]
@@ -639,7 +695,9 @@ fn stream_aac(
             return;
         }
         sequence = sequence.wrapping_add(1);
-        timestamp = timestamp.wrapping_add(1024);
+        if !freeze_clock.load(std::sync::atomic::Ordering::Acquire) {
+            timestamp = timestamp.wrapping_add(1024);
+        }
         thread::sleep(Duration::from_micros(21_333));
     }
 }
@@ -778,6 +836,7 @@ fn stream_copy_audio(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     channel: u8,
     codec: &str,
+    rewind: bool,
 ) {
     let clock = match codec {
         "mp2" | "mp3" => 90_000,
@@ -850,9 +909,16 @@ fn stream_copy_audio(
             "pcm_mulaw" => 0,
             _ => 102,
         };
+        // Eight 128 ms PCMA packets span about a second. Rewind by 330 ms
+        // relative to the preceding packet while leaving arrival times intact.
+        let packet_timestamp = if rewind && sequence.is_multiple_of(8) {
+            timestamp.wrapping_sub(*ticks + 2_640)
+        } else {
+            timestamp
+        };
         let mut packet = vec![0x80, 0x80 | payload];
         packet.extend_from_slice(&sequence.to_be_bytes());
-        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&packet_timestamp.to_be_bytes());
         packet.extend_from_slice(&0x87654321_u32.to_be_bytes());
         if codec == "ac3" {
             packet.extend_from_slice(&[0, 1]);

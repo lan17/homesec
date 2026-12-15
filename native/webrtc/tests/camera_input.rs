@@ -2,6 +2,8 @@
 
 #[path = "../src/camera_input.rs"]
 mod camera_input;
+#[path = "../src/packet.rs"]
+mod packet;
 #[path = "../src/recording.rs"]
 mod recording;
 #[path = "support/rtsp_camera.rs"]

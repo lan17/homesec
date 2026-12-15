@@ -94,26 +94,7 @@ impl MotionDetector {
         {
             return Err(MotionError::FrameDimensionsChanged);
         }
-        // This borrowed Mat cannot outlive the input slice. The detector only
-        // retains owned output buffers, reused by OpenCV for subsequent frames.
-        let input = opencv_result(Mat::new_rows_cols_with_data(
-            height as i32,
-            width as i32,
-            frame,
-        ))?;
-        if self.kernel_size == 1 {
-            opencv_result(input.copy_to(&mut self.current))?;
-        } else {
-            opencv_result(imgproc::gaussian_blur(
-                &input,
-                &mut self.current,
-                Size::new(self.kernel_size, self.kernel_size),
-                0.0,
-                0.0,
-                core::BORDER_REFLECT_101,
-                core::AlgorithmHint::ALGO_HINT_ACCURATE,
-            ))?;
-        }
+        prepare_gray(frame, width, height, self.kernel_size, &mut self.current)?;
         let observation = if self.dimensions.is_none() {
             MotionObservation::default()
         } else {
@@ -158,26 +139,37 @@ pub(crate) fn blur_gray(
     blur_kernel: usize,
 ) -> Result<Vec<u8>, MotionError> {
     validate_frame_size(frame.len(), width, height)?;
-    let kernel = kernel_size(blur_kernel)?;
-    if kernel == 1 {
-        return Ok(frame.to_vec());
-    }
+    let mut output = Mat::default();
+    prepare_gray(frame, width, height, kernel_size(blur_kernel)?, &mut output)?;
+    Ok(opencv_result(output.data_bytes())?.to_vec())
+}
+
+fn prepare_gray(
+    frame: &[u8],
+    width: usize,
+    height: usize,
+    kernel: i32,
+    output: &mut Mat,
+) -> Result<(), MotionError> {
+    // This borrowed Mat cannot outlive the input slice. The detector only
+    // retains owned output buffers, reused by OpenCV for subsequent frames.
     let input = opencv_result(Mat::new_rows_cols_with_data(
         height as i32,
         width as i32,
         frame,
     ))?;
-    let mut output = Mat::default();
+    if kernel == 1 {
+        return opencv_result(input.copy_to(output));
+    }
     opencv_result(imgproc::gaussian_blur(
         &input,
-        &mut output,
+        output,
         Size::new(kernel, kernel),
         0.0,
         0.0,
         core::BORDER_REFLECT_101,
         core::AlgorithmHint::ALGO_HINT_ACCURATE,
-    ))?;
-    Ok(opencv_result(output.data_bytes())?.to_vec())
+    ))
 }
 
 fn kernel_size(size: usize) -> Result<i32, MotionError> {

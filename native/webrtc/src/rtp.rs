@@ -2,6 +2,7 @@
 //! FFmpeg additionally supplies Opus packets through its local RTP handoff.
 //! WebRTC packetization, encryption and retransmission belong to str0m.
 
+use crate::packet::{MAX_PACKET_BYTES, take_length_prefixed};
 use std::sync::Arc;
 
 pub struct EncodedFrame {
@@ -17,8 +18,14 @@ pub enum Event {
     Audio { timestamp: u32, data: Arc<[u8]> },
 }
 
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PARAMETER_BYTES: usize = 4096;
+pub(crate) const MAX_PARAMETER_BYTES: usize = 4096;
+
+pub(crate) fn append_parameter_sets(output: &mut Vec<u8>, sps: &[u8], pps: &[u8]) {
+    for parameter in [sps, pps] {
+        output.extend_from_slice(&[0, 0, 0, 1]);
+        output.extend_from_slice(parameter);
+    }
+}
 
 pub struct Packet<'a> {
     pub timestamp: u32,
@@ -107,11 +114,15 @@ impl H264Assembler {
         if packet.payload_type != 96 {
             return None;
         }
-        if packet.payload.is_empty() {
-            self.recovering = true;
-            self.damaged = true;
-            self.data.clear();
-            self.fragment_start = None;
+        let gap = self.expected_sequence.is_some_and(|v| v != packet.sequence);
+        let empty = packet.payload.is_empty();
+        // Count contiguous padding, but leave a real gap pending until media
+        // arrives. Padding timestamps do not identify the damaged picture.
+        if !empty || !gap {
+            self.expected_sequence = Some(packet.sequence.wrapping_add(1));
+        }
+        if empty {
+            self.discard_damaged_frame();
             return None;
         }
         let new_frame = self.timestamp != Some(packet.timestamp);
@@ -125,47 +136,59 @@ impl H264Assembler {
             self.damaged = false;
             self.keyframe = false;
         }
-        if self.expected_sequence.is_some_and(|v| v != packet.sequence) {
-            self.recovering = true;
-            self.damaged = true;
-        }
-        self.expected_sequence = Some(packet.sequence.wrapping_add(1));
-        if !self.damaged && !self.append_payload(packet.payload) {
-            self.damaged = true;
-            self.recovering = true;
-            self.data.clear();
+        if gap || self.damaged || !self.append_payload(packet.payload) {
+            self.discard_damaged_frame();
+            return None;
         }
         if !packet.marker {
             return None;
         }
-        if self.damaged || self.fragment_start.is_some() || self.data.is_empty() {
-            self.recovering = true;
-            self.data.clear();
+        if self.fragment_start.is_some() {
+            self.discard_damaged_frame();
             return None;
         }
-        let keyframe = self.keyframe && self.sps.is_some() && self.pps.is_some();
+        if self.data.is_empty() {
+            // An empty aggregate has no partial picture to discard. A complete
+            // keyframe at this same timestamp can still restore the stream.
+            self.recovering = true;
+            return None;
+        }
+        let has_idr = std::mem::take(&mut self.keyframe);
+        let parameters = self.parameter_sets().filter(|_| has_idr);
+        let keyframe = parameters.is_some();
         if self.recovering && !keyframe {
             self.data.clear();
             return None;
         }
-        if keyframe {
-            self.recovering = false;
-        }
-        let data = std::mem::take(&mut self.data);
-        let mut output = Vec::with_capacity(data.len() + 2 * MAX_PARAMETER_BYTES + 8);
-        if keyframe {
-            for parameter in [&self.sps, &self.pps].into_iter().flatten() {
-                output.extend_from_slice(&[0, 0, 0, 1]);
-                output.extend_from_slice(parameter);
+        let data = if let Some((sps, pps)) = parameters {
+            let size = self.data.len() + sps.len() + pps.len() + 8;
+            if size > MAX_PACKET_BYTES {
+                self.discard_damaged_frame();
+                return None;
             }
-        }
-        output.extend_from_slice(&data);
+            let mut output = Vec::with_capacity(size);
+            append_parameter_sets(&mut output, sps, pps);
+            output.extend_from_slice(&self.data);
+            self.recovering = false;
+            self.data.clear();
+            output
+        } else {
+            std::mem::take(&mut self.data)
+        };
         Some(Frame {
             #[cfg(test)]
             timestamp: packet.timestamp,
             keyframe,
-            data: output,
+            data,
         })
+    }
+
+    fn discard_damaged_frame(&mut self) {
+        // A fragment offset is valid only for the assembly buffer that owns it.
+        self.fragment_start = None;
+        self.data.clear();
+        self.damaged = true;
+        self.recovering = true;
     }
 
     fn append_payload(&mut self, payload: &[u8]) -> bool {
@@ -185,17 +208,12 @@ impl H264Assembler {
                 }
                 let mut remaining = &payload[1..];
                 while !remaining.is_empty() {
-                    if remaining.len() < 2 {
+                    let Some(nal) = take_length_prefixed(&mut remaining, 2) else {
+                        return false;
+                    };
+                    if !self.append_nal(nal) {
                         return false;
                     }
-                    let len = usize::from(u16::from_be_bytes([remaining[0], remaining[1]]));
-                    if len == 0 || remaining.len() < len + 2 {
-                        return false;
-                    }
-                    if !self.append_nal(&remaining[2..len + 2]) {
-                        return false;
-                    }
-                    remaining = &remaining[len + 2..];
                 }
                 true
             }
@@ -223,7 +241,7 @@ impl H264Assembler {
                 {
                     return false;
                 }
-                if self.data.len() + payload.len() - 2 > MAX_FRAME_BYTES {
+                if self.data.len() + payload.len() - 2 > MAX_PACKET_BYTES {
                     return false;
                 }
                 self.data.extend_from_slice(&payload[2..]);
@@ -247,7 +265,7 @@ impl H264Assembler {
         let kind = nal[0] & 31;
         if nal[0] & 0x80 != 0
             || !(1..=23).contains(&kind)
-            || self.data.len() + nal.len() + 4 > MAX_FRAME_BYTES
+            || self.data.len() + nal.len() + 4 > MAX_PACKET_BYTES
         {
             return false;
         }
@@ -306,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn interframes_only_contain_their_own_slices() {
+        // Given: A keyframe followed by a multi-slice interframe.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let idr = assembler.push(packet(3, 9000, true, &[0x65, 1])).unwrap();
+        assembler.push(packet(4, 12000, false, &[0x61, 2]));
+        // When: Two successive interframes are delivered.
+        let first = assembler.push(packet(5, 12000, true, &[0x61, 3])).unwrap();
+        let second = assembler.push(packet(6, 15000, true, &[0x61, 4])).unwrap();
+        // Then: Only the keyframe has a parameter prefix and the frames stay independent.
+        assert!(idr.keyframe && !first.keyframe && !second.keyframe);
+        assert_eq!(first.data, [0, 0, 0, 1, 0x61, 2, 0, 0, 0, 1, 0x61, 3]);
+        assert_eq!(second.data, [0, 0, 0, 1, 0x61, 4]);
+    }
+
+    #[test]
     fn sdp_parameters_initialize_idr_and_inband_updates_replace_them() {
         // Given: a camera supplies initial parameter sets through SDP only.
         let mut assembler = H264Assembler::default();
@@ -329,6 +363,42 @@ mod tests {
             assembler.parameter_sets(),
             Some((&updated_sps[..], &pps[..]))
         );
+    }
+
+    #[test]
+    fn keyframe_budget_includes_cached_parameter_sets() {
+        // Given: The complete IDR fits exactly with three start codes, SPS and PPS.
+        let mut assembler = H264Assembler::default();
+        let sps = [0x67, 0x42, 0, 31];
+        let pps = [0x68, 1];
+        assert!(assembler.seed_parameter_sets(&sps, &pps));
+        let mut idr = vec![1; MAX_PACKET_BYTES - 12 - sps.len() - pps.len()];
+        idr[0] = 0x65;
+        let exact = assembler.push(packet(1, 9000, true, &idr)).unwrap();
+
+        // When: One more byte would overflow only after adding decoder parameters.
+        idr.push(1);
+        let oversized = assembler.push(packet(2, 18000, true, &idr));
+        let dependent = assembler.push(packet(3, 27000, true, &[0x61, 1]));
+        let recovered = assembler.push(packet(4, 36000, true, &[0x65, 2]));
+
+        // Then: Drop the oversized picture and dependents until the next IDR.
+        assert_eq!(exact.data.len(), MAX_PACKET_BYTES);
+        assert!(oversized.is_none() && dependent.is_none());
+        assert!(recovered.unwrap().keyframe);
+    }
+
+    #[test]
+    fn a_new_access_unit_at_the_same_timestamp_does_not_inherit_idr_status() {
+        // Given: One complete IDR has already been emitted.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let idr = assembler.push(packet(3, 9000, true, &[0x65, 1])).unwrap();
+        // When: A camera repeats the timestamp on a separate marked non-IDR.
+        let next = assembler.push(packet(4, 9000, true, &[0x61, 2])).unwrap();
+        // Then: The second picture carries only its own slices.
+        assert!(idr.keyframe && !next.keyframe);
+        assert_eq!(next.data, [0, 0, 0, 1, 0x61, 2]);
     }
 
     #[test]
@@ -374,6 +444,92 @@ mod tests {
         let recovered = assembler.push(packet(5, 27000, true, &[0x65, 2]));
         // Then: invalid media and dependent frames drop until a fresh keyframe.
         assert!(empty.is_none() && end.is_none() && dependent.is_none());
+        assert!(recovered.unwrap().keyframe);
+    }
+
+    #[test]
+    fn empty_payload_does_not_hide_the_next_complete_keyframe() {
+        // Given: A camera emits an empty packet between complete pictures.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
+        let empty = assembler.push(packet(4, 18000, true, &[]));
+
+        // When: The next sequence number begins a fresh IDR.
+        let next = assembler.push(packet(5, 27000, true, &[0x65, 2]));
+
+        // Then: The empty packet is discarded without creating a second, artificial gap.
+        assert!(empty.is_none());
+        assert!(next.is_some_and(|frame| frame.keyframe));
+    }
+
+    #[test]
+    fn empty_payload_after_packet_loss_does_not_hide_a_missing_idr_slice() {
+        // Given: The first IDR slice is lost. Padding may use either picture's timestamp.
+        for padding in [&[9000][..], &[18000], &[9000, 13500, 18000]] {
+            let mut assembler = H264Assembler::default();
+            parameters(&mut assembler, 1);
+            assert!(assembler.push(packet(3, 9000, true, &[0x65, 1])).is_some());
+
+            // When: One or more empty packets precede the surviving slice.
+            let mut seq = 5;
+            for &timestamp in padding {
+                assert!(assembler.push(packet(seq, timestamp, false, &[])).is_none());
+                seq += 1;
+            }
+            let partial = assembler.push(packet(seq, 18000, true, &[0x65, 0x4e]));
+            let dependent = assembler.push(packet(seq + 1, 27000, true, &[0x61, 1]));
+            let recovered = assembler.push(packet(seq + 2, 36000, true, &[0x65, 2]));
+
+            // Then: Only the complete keyframe resumes delivery.
+            assert!(partial.is_none(), "padding timestamps {padding:?}");
+            assert!(dependent.is_none());
+            assert!(recovered.unwrap().keyframe);
+        }
+    }
+
+    #[test]
+    fn empty_initial_packet_does_not_hide_in_band_parameters() {
+        // Given: The stream starts with an empty packet before in-band SPS and PPS.
+        let mut assembler = H264Assembler::default();
+        let empty = assembler.push(packet(1, 0, true, &[]));
+        parameters(&mut assembler, 2);
+
+        // When: A complete IDR arrives on the next timestamp.
+        let next = assembler.push(packet(4, 9000, true, &[0x65, 2]));
+
+        // Then: The decoder can start without waiting for another parameter update.
+        assert!(empty.is_none());
+        assert!(next.is_some_and(|frame| frame.keyframe));
+    }
+
+    #[test]
+    fn empty_aggregate_allows_a_complete_keyframe_at_the_same_timestamp() {
+        // Given: A camera has announced valid parameter sets.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        // When: An empty STAP-A precedes the actual picture.
+        let empty = assembler.push(packet(3, 9000, true, &[0x78]));
+        let idr = assembler.push(packet(4, 9000, true, &[0x65, 1]));
+        // Then: The aggregate is ignored and the complete keyframe is available.
+        assert!(empty.is_none());
+        assert!(idr.unwrap().keyframe);
+    }
+
+    #[test]
+    fn early_marker_discards_the_open_fragment_until_a_fresh_keyframe() {
+        // Given: A camera ends a frame before its last fragment is complete.
+        let mut assembler = H264Assembler::default();
+        parameters(&mut assembler, 1);
+        let partial = assembler.push(packet(3, 9000, true, &[0x7c, 0x85, 1]));
+
+        // When: The late end fragment arrives on the same timestamp, followed by new video.
+        let late = assembler.push(packet(4, 9000, true, &[0x7c, 0x45, 2]));
+        let dependent = assembler.push(packet(5, 18000, true, &[0x61, 1]));
+        let recovered = assembler.push(packet(6, 27000, true, &[0x65, 3]));
+
+        // Then: Incomplete and dependent pictures are dropped and decoding can resume.
+        assert!(partial.is_none() && late.is_none() && dependent.is_none());
         assert!(recovered.unwrap().keyframe);
     }
 
@@ -469,7 +625,7 @@ mod tests {
                 .push(packet(1, 0, true, &[24, 255, 255, 0]))
                 .is_none()
         );
-        let mut oversized = vec![1; MAX_FRAME_BYTES + 1];
+        let mut oversized = vec![1; MAX_PACKET_BYTES + 1];
         oversized[0] = 0x65;
         // Then: Neither payload is forwarded or accumulated unboundedly.
         assert!(assembler.push(packet(2, 9000, true, &oversized)).is_none());

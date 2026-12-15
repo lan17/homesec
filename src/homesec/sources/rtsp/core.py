@@ -21,6 +21,7 @@ import numpy as np
 import numpy.typing as npt
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from homesec.interfaces import RecordingSource
 from homesec.models.clip import Clip
 from homesec.models.config import (
     CameraTalkConfig,
@@ -46,6 +47,7 @@ from homesec.models.talk import (
     TalkSessionPrepareResult,
     TalkState,
 )
+from homesec.recordings import RecordingRoot
 from homesec.sources.base import ThreadedClipSource
 from homesec.sources.rtsp.admission import CameraSessionAdmission
 from homesec.sources.rtsp.clock import Clock, SystemClock
@@ -53,7 +55,12 @@ from homesec.sources.rtsp.discovery import CameraProbeResult, NativeStreamDiscov
 from homesec.sources.rtsp.frame_pipeline import FramePipeline
 from homesec.sources.rtsp.hardware import HardwareAccelConfig, HardwareAccelDetector
 from homesec.sources.rtsp.helper_client import HelperError
-from homesec.sources.rtsp.inspection import InspectionFailure, InspectionGroup, select_helper_path
+from homesec.sources.rtsp.inspection import (
+    InspectionFailure,
+    InspectionGroup,
+    inspect_completed_clip,
+    select_helper_path,
+)
 from homesec.sources.rtsp.live_publisher import (
     HLSLivePublisher,
     LivePublisher,
@@ -72,6 +79,7 @@ from homesec.sources.rtsp.preflight import (
     RTSPStartupPreflight,
 )
 from homesec.sources.rtsp.recorder import Recorder, RecordingHandle
+from homesec.sources.rtsp.recording_profile import MAX_PRE_ROLL_S
 from homesec.sources.rtsp.rust_motion import build_motion_input
 from homesec.sources.rtsp.shared_media import NativeRecorder, SharedMediaSession
 from homesec.sources.rtsp.talk.backend import validate_rtsp_talk_backend_config
@@ -134,6 +142,15 @@ class RTSPRecordingConfig(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    pre_roll_s: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=MAX_PRE_ROLL_S,
+        description=(
+            "Seconds of compressed history for new motion events on a shared main stream. "
+            "Zero disables buffering and restores automatic motion substream selection."
+        ),
+    )
     stop_delay: float = Field(
         default=10.0,
         ge=0.0,
@@ -142,7 +159,7 @@ class RTSPRecordingConfig(BaseModel):
     max_recording_s: float = Field(
         default=60.0,
         gt=0.0,
-        description="Maximum seconds per recording before rotating.",
+        description="Live seconds before rotating, excluding any pre-roll.",
     )
 
 
@@ -416,7 +433,7 @@ class RTSPRunState(str, Enum):
     RECONNECTING = "reconnecting"
 
 
-class RTSPSource(ThreadedClipSource):
+class RTSPSource(ThreadedClipSource, RecordingSource):
     """RTSP clip source with motion detection.
 
     Uses source-owned media workers for frame extraction and recording; detects motion from
@@ -471,6 +488,7 @@ class RTSPSource(ThreadedClipSource):
         self.min_changed_pct = float(config.motion.min_changed_pct)
         self.recording_sensitivity_factor = float(config.motion.recording_sensitivity_factor)
         self.blur_kernel = self._normalize_blur_kernel(config.motion.blur_kernel)
+        self.pre_roll_s = config.recording.pre_roll_s
         self.motion_stop_delay = float(config.recording.stop_delay)
         self.max_recording_s = float(config.recording.max_recording_s)
         self.max_reconnect_attempts = int(config.reconnect.max_attempts)
@@ -525,7 +543,12 @@ class RTSPSource(ThreadedClipSource):
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.recording_process: RecordingHandle | None = None
+        # At most the active writer and its rotation successor. The scanner
+        # runs off-thread and checks membership without waiting for camera I/O.
+        self._publishing: set[str] = set()
+        self._publishing_lock = Lock()
         self.last_motion_time: float | None = None
+        self._pre_roll_pending = False
         self.recording_start_time: float | None = None
         self.recording_start_wall: datetime | None = None
         self.output_file: Path | None = None
@@ -611,6 +634,7 @@ class RTSPSource(ThreadedClipSource):
             )
         self._recorder: Recorder = recorder or NativeRecorder(
             session=self._shared_media,
+            camera_name=self.camera_name,
             admission=self._session_admission,
             helper_path=helper_path,
             connect_timeout_s=self.rtsp_connect_timeout_s,
@@ -831,6 +855,19 @@ class RTSPSource(ThreadedClipSource):
     def _stop_timeout(self) -> float:
         return 10.0
 
+    def recording_root(self) -> RecordingRoot:
+        directory = self.output_dir.absolute()
+        root = directory.parent.resolve() / directory.name
+
+        def inspect(path: Path) -> Clip | None:
+            return inspect_completed_clip(path, root=root, helper_path=self._inspection_helper_path)
+
+        def publishing(filename: str) -> bool:
+            with self._publishing_lock:
+                return filename in self._publishing
+
+        return RecordingRoot(self.output_dir, self.camera_name, inspect, publishing)
+
     def _on_start(self) -> None:
         logger.info("Starting RTSPSource: %s", self.camera_name)
 
@@ -941,6 +978,7 @@ class RTSPSource(ThreadedClipSource):
             primary_rtsp_url=self.rtsp_url,
             detect_rtsp_url=self.detect_rtsp_url,
             shared_media=self._shared_media is not None,
+            prefer_shared_main=self.pre_roll_s > 0,
             shared_preview=isinstance(self._live_publisher, RustWebRTCLivePublisher),
             preview_rtsp_url=self.rtsp_url if self._preview_concurrency_requested else None,
             preview_probe_rtsp_url=(
@@ -998,7 +1036,17 @@ class RTSPSource(ThreadedClipSource):
                 outcome.recording_profile,
                 video_codec=recording_probe.video_codec if recording_probe is not None else None,
                 audio_codec=recording_probe.audio_codec if recording_probe is not None else None,
+                shared_pre_roll=self.pre_roll_s > 0
+                and outcome.diagnostics.session_mode == "single_stream",
             )
+
+        if (
+            self.pre_roll_s > 0
+            and self._shared_media is not None
+            and shared_recording
+            and self._motion_rtsp_url == outcome.recording_profile.input_url
+        ):
+            self._shared_media.configure_pre_roll(outcome.recording_profile, self.pre_roll_s)
 
         self._session_admission.configure(
             limit=outcome.diagnostics.session_limit,
@@ -1485,10 +1533,8 @@ class RTSPSource(ThreadedClipSource):
                     logger.warning("Could not read log file: %s", e, exc_info=True)
 
             cleared_proc, cleared_output, start_mono, start_wall = self._clear_recording_state()
-            if cleared_proc is not None and self._stop_recording_process(
-                cleared_proc, cleared_output
-            ):
-                self._finalize_clip(cleared_output, start_wall, start_mono)
+            if cleared_proc is not None:
+                self._finish_writer(cleared_proc, cleared_output, start_wall, start_mono)
             return False
         return True
 
@@ -1507,7 +1553,7 @@ class RTSPSource(ThreadedClipSource):
             {} if isinstance(self._recorder, NativeRecorder) else {"stderr_log": str(stderr_log)}
         )
 
-        proc = self._recorder.start(output_file, stderr_log)
+        proc = self._start_writer(output_file, stderr_log)
         if not proc:
             if self._stop_event.is_set():
                 return
@@ -1555,8 +1601,8 @@ class RTSPSource(ThreadedClipSource):
             return
 
         proc, output_file, started_at, started_wall = self._clear_recording_state()
-        if proc is not None and self._stop_recording_process(proc, output_file):
-            self._finalize_clip(output_file, started_wall, started_at)
+        if proc is not None:
+            self._finish_writer(proc, output_file, started_wall, started_at)
 
         if output_file:
             duration_s = (self._clock.now() - started_at) if started_at else None
@@ -1571,6 +1617,40 @@ class RTSPSource(ThreadedClipSource):
                     last_changed_pixels=self._last_motion_observation.changed_pixels,
                 ),
             )
+
+    def _start_writer(self, output_file: Path, stderr_log: Path) -> RecordingHandle | None:
+        with self._publishing_lock:
+            self._publishing.add(output_file.name)
+        proc = None
+        try:
+            # A previous event's backoff can delay the first attempt. Consume
+            # the request here so retries and rotation always start live.
+            use_pre_roll = self._pre_roll_pending
+            self._pre_roll_pending = False
+            if use_pre_roll and isinstance(self._recorder, NativeRecorder):
+                proc = self._recorder.start(output_file, stderr_log, use_pre_roll=True)
+            else:
+                proc = self._recorder.start(output_file, stderr_log)
+            return proc
+        finally:
+            if proc is None:
+                with self._publishing_lock:
+                    self._publishing.discard(output_file.name)
+
+    def _finish_writer(
+        self,
+        proc: RecordingHandle,
+        output_file: Path | None,
+        started_wall: datetime | None,
+        started_mono: float | None,
+    ) -> None:
+        try:
+            if self._stop_recording_process(proc, output_file):
+                self._finalize_clip(proc, output_file, started_wall, started_mono)
+        finally:
+            if output_file is not None:
+                with self._publishing_lock:
+                    self._publishing.discard(output_file.name)
 
     def _stop_recording_process(self, proc: RecordingHandle, output_file: Path | None) -> bool:
         try:
@@ -1618,7 +1698,7 @@ class RTSPSource(ThreadedClipSource):
             new_output,
         )
 
-        new_proc = self._recorder.start(new_output, new_log)
+        new_proc = self._start_writer(new_output, new_log)
         if new_proc:
             self.last_motion_time = now
             self._set_recording_state(
@@ -1641,8 +1721,7 @@ class RTSPSource(ThreadedClipSource):
                     ),
                 )
 
-            if self._stop_recording_process(old_proc, old_output):
-                self._finalize_clip(old_output, old_started_wall, old_started_mono)
+            self._finish_writer(old_proc, old_output, old_started_wall, old_started_mono)
             return
 
         if self._stop_event.is_set():
@@ -1652,8 +1731,8 @@ class RTSPSource(ThreadedClipSource):
             extra=self._recording_failure_fields(),
         )
         proc, output_file, started_mono, started_wall = self._clear_recording_state()
-        if proc is not None and self._stop_recording_process(proc, output_file):
-            self._finalize_clip(output_file, started_wall, started_mono)
+        if proc is not None:
+            self._finish_writer(proc, output_file, started_wall, started_mono)
         self.start_recording()
 
     def _start_frame_pipeline(self) -> None:
@@ -2074,6 +2153,7 @@ class RTSPSource(ThreadedClipSource):
             and (now - self.last_motion_time) > self.motion_stop_delay
         ):
             self.last_motion_time = None
+            self._pre_roll_pending = False
 
     def cleanup(self) -> None:
         """Clean up resources."""
@@ -2143,6 +2223,7 @@ class RTSPSource(ThreadedClipSource):
 
     def _finalize_clip(
         self,
+        proc: RecordingHandle,
         output_file: Path | None,
         started_wall: datetime | None,
         started_mono: float | None,
@@ -2150,7 +2231,11 @@ class RTSPSource(ThreadedClipSource):
         if output_file is None:
             return
         try:
-            if not output_file.exists() or output_file.stat().st_size == 0:
+            if (
+                output_file.is_symlink()
+                or not output_file.is_file()
+                or output_file.stat().st_size == 0
+            ):
                 return
         except Exception as exc:
             logger.warning(
@@ -2159,6 +2244,12 @@ class RTSPSource(ThreadedClipSource):
                 exc,
                 exc_info=True,
             )
+            return
+
+        if isinstance(self._recorder, NativeRecorder):
+            clip = self._recorder.completed_clip(proc)
+            if clip is not None:
+                self._emit_clip(clip)
             return
 
         end_ts = datetime.now()
@@ -2324,6 +2415,10 @@ class RTSPSource(ThreadedClipSource):
             frame_count,
             self._last_motion_observation.changed_pct,
         )
+        if not self.recording_process and (
+            self.last_motion_time is None or now - self.last_motion_time > self.motion_stop_delay
+        ):
+            self._pre_roll_pending = self.pre_roll_s > 0
         self.last_motion_time = now
         if not self.recording_process:
             logger.debug("-> Starting new recording...")

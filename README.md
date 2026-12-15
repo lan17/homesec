@@ -50,7 +50,7 @@ graph TD
 
 - **Parallel Processing**: Upload and filter run in parallel.
 - **Resilience**: Upload failures do not block alerts; filter failures stop expensive VLM calls.
-- **State**: Postgres stores current clip snapshots and best-effort lifecycle history (`clip_states` + `clip_events`). These writes are separate; a stored snapshot does not prove complete event history or recovery after a process restart.
+- **State and recovery**. Postgres keeps clip snapshots and best-effort events. New native RTSP recordings carry their own capture metadata. [Restart recovery](docs/reference.md#capture-recording) uses `clip_handoffs` to track interrupted, settled and deleted clips. Run migrations and update the native helper together.
 
 
 ## Table of Contents
